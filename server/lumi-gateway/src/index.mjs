@@ -1,6 +1,12 @@
 import { createGatewayServer } from "./gateway.mjs";
 
-const port = Number.parseInt(process.env.PORT || "8787", 10);
+function parsePositiveInt(raw, fallback) {
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+const port = parsePositiveInt(process.env.PORT, 8787);
 const server = createGatewayServer({
   primaryBaseUrl: process.env.PRIMARY_BASE_URL || "",
   primaryModel: process.env.PRIMARY_MODEL || "",
@@ -9,12 +15,22 @@ const server = createGatewayServer({
   fallbackModel: process.env.FALLBACK_MODEL || "",
   fallbackApiKey: process.env.FALLBACK_API_KEY || "",
   appToken: process.env.GATEWAY_APP_TOKEN || "",
-  primaryTimeoutMs: Number.parseInt(process.env.PRIMARY_TIMEOUT_MS || "12000", 10),
-  fallbackTimeoutMs: Number.parseInt(process.env.FALLBACK_TIMEOUT_MS || "12000", 10),
-  rateLimitMax: Number.parseInt(process.env.RATE_LIMIT_MAX || "30", 10),
-  rateLimitWindowMs: Number.parseInt(process.env.RATE_LIMIT_WINDOW_MS || "60000", 10),
+  trustProxy: process.env.TRUST_PROXY === "true",
+  primaryTimeoutMs: parsePositiveInt(process.env.PRIMARY_TIMEOUT_MS, 9_000),
+  fallbackTimeoutMs: parsePositiveInt(process.env.FALLBACK_TIMEOUT_MS, 9_000),
+  rateLimitMax: parsePositiveInt(process.env.RATE_LIMIT_MAX, 30),
+  rateLimitWindowMs: parsePositiveInt(process.env.RATE_LIMIT_WINDOW_MS, 60_000),
 });
 
 server.listen(port, () => {
   console.log(`[lumi-gateway] listening on :${port}`);
 });
+
+function shutdown(signal) {
+  console.log(`[lumi-gateway] received ${signal}, shutting down gracefully`);
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(1), 5_000).unref();
+}
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createGatewayServer, resolveCompletionsUrl } from "../src/gateway.mjs";
+import { createGatewayServer, RateLimiter, resolveCompletionsUrl } from "../src/gateway.mjs";
 
 async function startServer(config) {
   const server = createGatewayServer({ log: () => {}, ...config });
@@ -43,11 +43,11 @@ test("healthz reports gateway configuration", async () => {
   }
 });
 
-test("forwards chat completion with server-injected API key and model name", async () => {
+test("forwards sanitized chat completion with server-injected API key, model name, and safe defaults", async () => {
   const seen = [];
   const srv = await startServer({
     primaryBaseUrl: "https://primary.example/v1",
-    primaryModel: "vlm-server-model",
+    primaryModel: "deepseek-v4-flash",
     primaryApiKey: "sk-server-only-key",
     fetchImpl: async (url, init) => {
       seen.push({ url, headers: init.headers, body: JSON.parse(init.body) });
@@ -64,14 +64,24 @@ test("forwards chat completion with server-injected API key and model name", asy
         "Content-Type": "application/json",
         "X-Lumi-Client": "android/0.5.0",
       },
-      body: JSON.stringify({ model: "lumi-director", messages: [{ role: "user", content: "hello" }] }),
+      body: JSON.stringify({
+        model: "lumi-director",
+        stream: true,
+        max_tokens: 99999,
+        n: 10,
+        messages: [{ role: "user", content: "hello" }],
+      }),
     });
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("x-lumi-upstream"), "primary");
     assert.equal(seen.length, 1);
     assert.equal(seen[0].url, "https://primary.example/v1/chat/completions");
     assert.equal(seen[0].headers.Authorization, "Bearer sk-server-only-key");
-    assert.equal(seen[0].body.model, "vlm-server-model");
+    assert.equal(seen[0].body.model, "deepseek-v4-flash");
+    assert.equal(seen[0].body.stream, false);
+    assert.equal(seen[0].body.max_tokens, 1536);
+    assert.equal(seen[0].body.n, undefined);
+    assert.equal(seen[0].body.reasoning_effort, "none");
   } finally {
     await srv.close();
   }
@@ -109,7 +119,7 @@ test("fails over automatically to fallback model when primary returns 503", asyn
   }
 });
 
-test("enforces rate limiting and optional client app token", async () => {
+test("enforces rate limiting by socket IP (ignoring spoofed X-Lumi-Device) and optional client app token", async () => {
   const srv = await startServer({
     primaryBaseUrl: "https://primary.example/v1",
     primaryModel: "vlm-primary",
@@ -127,14 +137,14 @@ test("enforces rate limiting and optional client app token", async () => {
     });
     assert.equal(unauth.status, 401);
 
-    const headers = {
+    const makeHeaders = (deviceId) => ({
       "Content-Type": "application/json",
       Authorization: "Bearer lumi-beta-token",
-      "X-Lumi-Device": "device-1",
-    };
-    const r1 = await fetch(`${srv.baseUrl}/v1/chat/completions`, { method: "POST", headers, body: JSON.stringify({ messages: [] }) });
-    const r2 = await fetch(`${srv.baseUrl}/v1/chat/completions`, { method: "POST", headers, body: JSON.stringify({ messages: [] }) });
-    const r3 = await fetch(`${srv.baseUrl}/v1/chat/completions`, { method: "POST", headers, body: JSON.stringify({ messages: [] }) });
+      "X-Lumi-Device": deviceId,
+    });
+    const r1 = await fetch(`${srv.baseUrl}/v1/chat/completions`, { method: "POST", headers: makeHeaders("dev-1"), body: JSON.stringify({ messages: [] }) });
+    const r2 = await fetch(`${srv.baseUrl}/v1/chat/completions`, { method: "POST", headers: makeHeaders("dev-2"), body: JSON.stringify({ messages: [] }) });
+    const r3 = await fetch(`${srv.baseUrl}/v1/chat/completions`, { method: "POST", headers: makeHeaders("dev-3"), body: JSON.stringify({ messages: [] }) });
     assert.equal(r1.status, 200);
     assert.equal(r2.status, 200);
     assert.equal(r3.status, 429);
@@ -142,4 +152,32 @@ test("enforces rate limiting and optional client app token", async () => {
   } finally {
     await srv.close();
   }
+});
+
+test("rejects oversized upstream response with 502 instead of unbounded buffering", async () => {
+  const srv = await startServer({
+    primaryBaseUrl: "https://primary.example/v1",
+    primaryModel: "vlm-primary",
+    primaryApiKey: "sk-primary",
+    maxUpstreamBytes: 256,
+    fetchImpl: async () => new Response("x".repeat(1024), { status: 200 }),
+  });
+  try {
+    const res = await fetch(`${srv.baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(res.status, 502);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("RateLimiter bounds bucket map size under unique-key flood", () => {
+  const limiter = new RateLimiter({ maxRequests: 5, windowMs: 60_000, maxBuckets: 64, now: () => 1_000 });
+  for (let i = 0; i < 300; i++) {
+    limiter.check(`ip-${i}`);
+  }
+  assert.ok(limiter.buckets.size <= 64);
 });
