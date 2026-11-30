@@ -1,0 +1,80 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Soft ambient emerald aura behind the alignment ring -->
+    <path android:pathData="M60,26a22,22 0 1,0 0,44a22,22 0 1,0 0,-44z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="60"
+                android:centerY="48"
+                android:gradientRadius="22"
+                android:type="radial">
+                <item
+                    android:color="#3D34D399"
+                    android:offset="0.0" />
+                <item
+                    android:color="#2434D399"
+                    android:offset="0.52" />
+                <item
+                    android:color="#0034D399"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Satin ivory-gold geometric L viewfinder mark -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M34.5,33.5V68A5.5,5.5 0 0,0 40,73.5H73.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="7.8">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endX="76"
+                android:endY="76"
+                android:startX="32"
+                android:startY="31"
+                android:type="linear">
+                <item
+                    android:color="#FFFBF3DF"
+                    android:offset="0.0" />
+                <item
+                    android:color="#FFDFC99B"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle upper-right framing corner bracket -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M64.5,31H74.5A2.5,2.5 0 0,1 77,33.5V43.5"
+        android:strokeAlpha="0.45"
+        android:strokeColor="#FFF2E6C9"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.8" />
+
+    <!-- Luminous emerald alignment ring (outer soft glow + crisp core stroke) -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M60,37a11,11 0 1,0 0,22a11,11 0 1,0 0,-22z"
+        android:strokeAlpha="0.24"
+        android:strokeColor="#FF34D399"
+        android:strokeWidth="5.6" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M60,37a11,11 0 1,0 0,22a11,11 0 1,0 0,-22z"
+        android:strokeColor="#FF34D399"
+        android:strokeWidth="3.0" />
+
+    <!-- Pure-white center alignment dot -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M60,45.4a2.6,2.6 0 1,0 0,5.2a2.6,2.6 0 1,0 0,-5.2z" />
+</vector>
