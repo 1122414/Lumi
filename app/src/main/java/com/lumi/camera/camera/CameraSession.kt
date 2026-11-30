@@ -127,6 +127,12 @@ internal data class CloseupOverlay(
     val bottom: Float,
 )
 
+internal data class SubjectChoiceChip(
+    val id: Int,
+    val label: String,
+    val selected: Boolean,
+)
+
 internal data class Viewfinder(
     val canRemember: Boolean = false,
     val hasTarget: Boolean = false,
@@ -139,6 +145,7 @@ internal data class Viewfinder(
     val rollDeg: Double? = null,
     val suggestedZoom: Float? = null,
     val candidates: List<CandidateOverlay> = emptyList(),
+    val subjectChoices: List<SubjectChoiceChip> = emptyList(),
     val closeups: List<CloseupOverlay> = emptyList(),
     val tapPoint: Point? = null,
     val viewpointDrifted: Boolean = false,
@@ -148,6 +155,7 @@ internal data class Viewfinder(
     val lightGuidance: LightGuidance? = null,
     val poseSilhouette: PoseSilhouette? = null,
     val isOfflineBaseline: Boolean = false,
+    val meanLuma: Int? = null,
 )
 
 internal data class ViewfinderZoom(val ratio: Float = 1f, val min: Float = 1f, val max: Float = 1f,
@@ -190,17 +198,21 @@ internal class CameraSession(
         val lensFacing: Int,
         val extensionMode: Int?,
         val minimizeLatency: Boolean,
+        val useFilterEffect: Boolean,
+        val compatPreviewMode: Boolean,
     )
     private val context = view.context
     private val main = ContextCompat.getMainExecutor(context)
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
-    private val network = Executors.newCachedThreadPool()
+    private val network = Executors.newFixedThreadPool(4)
     private val capturePipeline = CapturePipeline(
         maxPending = 4,
         callbackExecutor = main,
         onStateChanged = { state -> if (!disposed) onCaptureQueue(state) },
+        onError = { err -> Log.e("LumiCamera", "Capture pipeline processing failed", err) },
     )
+    private var inFlightFilteredCaptures = 0
     private val requests = RecommendationRequests(initialConfig)
     private var call: VisionChat? = null
     private var requestGeometry: FrameGeometry? = null
@@ -251,6 +263,9 @@ internal class CameraSession(
     private var run: Run? = null
     private var pendingCandidates: List<SubjectCandidate> = emptyList()
     private var pendingCandidateGeometry: FrameGeometry? = null
+    private var lastCandidateFrame: SceneFrame? = null
+    private var lastCandidates: List<SubjectCandidate> = emptyList()
+    private var activeCandidateId: Int? = null
     private var pendingTapPreview: Point? = null
     private var latestCloseups: List<CloseupProposal> = emptyList()
     private var latestCloseupFrame: SceneFrame? = null
@@ -295,13 +310,57 @@ internal class CameraSession(
         },
     )
     private var previewFilterEffect: PreviewFilterEffect? = null
+    private var extensionsDisabledForSession = false
+    private var filterEffectDisabledForSession = false
+    private var compatFallbackNotified = false
+    private var receivedFrameSinceBind = false
+    private val previewWatchdog = Runnable {
+        if (disposed || binding == null) return@Runnable
+        val streaming = view.previewStreamState.value == PreviewView.StreamState.STREAMING
+        if (receivedFrameSinceBind && streaming) return@Runnable
+        val current = binding ?: return@Runnable
+        when {
+            current.extensionMode != null && !extensionsDisabledForSession -> {
+                Log.w("LumiCamera", "Preview stalled with extension mode=${current.extensionMode}; falling back to standard pipeline")
+                extensionsDisabledForSession = true
+                bind()
+            }
+            current.useFilterEffect && !filterEffectDisabledForSession -> {
+                Log.w("LumiCamera", "Preview stalled with GL filter effect; falling back to direct preview")
+                filterEffectDisabledForSession = true
+                notifyCompatFallback()
+                bind()
+            }
+            view.implementationMode == PreviewView.ImplementationMode.COMPATIBLE -> {
+                Log.w("LumiCamera", "Preview stalled in COMPATIBLE TextureView mode; switching to PERFORMANCE SurfaceView")
+                view.implementationMode = PreviewView.ImplementationMode.PERFORMANCE
+                notifyCompatFallback()
+                bind()
+            }
+        }
+    }
+    private fun notifyCompatFallback() {
+        if (!compatFallbackNotified) {
+            compatFallbackNotified = true
+            onMessage("已自动切换兼容取景模式")
+        }
+    }
+    private fun shouldUseFilterEffect(): Boolean {
+        if (filterEffectDisabledForSession || !DeviceQuirks.current().allowFilterPreviewEffect) return false
+        val state = filterController.state
+        if (state.isActive) return true
+        // Keep an already-bound GL effect alive while the user drags intensity across 0%
+        // on a non-ORIGINAL preset or AI_SMART, avoiding black-flash camera rebinds.
+        return binding?.useFilterEffect == true &&
+            (state.mode == FilterSelectionMode.AI_SMART || state.selectedPreset != FilterPreset.ORIGINAL)
+    }
     private var flashOption = initialFlash
     private var hasFlashUnit = false
     private var torchEnabled = false
     private var aspectRatio = initialAspectRatio
     private var deviceSurfaceRotation = Surface.ROTATION_0
     private var lastTelemetryPushNs = 0L
-    private var observer: CompositionAnalyzer? = null
+    @Volatile private var observer: CompositionAnalyzer? = null
     private var provider: ProcessCameraProvider? = null
     private var binding: Binding? = null
     private val frames = FrameGate()
@@ -331,6 +390,12 @@ internal class CameraSession(
         latest = null
         render()
     }
+    private val clearPendingTap = Runnable {
+        if (requests.active == null) {
+            pendingTapPreview = null
+            render()
+        }
+    }
     private val layout = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> bind() }
 
     fun attach() {
@@ -341,7 +406,6 @@ internal class CameraSession(
             if (!disposed) {
                 try {
                     val cameraProvider = future.get()
-                    provider = cameraProvider
                     val hasBack = runCatching { cameraProvider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) }.getOrDefault(false)
                     val hasFront = runCatching { cameraProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) }.getOrDefault(false)
                     if (!hasBack && hasFront) lensFacing = CameraSelector.LENS_FACING_FRONT
@@ -351,6 +415,7 @@ internal class CameraSession(
                     extFuture.addListener({
                         if (!disposed) {
                             extensionsManager = runCatching { extFuture.get() }.getOrNull()
+                            provider = cameraProvider
                             bind()
                         }
                     }, main)
@@ -388,13 +453,32 @@ internal class CameraSession(
         filterController.refresh(currentTelemetry(), previewFilterEffect)
     }
 
-    fun selectAiSmartFilter() = filterController.selectAiSmart(currentTelemetry(), previewFilterEffect)
+    private fun syncFilterPreviewBinding() {
+        val current = binding ?: return
+        if (current.useFilterEffect != shouldUseFilterEffect()) {
+            bind()
+        }
+    }
 
-    fun selectFilterPreset(preset: FilterPreset) = filterController.selectPreset(preset, currentTelemetry(), previewFilterEffect)
+    fun selectAiSmartFilter() {
+        filterController.selectAiSmart(currentTelemetry(), previewFilterEffect)
+        syncFilterPreviewBinding()
+    }
 
-    fun setFilterIntensity(intensity: Float) = filterController.setIntensity(intensity, currentTelemetry(), previewFilterEffect)
+    fun selectFilterPreset(preset: FilterPreset) {
+        filterController.selectPreset(preset, currentTelemetry(), previewFilterEffect)
+        syncFilterPreviewBinding()
+    }
 
-    fun setFilterAiAdaptive(enabled: Boolean) = filterController.setAiAdaptive(enabled, currentTelemetry(), previewFilterEffect)
+    fun setFilterIntensity(intensity: Float) {
+        filterController.setIntensity(intensity, currentTelemetry(), previewFilterEffect)
+        syncFilterPreviewBinding()
+    }
+
+    fun setFilterAiAdaptive(enabled: Boolean) {
+        filterController.setAiAdaptive(enabled, currentTelemetry(), previewFilterEffect)
+        syncFilterPreviewBinding()
+    }
 
     fun setFilterPreviewEnabled(enabled: Boolean) {
         filterController.setPreviewRequested(enabled)
@@ -413,19 +497,25 @@ internal class CameraSession(
             view.width <= 0 || view.height <= 0) return
         val front = lensFacing == CameraSelector.LENS_FACING_FRONT
         val baseSelector = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
-        val supportedExts = probeSupportedExtensions(baseSelector)
+        val supportedExts = if (extensionsDisabledForSession) emptySet() else probeSupportedExtensions(baseSelector)
         val tentativeCap = exposureController.nativeCapability.copy(supportedExtensions = supportedExts)
         val initialPlan = NativeProcessingPolicy.resolve(
             exposureController.nativeProcessingMode,
             exposureController.exposureMode,
             tentativeCap,
         )
+        // Resolve persisted filter state before deciding whether to attach PreviewFilterEffect on cold start.
+        filterController.refresh(currentTelemetry(), null)
+        val useFilterEffect = shouldUseFilterEffect()
+        val compatPreviewMode = view.implementationMode == PreviewView.ImplementationMode.COMPATIBLE
         val next = Binding(
             size = Extent(view.width, view.height),
             rotation = rotation,
             lensFacing = lensFacing,
             extensionMode = initialPlan.extensionMode,
             minimizeLatency = initialPlan.minimizeCaptureLatency,
+            useFilterEffect = useFilterEffect,
+            compatPreviewMode = compatPreviewMode,
         )
         if (next == binding) return
         val viewport = view.getViewPort(rotation) ?: return
@@ -451,14 +541,32 @@ internal class CameraSession(
             .setFlashMode(flashOption.toImageCaptureFlashMode())
             .build()
         preview.setSurfaceProvider(view.surfaceProvider)
-        val filterEffect = PreviewFilterEffect().also {
-            it.updateGrade(filterController.activeGrade)
+        var actualFilterEffect: PreviewFilterEffect? = if (useFilterEffect) {
+            lateinit var createdEffect: PreviewFilterEffect
+            createdEffect = PreviewFilterEffect(
+                onFatalError = {
+                    main.execute {
+                        if (!disposed && !filterEffectDisabledForSession && previewFilterEffect === createdEffect) {
+                            Log.w("LumiCamera", "GL filter preview failed; disabling preview filter effect")
+                            filterEffectDisabledForSession = true
+                            notifyCompatFallback()
+                            bind()
+                        }
+                    }
+                },
+            ).also { it.updateGrade(filterController.activeGrade) }
+            createdEffect
+        } else {
+            null
         }
-        previewFilterEffect = filterEffect
-        val group = UseCaseGroup.Builder().setViewPort(viewport)
-            .addUseCase(preview).addUseCase(analysis).addUseCase(photo)
-            .addEffect(filterEffect.cameraEffect)
-            .build()
+        previewFilterEffect = actualFilterEffect
+        fun buildUseCaseGroup(effect: PreviewFilterEffect?): UseCaseGroup {
+            val builder = UseCaseGroup.Builder().setViewPort(viewport)
+                .addUseCase(preview).addUseCase(analysis).addUseCase(photo)
+            if (effect != null) builder.addEffect(effect.cameraEffect)
+            return builder.build()
+        }
+        val group = buildUseCaseGroup(actualFilterEffect)
         uses = arrayOf(preview, analysis, photo)
         try {
             var actualExtensionMode = initialPlan.extensionMode
@@ -466,17 +574,31 @@ internal class CameraSession(
             val camera = try {
                 p.bindToLifecycle(owner, effectiveSelector, group)
             } catch (e: RuntimeException) {
+                var boundCamera: Camera? = null
                 if (effectiveSelector !== baseSelector) {
                     Log.w("LumiCamera", "Extension bind failed (mode=$actualExtensionMode), falling back to standard pipeline", e)
                     actualExtensionMode = null
                     extensionBindFailed = true
-                    p.bindToLifecycle(owner, baseSelector, group)
+                    extensionsDisabledForSession = true
+                    boundCamera = runCatching { p.bindToLifecycle(owner, baseSelector, group) }.getOrNull()
+                }
+                if (boundCamera == null && actualFilterEffect != null) {
+                    Log.w("LumiCamera", "Bind with GL filter effect failed; retrying direct preview", e)
+                    actualFilterEffect.release()
+                    actualFilterEffect = null
+                    previewFilterEffect = null
+                    filterEffectDisabledForSession = true
+                    notifyCompatFallback()
+                    p.bindToLifecycle(owner, baseSelector, buildUseCaseGroup(null))
                 } else {
-                    throw e
+                    boundCamera ?: throw e
                 }
             }
             this.camera = camera
             appliedZoom = 1f
+            receivedFrameSinceBind = false
+            handler.removeCallbacks(previewWatchdog)
+            handler.postDelayed(previewWatchdog, PREVIEW_WATCHDOG_MS)
             val sensors = CameraPose(context, rotation)
             poses = sensors
             if (!sensors.start()) onMessage("此设备的旋转矢量传感器不可用。")
@@ -500,7 +622,10 @@ internal class CameraSession(
             analyzer.proactiveMonitor = proactivityMode == ProactivityMode.PROACTIVE
             analyzer.filterPreviewEnabled = filterController.previewRequested
             analysis.setAnalyzer(worker, analyzer)
-            binding = next.copy(extensionMode = actualExtensionMode)
+            binding = next.copy(
+                extensionMode = actualExtensionMode,
+                useFilterEffect = actualFilterEffect != null,
+            )
             capture = photo
             photo.targetRotation = deviceSurfaceRotation
             hasFlashUnit = camera.cameraInfo.hasFlashUnit()
@@ -560,6 +685,12 @@ internal class CameraSession(
     }
 
     private fun receive(frame: SceneFrame) {
+        if (!receivedFrameSinceBind) {
+            receivedFrameSinceBind = true
+            if (view.previewStreamState.value == PreviewView.StreamState.STREAMING) {
+                handler.removeCallbacks(previewWatchdog)
+            }
+        }
         LumiTelemetry.markFirstViewfinderFrame()
         if (zoom.changing || frame.capturedNs < zoomSinceNs) return
         if (frame.observation != null) {
@@ -697,6 +828,7 @@ internal class CameraSession(
                 closeups = emptyList(),
                 tapPoint = pendingTapPreview,
                 lightGuidance = null,
+                meanLuma = fresh?.meanLuma,
             ))
             return
         }
@@ -827,6 +959,17 @@ internal class CameraSession(
             LumiTelemetry.recordGuidanceReady()
         }
         lastReadyState = guide.ready
+        val subjectChoices = if (active != null && lastCandidates.size >= 2) {
+            lastCandidates.map { c ->
+                SubjectChoiceChip(
+                    id = c.id,
+                    label = c.label,
+                    selected = c.id == activeCandidateId,
+                )
+            }
+        } else {
+            emptyList()
+        }
         onFrame(Viewfinder(
             canRemember = current != null,
             hasTarget = active != null,
@@ -839,6 +982,7 @@ internal class CameraSession(
             rollDeg = guide.rollDeg ?: rollDeg,
             suggestedZoom = activeSuggestedZoom,
             candidates = candidateOverlays,
+            subjectChoices = subjectChoices,
             closeups = closeupOverlays,
             tapPoint = pendingTapPreview,
             viewpointDrifted = viewpointDrifted,
@@ -848,6 +992,7 @@ internal class CameraSession(
             lightGuidance = if (active != null) stabilizedLight else null,
             poseSilhouette = active?.target?.poseSilhouette,
             isOfflineBaseline = active?.target?.isOfflineBaseline == true,
+            meanLuma = fresh?.meanLuma,
         ))
     }
 
@@ -1138,12 +1283,8 @@ internal class CameraSession(
         if (proactivityMode == ProactivityMode.QUIET || requests.config.validationError(BuildConfig.DEBUG) != null) {
             pendingTapPreview = Point(x, y)
             render()
-            handler.postDelayed({
-                if (requests.active == null) {
-                    pendingTapPreview = null
-                    render()
-                }
-            }, 900L)
+            handler.removeCallbacks(clearPendingTap)
+            handler.postDelayed(clearPendingTap, 900L)
             return
         }
         recommend(tapUv, Point(x, y))
@@ -1420,7 +1561,11 @@ internal class CameraSession(
             saveDiagnostic("REQUEST_FAILED", times, decided, sentJpeg, capturedFront, capturedZoom, source.observation, null, it, attempt, candidateCount, userTapped)
             if (hadOfflineBaseline) {
                 onRecommendationStatus(null)
-                onMessage("网络不可用，已保持端侧离线构图引导")
+                val message = when {
+                    it is ModelFailure && it.kind != ConnectionResult.UNREACHABLE -> it.notice
+                    else -> "网络不可用，已保持端侧离线构图引导"
+                }
+                onMessage(message)
             } else {
                 onRecommendationStatus(when (it) {
                     is ModelFailure -> it.notice
@@ -1454,6 +1599,12 @@ internal class CameraSession(
             is PlanResult.Accepted -> decision.value
             is PlanResult.Rejected -> return reject(decision.problem)
         }
+        // Apply AI filter suggestion before installing tracker/selection/exposure so any needed
+        // PreviewFilterEffect bind runs before we populate the new guidance session.
+        plan.filterSuggestion?.let { aiFilter ->
+            filterController.applyAiSuggestion(aiFilter, currentTelemetry(), previewFilterEffect)
+            syncFilterPreviewBinding()
+        }
         val subjectTracker = if (outline != null && source.pixels != null) SubjectTracker.from(outline, source.pixels) else null
         latestShift = null
         trackerLostSinceNs = null
@@ -1472,9 +1623,6 @@ internal class CameraSession(
             applyExposureToHardware()
         }
         publishExposureState()
-        plan.filterSuggestion?.let { aiFilter ->
-            filterController.applyAiSuggestion(aiFilter, currentTelemetry(), previewFilterEffect)
-        }
         // Automatically lock AF/AE focus and metering onto the chosen subject.
         val size = binding?.size
         if (outline != null && size != null) {
@@ -1598,6 +1746,13 @@ internal class CameraSession(
             try {
                 operation.get()
                 appliedZoom = ratio
+            } catch (_: java.util.concurrent.CancellationException) {
+                desiredZoom = appliedZoom
+                observer?.expectedZoom = appliedZoom
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                desiredZoom = appliedZoom
+                observer?.expectedZoom = appliedZoom
             } catch (_: java.util.concurrent.ExecutionException) {
                 desiredZoom = appliedZoom
                 observer?.expectedZoom = appliedZoom
@@ -1634,11 +1789,13 @@ internal class CameraSession(
         val captureLuma = latest?.meanLuma
         val captureClutter = latest?.backgroundClutter
         val captureFaceBox = latest?.faces?.maxByOrNull { (it.right - it.left) * (it.bottom - it.top) }
+        val captureLightTag = latest?.lumaStats?.lightGuidance?.position?.name
         val captureUnresolvedStep = run?.target?.stepDirection != null && latestStepProgress?.satisfied != true
         val activeGrade = filterController.activeGrade
         val activeAspect = aspectRatio
         val frontMirror = lensFacing == CameraSelector.LENS_FACING_FRONT
-        photo.targetRotation = deviceSurfaceRotation
+        val captureRotation = deviceSurfaceRotation
+        photo.targetRotation = captureRotation
         photo.flashMode = if (hasFlashUnit) flashOption.toImageCaptureFlashMode() else ImageCapture.FLASH_MODE_OFF
 
         val shutterStartedMs = SystemClock.elapsedRealtime()
@@ -1665,8 +1822,9 @@ internal class CameraSession(
                     backgroundClutter = captureClutter,
                     unresolvedStep = captureUnresolvedStep,
                     faceBox = captureFaceBox,
+                    surfaceRotation = captureRotation,
+                    aspectRatio = activeAspect,
                 )
-                val captureLightTag = latest?.lumaStats?.lightGuidance?.position?.name
                 sessionMemory.record(
                     SessionShotRecord(
                         capturedAtMs = System.currentTimeMillis(),
@@ -1686,12 +1844,14 @@ internal class CameraSession(
         }
 
         if (!activeGrade.isIdentity || activeAspect != CaptureAspectRatio.RATIO_3_4) {
-            if (capturePipeline.pendingCount >= 4) {
+            if (inFlightFilteredCaptures + capturePipeline.pendingCount >= 4) {
                 onMessage("正在处理前几张照片，请稍候…")
                 return
             }
-            photo.takePicture(worker, object : ImageCapture.OnImageCapturedCallback() {
+            inFlightFilteredCaptures++
+            photo.takePicture(main, object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
+                    inFlightFilteredCaptures = (inFlightFilteredCaptures - 1).coerceAtLeast(0)
                     val rotationDeg = image.imageInfo.rotationDegrees
                     val bytes = try {
                         val buffer = image.planes[0].buffer
@@ -1722,28 +1882,32 @@ internal class CameraSession(
                             }
                         },
                     )
-                    if (!accepted) {
-                        main.execute {
-                            if (!disposed) onMessage("正在处理前几张照片，请稍候…")
-                        }
+                    if (!accepted && !disposed) {
+                        onMessage("正在处理前几张照片，请稍候…")
                     }
                 }
 
                 override fun onError(exception: ImageCaptureException) {
+                    inFlightFilteredCaptures = (inFlightFilteredCaptures - 1).coerceAtLeast(0)
                     Log.w("LumiCamera", "Filtered capture failed", exception)
-                    main.execute {
-                        if (!disposed) onMessage("保存失败，请检查相册权限和存储空间。")
-                    }
+                    if (!disposed) onMessage("保存失败，请检查相册权限和存储空间。")
                 }
             })
             return
         }
 
+        val displayName = "Lumi_${System.currentTimeMillis()}.jpg"
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "Lumi_${System.currentTimeMillis()}.jpg")
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             if (Build.VERSION.SDK_INT >= 29) {
                 put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Lumi")
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Lumi")
+                runCatching { dir.mkdirs() }
+                @Suppress("DEPRECATION")
+                put(MediaStore.Images.Media.DATA, java.io.File(dir, displayName).absolutePath)
             }
         }
         val metadata = ImageCapture.Metadata().apply {
@@ -1777,7 +1941,6 @@ internal class CameraSession(
         camera = null
         hasFlashUnit = false
         exposureController.clearTransientAiState()
-        readings.reset()
         zoom = ViewfinderZoom()
         onZoom(zoom)
         view.removeCallbacks(drawDirection)
@@ -1802,11 +1965,18 @@ internal class CameraSession(
         lightSensor?.close()
         lightSensor = null
         handler.removeCallbacks(expire)
+        handler.removeCallbacks(clearPendingTap)
+        handler.removeCallbacks(previewWatchdog)
+        receivedFrameSinceBind = false
         uses.filterIsInstance<ImageAnalysis>().forEach { it.clearAnalyzer() }
         if (uses.isNotEmpty()) provider?.unbind(*uses)
+        readings.reset()
         previewFilterEffect?.release()
         previewFilterEffect = null
-        observer?.let { worker.execute(it::close) }
+        observer?.let { activeObserver ->
+            runCatching { worker.execute(activeObserver::close) }
+                .onFailure { runCatching { activeObserver.close() } }
+        }
         observer = null
         uses = emptyArray()
         binding = null
@@ -1831,5 +2001,6 @@ internal class CameraSession(
         private const val SUBJECT_LOST_NS = 450_000_000L
         private const val ZOOM_SETTLE_NS = 260_000_000L
         private const val STEP_SATISFIED_DISPLAY_NS = 1_200_000_000L
+        private const val PREVIEW_WATCHDOG_MS = 2_500L
     }
 }

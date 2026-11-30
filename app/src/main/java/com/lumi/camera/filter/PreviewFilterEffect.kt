@@ -18,18 +18,24 @@ import androidx.camera.core.CameraEffect
 import androidx.camera.core.SurfaceOutput
 import androidx.camera.core.SurfaceProcessor
 import androidx.camera.core.SurfaceRequest
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal class PreviewFilterEffect : SurfaceProcessor {
+internal class PreviewFilterEffect(
+    private val onFatalError: (() -> Unit)? = null,
+) : SurfaceProcessor {
     private val glThread = HandlerThread("LumiFilterGL").apply { start() }
     private val glHandler = Handler(glThread.looper)
     private val glExecutor = Executor { command ->
-        if (!released.get()) {
-            glHandler.post(command)
+        if (!glHandler.post(command)) {
+            // Thread already quit; still run lightweight rejection/cleanup callbacks directly.
+            runCatching { command.run() }
         }
     }
     private val released = AtomicBoolean(false)
+    private val reportedFatal = AtomicBoolean(false)
 
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
@@ -54,8 +60,17 @@ internal class PreviewFilterEffect : SurfaceProcessor {
         PREVIEW,
         glExecutor,
         this,
-        { err -> Log.w("LumiFilter", "Preview filter effect error", err) },
+        { err ->
+            Log.w("LumiFilter", "Preview filter effect error", err)
+            notifyFatalError()
+        },
     ) {}
+
+    private fun notifyFatalError() {
+        if (!released.get() && reportedFatal.compareAndSet(false, true)) {
+            onFatalError?.invoke()
+        }
+    }
 
     fun updateGrade(next: FilterGrade) {
         targetGrade = next.clamped()
@@ -68,7 +83,9 @@ internal class PreviewFilterEffect : SurfaceProcessor {
         }
         try {
             ensureGlReady()
-            releaseInputSurface()
+            // Detach frame callbacks from any previous input texture without prematurely
+            // abandoning its BufferQueue; CameraX's provideSurface listener releases it safely.
+            inputSurfaceTexture?.setOnFrameAvailableListener(null)
             val res = request.resolution
             val tex = SurfaceTexture(externalTextureId).apply {
                 setDefaultBufferSize(res.width, res.height)
@@ -81,13 +98,15 @@ internal class PreviewFilterEffect : SurfaceProcessor {
                 if (inputSurfaceTexture === tex) {
                     releaseInputSurface()
                 } else {
+                    runCatching { tex.setOnFrameAvailableListener(null) }
                     runCatching { surface.release() }
                     runCatching { tex.release() }
                 }
             }
-        } catch (e: RuntimeException) {
-            Log.e("LumiFilter", "Failed to prepare GL input surface", e)
+        } catch (t: Throwable) {
+            Log.e("LumiFilter", "Failed to prepare GL input surface", t)
             request.willNotProvideSurface()
+            notifyFatalError()
         }
     }
 
@@ -108,9 +127,10 @@ internal class PreviewFilterEffect : SurfaceProcessor {
                 throw IllegalStateException("eglCreateWindowSurface failed")
             }
             outputSurfaces[surfaceOutput] = eglSurface
-        } catch (e: RuntimeException) {
-            Log.e("LumiFilter", "Failed to bind GL output surface", e)
+        } catch (t: Throwable) {
+            Log.e("LumiFilter", "Failed to bind GL output surface", t)
             surfaceOutput.close()
+            notifyFatalError()
         }
     }
 
@@ -143,10 +163,18 @@ internal class PreviewFilterEffect : SurfaceProcessor {
                     seed = seed,
                 )
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, timestampNs)
-                EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+                if (!EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
+                    val err = EGL14.eglGetError()
+                    Log.w("LumiFilter", "eglSwapBuffers failed: 0x${err.toString(16)}")
+                    if (err == EGL14.EGL_CONTEXT_LOST || err == EGL14.EGL_BAD_SURFACE || err == EGL14.EGL_BAD_ALLOC) {
+                        notifyFatalError()
+                        return
+                    }
+                }
             }
-        } catch (e: RuntimeException) {
-            Log.w("LumiFilter", "GL preview draw error", e)
+        } catch (t: Throwable) {
+            Log.w("LumiFilter", "GL preview draw error", t)
+            notifyFatalError()
         }
     }
 
@@ -184,24 +212,36 @@ internal class PreviewFilterEffect : SurfaceProcessor {
         val numConfigs = IntArray(1)
         if (!EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1, numConfigs, 0) ||
             numConfigs[0] <= 0 || configs[0] == null) {
+            EGL14.eglTerminate(display)
             throw IllegalStateException("eglChooseConfig failed")
         }
         val chosen = configs[0]!!
-        val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
-        val context = EGL14.eglCreateContext(display, chosen, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
-        if (context == null || context == EGL14.EGL_NO_CONTEXT) {
-            throw IllegalStateException("eglCreateContext failed")
+        var context: EGLContext = EGL14.EGL_NO_CONTEXT
+        var pbuf: EGLSurface = EGL14.EGL_NO_SURFACE
+        try {
+            val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+            context = EGL14.eglCreateContext(display, chosen, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+            if (context == null || context == EGL14.EGL_NO_CONTEXT) {
+                throw IllegalStateException("eglCreateContext failed")
+            }
+            val pbufAttribs = intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE)
+            pbuf = EGL14.eglCreatePbufferSurface(display, chosen, pbufAttribs, 0)
+            if (pbuf == null || pbuf == EGL14.EGL_NO_SURFACE) {
+                throw IllegalStateException("eglCreatePbufferSurface failed")
+            }
+            if (!EGL14.eglMakeCurrent(display, pbuf, pbuf, context)) {
+                throw IllegalStateException("eglMakeCurrent(pbuffer) failed")
+            }
+            eglDisplay = display
+            eglConfig = chosen
+            eglContext = context
+            pbufferSurface = pbuf
+        } catch (t: Throwable) {
+            if (pbuf != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, pbuf)
+            if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
+            EGL14.eglTerminate(display)
+            throw t
         }
-        val pbufAttribs = intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE)
-        val pbuf = EGL14.eglCreatePbufferSurface(display, chosen, pbufAttribs, 0)
-        if (pbuf == null || pbuf == EGL14.EGL_NO_SURFACE) {
-            throw IllegalStateException("eglCreatePbufferSurface failed")
-        }
-        eglDisplay = display
-        eglConfig = chosen
-        eglContext = context
-        pbufferSurface = pbuf
-        makeCurrent(pbuf)
 
         val texIds = IntArray(1)
         GLES20.glGenTextures(1, texIds, 0)
@@ -242,31 +282,44 @@ internal class PreviewFilterEffect : SurfaceProcessor {
 
     fun release() {
         if (!released.compareAndSet(false, true)) return
-        glHandler.post {
-            releaseInputSurface()
-            for (output in outputSurfaces.keys.toList()) {
-                removeOutputSurface(output)
+        val latch = CountDownLatch(1)
+        val cleanup = Runnable {
+            try {
+                releaseInputSurface()
+                for (output in outputSurfaces.keys.toList()) {
+                    removeOutputSurface(output)
+                }
+                if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                    makeCurrent(pbufferSurface)
+                    program?.release()
+                    program = null
+                    if (externalTextureId != 0) {
+                        GLES20.glDeleteTextures(1, intArrayOf(externalTextureId), 0)
+                        externalTextureId = 0
+                    }
+                    EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                    if (pbufferSurface != EGL14.EGL_NO_SURFACE) {
+                        EGL14.eglDestroySurface(eglDisplay, pbufferSurface)
+                        pbufferSurface = EGL14.EGL_NO_SURFACE
+                    }
+                    if (eglContext != EGL14.EGL_NO_CONTEXT) {
+                        EGL14.eglDestroyContext(eglDisplay, eglContext)
+                        eglContext = EGL14.EGL_NO_CONTEXT
+                    }
+                    EGL14.eglTerminate(eglDisplay)
+                    eglDisplay = EGL14.EGL_NO_DISPLAY
+                }
+            } finally {
+                latch.countDown()
+                glThread.quitSafely()
             }
-            if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
-                makeCurrent(pbufferSurface)
-                program?.release()
-                program = null
-                if (externalTextureId != 0) {
-                    GLES20.glDeleteTextures(1, intArrayOf(externalTextureId), 0)
-                    externalTextureId = 0
-                }
-                EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-                if (pbufferSurface != EGL14.EGL_NO_SURFACE) {
-                    EGL14.eglDestroySurface(eglDisplay, pbufferSurface)
-                    pbufferSurface = EGL14.EGL_NO_SURFACE
-                }
-                if (eglContext != EGL14.EGL_NO_CONTEXT) {
-                    EGL14.eglDestroyContext(eglDisplay, eglContext)
-                    eglContext = EGL14.EGL_NO_CONTEXT
-                }
-                EGL14.eglTerminate(eglDisplay)
-                eglDisplay = EGL14.EGL_NO_DISPLAY
-            }
+        }
+        if (Thread.currentThread() === glThread) {
+            cleanup.run()
+        } else if (glHandler.post(cleanup)) {
+            // Wait briefly so EGL window surface detaches from TextureView before an immediate rebind.
+            runCatching { latch.await(350L, TimeUnit.MILLISECONDS) }
+        } else {
             glThread.quitSafely()
         }
     }

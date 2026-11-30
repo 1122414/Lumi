@@ -20,8 +20,9 @@ internal object LumiCrashGuard {
 
     private val secretPatterns = listOf(
         Regex("""(?i)(bearer\s+)[a-zA-Z0-9._\-+/=]{6,}"""),
-        Regex("""(?i)(sk-[a-zA-Z0-9_\-]{8,})"""),
-        Regex("""(?i)((?:api[_-]?key|token|authorization|password|secret)\s*[:=]\s*)[^\s,;'"&]+"""),
+        Regex("""(?i)(sk-[a-zA-Z0-9_\-]{8,}|AIza[0-9A-Za-z_\-]{20,})"""),
+        Regex("""(?i)(["']?(?:api[_-]?key|token|authorization|password|secret|x-goog-api-key)["']?\s*[:=]\s*["']?)[^\s,;'"&}]+"""),
+        Regex("""(?i)([?&]key=)[^\s&]+"""),
         Regex("""https?://[^/\s:@]+:[^/\s@]+@"""),
     )
 
@@ -47,7 +48,8 @@ internal object LumiCrashGuard {
         result = secretPatterns[0].replace(result) { "${it.groupValues[1]}[REDACTED]" }
         result = secretPatterns[1].replace(result, "[REDACTED_KEY]")
         result = secretPatterns[2].replace(result) { "${it.groupValues[1]}[REDACTED]" }
-        result = secretPatterns[3].replace(result, "https://[REDACTED]@")
+        result = secretPatterns[3].replace(result) { "${it.groupValues[1]}[REDACTED]" }
+        result = secretPatterns[4].replace(result, "https://[REDACTED]@")
         return result
     }
 

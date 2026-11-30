@@ -18,9 +18,10 @@ internal class CapturePipeline(
     private val maxPending: Int = 4,
     private val callbackExecutor: Executor,
     private val processorExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "LumiCapturePipeline").apply { isDaemon = true }
+        Thread(runnable, "LumiCapturePipeline").apply { isDaemon = false }
     },
     private val onStateChanged: (CaptureQueueState) -> Unit = {},
+    private val onError: (Throwable) -> Unit = {},
 ) {
     private val pending = AtomicInteger(0)
     @Volatile private var closed = false
@@ -44,7 +45,8 @@ internal class CapturePipeline(
             processorExecutor.execute {
                 val result = try {
                     work()
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    runCatching { onError(t) }
                     null
                 } finally {
                     val remaining = pending.decrementAndGet().coerceAtLeast(0)

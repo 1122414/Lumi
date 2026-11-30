@@ -1,6 +1,7 @@
 package com.lumi.camera.camera
 
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.ColorSpaceTransform
 import android.util.Log
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.CaptureRequestOptions
@@ -248,12 +249,17 @@ internal class ExposureHardwareController(
                 CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX,
             )
             options.setCaptureRequestOption(
+                CaptureRequest.COLOR_CORRECTION_TRANSFORM,
+                IDENTITY_COLOR_TRANSFORM,
+            )
+            options.setCaptureRequestOption(
                 CaptureRequest.COLOR_CORRECTION_GAINS,
                 ExposureSolver.kelvinToRggbVector(resolved.wbKelvin),
             )
         } else {
             options.clearCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE)
             options.clearCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_MODE)
+            options.clearCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_TRANSFORM)
             options.clearCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_GAINS)
         }
 
@@ -285,5 +291,15 @@ internal class ExposureHardwareController(
         }.onFailure { e ->
             Log.w("LumiCamera", "Unable to apply Camera2 exposure options", e)
         }
+    }
+
+    companion object {
+        private val IDENTITY_COLOR_TRANSFORM = ColorSpaceTransform(
+            intArrayOf(
+                1, 1, 0, 1, 0, 1,
+                0, 1, 1, 1, 0, 1,
+                0, 1, 0, 1, 1, 1,
+            ),
+        )
     }
 }

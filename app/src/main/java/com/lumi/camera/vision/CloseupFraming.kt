@@ -38,13 +38,14 @@ internal object CloseupFraming {
         maxZoom: Float,
     ): Float {
         val safeMax = max(maxZoom, currentZoom)
-        val clamped = desiredZoom.coerceIn(max(currentZoom + 0.4f, 1.5f), safeMax)
+        val safeMin = min(max(currentZoom + 0.4f, 1.5f), safeMax)
+        val clamped = desiredZoom.coerceIn(safeMin, safeMax)
         val higherStops = zoomStops.filter { it > currentZoom + 0.35f && it <= safeMax + 0.05f }
         val nearestOptical = higherStops.minByOrNull { abs(it - clamped) }
         if (nearestOptical != null && abs(nearestOptical - clamped) / clamped <= 0.34f) {
             return nearestOptical
         }
-        return (round(clamped * 2f) / 2f).coerceIn(1.5f, safeMax)
+        return (round(clamped * 2f) / 2f).coerceIn(min(1.5f, safeMax), safeMax)
     }
 
     // Strict rule: only suggest portrait close-up boxes AFTER AI composition has selected a real person

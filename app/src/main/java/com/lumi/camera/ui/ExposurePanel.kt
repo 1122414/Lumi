@@ -124,6 +124,15 @@ internal fun ManualExposurePanel(
     var activeTab by remember { mutableStateOf(ManualParamTab.EV) }
     val caps = state.capabilities
     val manual = state.manual
+    androidx.compose.runtime.LaunchedEffect(caps.supportsManualSensor, caps.supportsManualWb, caps.apertures) {
+        val tabSupported = when (activeTab) {
+            ManualParamTab.EV -> true
+            ManualParamTab.ISO, ManualParamTab.SHUTTER -> caps.supportsManualSensor
+            ManualParamTab.WB -> caps.supportsManualWb
+            ManualParamTab.APERTURE -> caps.apertures.size >= 2
+        }
+        if (!tabSupported) activeTab = ManualParamTab.EV
+    }
 
     Column(
         modifier = modifier

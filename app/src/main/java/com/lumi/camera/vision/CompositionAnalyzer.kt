@@ -138,40 +138,61 @@ internal class CompositionAnalyzer(
                     val activeTracker = tracker
                     val runProactiveFace = proactiveMonitor && (captured - lastProactiveFaceCheckNs >= PROACTIVE_FACE_INTERVAL_NS)
                     if (runProactiveFace) lastProactiveFaceCheckNs = captured
-                    val input = if (request != null || watchPerson || runProactiveFace) {
-                        runCatching { InputImage.fromMediaImage(media, frame.rotation) }
-                            .onFailure { Log.w("LumiCamera", "InputImage creation failed", it) }
-                            .getOrNull()
-                    } else null
-                    val detection = input?.let {
-                        runCatching { detector?.process(it) }
-                            .onFailure { t -> Log.w("LumiCamera", "Face detection failed", t) }
-                            .getOrNull()
-                    }
-                    val objectDetection = if (request != null && input != null) {
-                        runCatching { objectDetector?.process(input) }
-                            .onFailure { t -> Log.w("LumiCamera", "Object detection failed", t) }
-                            .getOrNull()
-                    } else null
                     val runFilterPreview = filterPreviewEnabled &&
                         (captured - lastFilterPreviewNs >= FILTER_PREVIEW_INTERVAL_NS)
-                    val pixels = try {
-                        when {
-                            request != null -> SubjectPixels.read(image, frame, targetHeight = 256)
-                            activeTracker != null -> SubjectPixels.read(image, frame, targetHeight = 128)
-                            runFilterPreview -> SubjectPixels.read(image, frame, targetHeight = 96)
-                            else -> null
-                        }
-                    } finally {
-                        // ML Kit owns the media image until its tasks complete, including on a pixel-read failure.
-                        if (detection != null) runCatching { Tasks.await(detection) }
-                        if (objectDetection != null) runCatching { Tasks.await(objectDetection) }
+                    // Extract pixels via duplicated ByteBuffers BEFORE ML Kit touches the MediaImage,
+                    // eliminating concurrent plane-cursor races between SubjectPixels and ML Kit.
+                    val pixels = when {
+                        request != null -> SubjectPixels.read(image, frame, targetHeight = 256)
+                        activeTracker != null -> SubjectPixels.read(image, frame, targetHeight = 128)
+                        runFilterPreview -> SubjectPixels.read(image, frame, targetHeight = 96)
+                        else -> null
                     }
+                    // Run ML Kit detectors sequentially on the shared ImageProxy with bounded timeouts
+                    // so plane ByteBuffer positions never race and a hung task cannot deadlock `worker`.
+                    val rawFaces = if (request != null || watchPerson || runProactiveFace) {
+                        rewindPlanes(image)
+                        val faceInput = runCatching { InputImage.fromMediaImage(media, frame.rotation) }
+                            .onFailure { Log.w("LumiCamera", "InputImage creation failed", it) }
+                            .getOrNull()
+                        val detection = faceInput?.let {
+                            runCatching { detector?.process(it) }
+                                .onFailure { t -> Log.w("LumiCamera", "Face detection failed", t) }
+                                .getOrNull()
+                        }
+                        if (detection != null) {
+                            runCatching {
+                                Tasks.await(detection, MLKIT_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+                            }.onFailure { t ->
+                                Log.w("LumiCamera", "Face detection await failed", t)
+                            }.getOrNull().orEmpty()
+                        } else emptyList()
+                    } else emptyList()
+
+                    val rawObjects = if (request != null) {
+                        rewindPlanes(image)
+                        val objInput = runCatching { InputImage.fromMediaImage(media, frame.rotation) }
+                            .onFailure { Log.w("LumiCamera", "InputImage creation failed for objects", it) }
+                            .getOrNull()
+                        val objectDetection = objInput?.let {
+                            runCatching { objectDetector?.process(it) }
+                                .onFailure { t -> Log.w("LumiCamera", "Object detection failed", t) }
+                                .getOrNull()
+                        }
+                        if (objectDetection != null) {
+                            runCatching {
+                                Tasks.await(objectDetection, MLKIT_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+                            }.onFailure { t ->
+                                Log.w("LumiCamera", "Object detection await failed", t)
+                            }.getOrNull().orEmpty()
+                        } else emptyList()
+                    } else emptyList()
+
+                    rewindPlanes(image)
                     if (runFilterPreview && pixels != null) {
                         lastFilterPreviewNs = captured
                         latestFilterPreview = pixels
                     }
-                    val rawFaces = detection?.takeIf { it.isSuccessful }?.result.orEmpty()
                     val faceEntries = rawFaces.mapNotNull { f ->
                         rectToFaceBox(f.boundingBox, frame)?.let { b -> f.trackingId to b }
                     }
@@ -200,8 +221,7 @@ internal class CompositionAnalyzer(
                         else -> null
                     }
                     if (request != null) {
-                        val objectBoxes = objectDetection?.takeIf { it.isSuccessful }?.result.orEmpty()
-                            .mapNotNull { obj -> rectToFaceBox(obj.boundingBox, frame) }
+                        val objectBoxes = rawObjects.mapNotNull { obj -> rectToFaceBox(obj.boundingBox, frame) }
                         candidates = SubjectCandidates.build(faceBoxes, objectBoxes, request.tapUv)
                     }
                     val observation = Observation(captured, pose, lens, detected)
@@ -233,6 +253,7 @@ internal class CompositionAnalyzer(
             }
             deliver(result)
             if (request != null && result.pixels != null) {
+                rewindPlanes(image)
                 val bitmap = try {
                     image.toBitmap()
                 } catch (t: Throwable) {
@@ -250,10 +271,16 @@ internal class CompositionAnalyzer(
         }
     }
 
+    private fun rewindPlanes(image: ImageProxy) {
+        for (plane in image.planes) {
+            runCatching { plane.buffer.rewind() }
+        }
+    }
+
     private fun sampleLumaStats(image: ImageProxy, frame: FrameGeometry, subjectBox: FaceBox?): LumaStats? {
         val yPlane = image.planes.firstOrNull() ?: return null
-        val buf = yPlane.buffer
-        val start = buf.position()
+        val buf = yPlane.buffer.duplicate().apply { rewind() }
+        val start = 0
         val ref = frame.referenceSize
         val centerBox = subjectBox ?: FaceBox(0.32, 0.28, 0.68, 0.72)
         var sum = 0
@@ -370,5 +397,6 @@ internal class CompositionAnalyzer(
     companion object {
         private const val PROACTIVE_FACE_INTERVAL_NS = 350_000_000L
         private const val FILTER_PREVIEW_INTERVAL_NS = 360_000_000L
+        private const val MLKIT_TIMEOUT_MS = 2_500L
     }
 }

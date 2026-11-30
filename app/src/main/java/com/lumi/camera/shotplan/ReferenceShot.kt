@@ -3,15 +3,19 @@ package com.lumi.camera.shotplan
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
 import android.util.Base64
 import android.util.JsonReader
 import android.util.JsonToken
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.StringReader
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -97,14 +101,14 @@ internal object ReferenceRecipeProtocol {
         - exposure：可选，参考该图光影基调给出建议 ev(-2.5~2.5)、wb(2800~7500) 与简短 reason。
     """.trimIndent()
 
-    fun request(model: String, referenceJpeg: ByteArray): ByteArray {
+    fun request(model: String, referenceJpeg: ByteArray, includeReasoningControl: Boolean = true): ByteArray {
         val url = "data:image/jpeg;base64," + Base64.encodeToString(referenceJpeg, Base64.NO_WRAP)
         val content = JSONArray()
             .put(JSONObject().put("type", "text").put("text", prompt))
             .put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", url)))
         val messages = JSONArray().put(JSONObject().put("role", "user").put("content", content))
         val body = JSONObject().put("model", model).put("messages", messages).put("stream", false)
-        if (ChatProtocol.disablesReasoning(model)) {
+        if (includeReasoningControl && ChatProtocol.disablesReasoning(model)) {
             body.put("reasoning_effort", "none").put("max_tokens", 320)
         }
         return body.toString().toByteArray(Charsets.UTF_8)
@@ -112,12 +116,13 @@ internal object ReferenceRecipeProtocol {
 
     fun response(body: String): ReferenceRecipe? {
         val choice = JSONObject(body).getJSONArray("choices").getJSONObject(0)
-        val finish = choice.optString("finish_reason", "stop")
-        if (finish !in setOf("stop", "length", "null")) return null
+        val finish = choice.optString("finish_reason", "stop").trim().lowercase(java.util.Locale.ROOT)
+        if (finish !in setOf("stop", "length", "null", "")) return null
         val message = choice.getJSONObject("message")
-        if (!message.isNull("refusal")) return null
-        val raw = message.opt("content") as? String ?: return null
-        val content = stripMarkdownFence(raw)
+        val refusal = if (message.isNull("refusal")) "" else message.optString("refusal", "")
+        if (refusal.isNotBlank()) return null
+        val raw = ChatProtocol.extractMessageText(message) ?: return null
+        val content = ChatProtocol.extractJsonPayload(raw)
         if (content.length > 4096 || !Recommendation.hasJsonTokens(content)) return null
         val fields = runCatching {
             JsonReader(StringReader(content)).use { reader ->
@@ -161,16 +166,6 @@ internal object ReferenceRecipeProtocol {
         }
     }
 
-    private fun stripMarkdownFence(text: String): String {
-        val trimmed = text.trim()
-        if (!trimmed.startsWith("```")) return text
-        val firstNewline = trimmed.indexOf('\n')
-        if (firstNewline < 0) return text
-        val inner = trimmed.substring(firstNewline + 1)
-        val endFence = inner.lastIndexOf("```")
-        return if (endFence >= 0) inner.substring(0, endFence).trim() else text
-    }
-
     private fun readObject(reader: JsonReader, depth: Int): Map<String, Any?> {
         require(depth <= 5)
         reader.beginObject()
@@ -210,44 +205,143 @@ internal data class LoadedReferenceImage(
 )
 
 internal object ReferenceImageLoader {
+    private const val MAX_DISPLAY_SIDE = 960
+    private const val MAX_COPY_BYTES = 32L * 1024L * 1024L
+
     fun load(context: Context, uri: Uri): LoadedReferenceImage? {
-        val resolver = context.contentResolver
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) } ?: return null
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val display = decodeDisplayBitmap(context, uri) ?: return null
+        val safeDisplay = if (display.config == Bitmap.Config.ARGB_8888) {
+            display
+        } else {
+            val copied = runCatching { display.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+            display.recycle()
+            copied ?: return null
+        }
 
-        val maxRaw = max(bounds.outWidth, bounds.outHeight)
-        var sample = 1
-        while (maxRaw / (sample * 2) >= 960) sample *= 2
-
-        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-        val decoded = resolver.openInputStream(uri)?.use {
-            BitmapFactory.decodeStream(it, null, decodeOpts)
-        } ?: return null
-
-        val orientation = runCatching {
-            resolver.openInputStream(uri)?.use { input ->
-                ExifInterface(input).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-            }
-        }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
-
-        val upright = applyExifOrientation(decoded, orientation)
-        val display = scaleDown(upright, maxSide = 960)
-        if (display !== upright) upright.recycle()
-
-        val analysisBmp = scaleDown(display, maxSide = 512)
+        val analysisBmp = scaleDown(safeDisplay, maxSide = 512)
         val analysisJpeg = compressJpeg(analysisBmp, quality = 76)
-        if (analysisBmp !== display) analysisBmp.recycle()
+        if (analysisBmp !== safeDisplay) analysisBmp.recycle()
 
-        val compareBmp = scaleDown(display, maxSide = 384)
+        val compareBmp = scaleDown(safeDisplay, maxSide = 384)
         val compareJpeg = compressJpeg(compareBmp, quality = 70)
-        if (compareBmp !== display) compareBmp.recycle()
+        if (compareBmp !== safeDisplay) compareBmp.recycle()
 
         return LoadedReferenceImage(
-            displayBitmap = display,
+            displayBitmap = safeDisplay,
             analysisJpeg = analysisJpeg,
             compactCompareJpeg = compareJpeg,
         )
+    }
+
+    private fun decodeDisplayBitmap(context: Context, uri: Uri): Bitmap? {
+        // Primary path (API 28+): single-pass ImageDecoder natively handles HEIC/HEIF/HDR/AVIF
+        // and EXIF rotation without reopening single-use content streams multiple times.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val decoded = runCatching {
+                val source = ImageDecoder.createSource(context.contentResolver, uri)
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    decoder.isMutableRequired = false
+                    val w = info.size.width
+                    val h = info.size.height
+                    val longest = max(w, h)
+                    if (longest > MAX_DISPLAY_SIDE) {
+                        val ratio = MAX_DISPLAY_SIDE.toFloat() / longest.toFloat()
+                        decoder.setTargetSize(
+                            (w * ratio).roundToInt().coerceAtLeast(1),
+                            (h * ratio).roundToInt().coerceAtLeast(1),
+                        )
+                    }
+                }
+            }.onFailure {
+                Log.w("LumiRef", "ImageDecoder failed (${uri.scheme}), falling back to temp-file decode", it)
+            }.getOrNull()
+            if (decoded != null) return decoded
+        }
+
+        // Universal single-read fallback: copy stream once into cache so OEM/WeChat/PhotoPicker
+        // single-use URIs never fail on a second openInputStream() call.
+        val tempFile = runCatching {
+            File.createTempFile("lumi_ref_", ".img", context.cacheDir)
+        }.getOrNull() ?: return null
+        return try {
+            val copied = copyUriToFile(context, uri, tempFile)
+            if (!copied) {
+                Log.w("LumiRef", "Unable to open/copy reference URI stream (${uri.scheme})")
+                return null
+            }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(tempFile.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                Log.w("LumiRef", "Invalid image bounds for reference URI (${uri.scheme})")
+                return null
+            }
+            val maxRaw = max(bounds.outWidth, bounds.outHeight)
+            var sample = 1
+            while (maxRaw / (sample * 2) >= MAX_DISPLAY_SIDE) sample *= 2
+
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val decoded = BitmapFactory.decodeFile(tempFile.absolutePath, decodeOpts) ?: return null
+            val orientation = runCatching {
+                ExifInterface(tempFile.absolutePath)
+                    .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+            }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+            val upright = applyExifOrientation(decoded, orientation)
+            val display = scaleDown(upright, maxSide = MAX_DISPLAY_SIDE)
+            if (display !== upright) upright.recycle()
+            display
+        } catch (t: Throwable) {
+            Log.w("LumiRef", "Fallback decode failed (${uri.scheme})", t)
+            null
+        } finally {
+            runCatching { tempFile.delete() }
+        }
+    }
+
+    private fun copyUriToFile(context: Context, uri: Uri, dest: File): Boolean {
+        val resolver = context.contentResolver
+        val copiedFromStream = runCatching {
+            resolver.openInputStream(uri)?.use { input ->
+                dest.outputStream().use { output ->
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        total += n
+                        if (total > MAX_COPY_BYTES) return false
+                        output.write(buf, 0, n)
+                    }
+                    total > 0L
+                }
+            } ?: false
+        }.getOrDefault(false)
+        if (copiedFromStream) return true
+
+        // Some OEM providers expose openAssetFileDescriptor even when openInputStream fails.
+        return runCatching {
+            resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                afd.createInputStream().use { input ->
+                    dest.outputStream().use { output ->
+                        val buf = ByteArray(16 * 1024)
+                        var total = 0L
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            if (n == 0) continue
+                            total += n
+                            if (total > MAX_COPY_BYTES) return false
+                            output.write(buf, 0, n)
+                        }
+                        total > 0L
+                    }
+                }
+            } ?: false
+        }.getOrDefault(false)
     }
 
     private fun applyExifOrientation(src: Bitmap, orientation: Int): Bitmap {

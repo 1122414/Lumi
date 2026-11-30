@@ -79,44 +79,64 @@ internal object PhotoFilterRenderer {
         while (max(bounds.outWidth, bounds.outHeight) / sample > MAX_RENDER_EDGE) {
             sample *= 2
         }
-        val decoded = BitmapFactory.decodeByteArray(
-            jpegBytes,
-            0,
-            jpegBytes.size,
-            BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            },
-        ) ?: return null
+        val decoded = runCatching {
+            BitmapFactory.decodeByteArray(
+                jpegBytes,
+                0,
+                jpegBytes.size,
+                BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                },
+            )
+        }.getOrNull() ?: return null
 
-        val upright = applyOrientationAndMirror(decoded, orientation, mirrorHorizontal)
-        if (upright !== decoded) decoded.recycle()
+        var upright: Bitmap? = null
+        var cropped: Bitmap? = null
+        var outputBitmap: Bitmap? = null
+        return try {
+            upright = applyOrientationAndMirror(decoded, orientation, mirrorHorizontal)
+            if (upright !== decoded) decoded.recycle()
 
-        val cropped = if (aspectRatio != CaptureAspectRatio.RATIO_3_4) {
-            val rect = aspectRatio.cropRectFor(upright.width, upright.height)
-            if (rect.width < upright.width || rect.height < upright.height) {
-                Bitmap.createBitmap(upright, rect.left, rect.top, rect.width, rect.height).also {
-                    upright.recycle()
+            cropped = if (aspectRatio != CaptureAspectRatio.RATIO_3_4) {
+                val rect = aspectRatio.cropRectFor(upright.width, upright.height)
+                if (rect.width < upright.width || rect.height < upright.height) {
+                    Bitmap.createBitmap(upright, rect.left, rect.top, rect.width, rect.height).also {
+                        upright.recycle()
+                        upright = null
+                    }
+                } else {
+                    upright
                 }
             } else {
                 upright
             }
-        } else {
-            upright
-        }
 
-        val outputBitmap = try {
-            if (grade.isIdentity) cropped else renderWithOffscreenGl(cropped, grade) ?: cropped
-        } catch (e: RuntimeException) {
-            Log.w("LumiFilter", "Offscreen GL photo filter failed, saving ungraded photo", e)
-            cropped
-        }
+            val base = cropped!!
+            outputBitmap = try {
+                if (grade.isIdentity) base else renderWithOffscreenGl(base, grade) ?: base
+            } catch (t: Throwable) {
+                Log.w("LumiFilter", "Offscreen GL photo filter failed, saving ungraded photo", t)
+                base
+            }
 
-        return try {
-            writeToGallery(context, outputBitmap, exifMap, filePrefix)
+            writeToGallery(context, outputBitmap!!, exifMap, filePrefix)
+        } catch (t: Throwable) {
+            Log.e("LumiFilter", "Photo filter/save failed", t)
+            null
         } finally {
-            if (outputBitmap !== cropped) outputBitmap.recycle()
-            cropped.recycle()
+            if (outputBitmap != null && outputBitmap !== cropped && outputBitmap !== upright && outputBitmap !== decoded && !outputBitmap.isRecycled) {
+                outputBitmap.recycle()
+            }
+            if (cropped != null && cropped !== upright && cropped !== decoded && !cropped.isRecycled) {
+                cropped.recycle()
+            }
+            if (upright != null && upright !== decoded && !upright.isRecycled) {
+                upright.recycle()
+            }
+            if (!decoded.isRecycled) {
+                decoded.recycle()
+            }
         }
     }
 
@@ -126,6 +146,7 @@ internal object PhotoFilterRenderer {
         if (width <= 0 || height <= 0) return null
 
         var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
+        var eglInitialized = false
         var context: EGLContext = EGL14.EGL_NO_CONTEXT
         var surface: EGLSurface = EGL14.EGL_NO_SURFACE
         var program: GlFilterProgram? = null
@@ -136,6 +157,7 @@ internal object PhotoFilterRenderer {
             if (display == EGL14.EGL_NO_DISPLAY) return null
             val versions = IntArray(2)
             if (!EGL14.eglInitialize(display, versions, 0, versions, 1)) return null
+            eglInitialized = true
 
             val configAttribs = intArrayOf(
                 EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
@@ -153,6 +175,20 @@ internal object PhotoFilterRenderer {
                 return null
             }
             val chosen = configs[0]!!
+            val maxPbufW = IntArray(1)
+            val maxPbufH = IntArray(1)
+            val maxPbufPixels = IntArray(1)
+            EGL14.eglGetConfigAttrib(display, chosen, EGL14.EGL_MAX_PBUFFER_WIDTH, maxPbufW, 0)
+            EGL14.eglGetConfigAttrib(display, chosen, EGL14.EGL_MAX_PBUFFER_HEIGHT, maxPbufH, 0)
+            EGL14.eglGetConfigAttrib(display, chosen, EGL14.EGL_MAX_PBUFFER_PIXELS, maxPbufPixels, 0)
+            if ((maxPbufW[0] > 0 && width > maxPbufW[0]) ||
+                (maxPbufH[0] > 0 && height > maxPbufH[0]) ||
+                (maxPbufPixels[0] > 0 && width.toLong() * height.toLong() > maxPbufPixels[0].toLong())
+            ) {
+                Log.w("LumiFilter", "Image ${width}x${height} exceeds EGL pbuffer limit (${maxPbufW[0]}x${maxPbufH[0]})")
+                return null
+            }
+
             val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
             context = EGL14.eglCreateContext(display, chosen, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
             if (context == null || context == EGL14.EGL_NO_CONTEXT) return null
@@ -167,6 +203,15 @@ internal object PhotoFilterRenderer {
 
             if (!EGL14.eglMakeCurrent(display, surface, surface, context)) return null
 
+            val maxTex = IntArray(1)
+            GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, maxTex, 0)
+            if (maxTex[0] > 0 && (width > maxTex[0] || height > maxTex[0])) {
+                Log.w("LumiFilter", "Image ${width}x${height} exceeds GL_MAX_TEXTURE_SIZE (${maxTex[0]})")
+                return null
+            }
+            // Clear any pre-existing GL error flags before uploading & drawing.
+            while (GLES20.glGetError() != GLES20.GL_NO_ERROR) { /* drain */ }
+
             val texIds = IntArray(1)
             GLES20.glGenTextures(1, texIds, 0)
             texId = texIds[0]
@@ -177,6 +222,7 @@ internal object PhotoFilterRenderer {
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
             GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, source, 0)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0)
+            if (GLES20.glGetError() != GLES20.GL_NO_ERROR) return null
 
             program = GlFilterProgram(externalOes = false)
             GLES20.glViewport(0, 0, width, height)
@@ -189,15 +235,17 @@ internal object PhotoFilterRenderer {
                 seed = 7f,
             )
             GLES20.glFinish()
+            if (GLES20.glGetError() != GLES20.GL_NO_ERROR) return null
 
             val pixelBuffer = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
             GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixelBuffer)
+            if (GLES20.glGetError() != GLES20.GL_NO_ERROR) return null
             pixelBuffer.rewind()
             Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
                 copyPixelsFromBuffer(pixelBuffer)
             }
         } finally {
-            if (display != EGL14.EGL_NO_DISPLAY) {
+            if (eglInitialized && display != EGL14.EGL_NO_DISPLAY) {
                 program?.release()
                 if (texId != 0) GLES20.glDeleteTextures(1, intArrayOf(texId), 0)
                 EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
@@ -248,33 +296,66 @@ internal object PhotoFilterRenderer {
         exifMap: Map<String, String>,
         filePrefix: String,
     ): Uri? {
-        val resolver = context.contentResolver
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "${filePrefix}_${System.currentTimeMillis()}.jpg")
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            if (Build.VERSION.SDK_INT >= 29) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Lumi")
+        val tempFile = runCatching {
+            java.io.File.createTempFile("lumi_out_", ".jpg", context.cacheDir)
+        }.getOrNull() ?: return null
+        var insertedUri: Uri? = null
+        return try {
+            val compressed = tempFile.outputStream().use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)
             }
-        }
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-        val ok = resolver.openOutputStream(uri)?.use { out ->
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)
-        } == true
-        if (!ok) {
-            resolver.delete(uri, null, null)
-            return null
-        }
-        runCatching {
-            resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
-                val exif = ExifInterface(pfd.fileDescriptor)
+            if (!compressed) return null
+
+            // Write EXIF into the local staging JPEG so it works identically on API 26–36
+            // without reopening MediaStore URIs in "rw" mode across FUSE/OEM providers.
+            runCatching {
+                val exif = ExifInterface(tempFile.absolutePath)
                 exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
                 for (tag in PRESERVED_EXIF_TAGS) {
                     exifMap[tag]?.let { value -> exif.setAttribute(tag, value) }
                 }
                 exif.saveAttributes()
             }
+
+            val resolver = context.contentResolver
+            val displayName = "${filePrefix}_${System.currentTimeMillis()}.jpg"
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= 29) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Lumi")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dir = java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Lumi")
+                    runCatching { dir.mkdirs() }
+                    @Suppress("DEPRECATION")
+                    put(MediaStore.Images.Media.DATA, java.io.File(dir, displayName).absolutePath)
+                }
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+            insertedUri = uri
+            val copied = resolver.openOutputStream(uri)?.use { out ->
+                tempFile.inputStream().use { input -> input.copyTo(out) }
+                true
+            } == true
+            if (!copied) {
+                runCatching { resolver.delete(uri, null, null) }
+                return null
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                val publish = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                resolver.update(uri, publish, null, null)
+            }
+            insertedUri = null
+            uri
+        } catch (t: Throwable) {
+            insertedUri?.let { orphan -> runCatching { context.contentResolver.delete(orphan, null, null) } }
+            Log.w("LumiFilter", "Failed writing filtered JPEG to gallery", t)
+            null
+        } finally {
+            runCatching { tempFile.delete() }
         }
-        return uri
     }
 
     private const val MAX_RENDER_EDGE = 4096

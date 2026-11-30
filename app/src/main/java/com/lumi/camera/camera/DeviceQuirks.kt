@@ -20,6 +20,8 @@ internal data class DeviceQuirkProfile(
     val sdkInt: Int,
     /** Whether CameraX Extensions (AUTO/HDR) are considered stable on this OEM + API level. */
     val allowVendorExtensions: Boolean,
+    /** Whether attaching a GL SurfaceProcessor filter effect to Preview is considered stable. */
+    val allowFilterPreviewEffect: Boolean,
     /** Conservative max zoom multiplier to prevent extreme digital blur during AI tracking. */
     val maxTrackingZoomRatio: Float,
     /** Whether Camera2 manual AE override requires clearing scene/extension hooks first. */
@@ -43,6 +45,7 @@ internal object DeviceQuirks {
     ): DeviceQuirkProfile {
         val m = manufacturer.trim().lowercase(Locale.ROOT)
         val b = brand.trim().lowercase(Locale.ROOT)
+        val mdl = model.trim().lowercase(Locale.ROOT)
         val oem = when {
             "oneplus" in m || "oppo" in m || "realme" in m ||
                 "oneplus" in b || "oppo" in b || "realme" in b -> OemFamily.ONEPLUS_OPPO
@@ -55,12 +58,19 @@ internal object DeviceQuirks {
             else -> OemFamily.GENERIC
         }
 
+        // Xiaomi MIX Flip / MIX Flip 2 (2405CPX3DC / 2505APX7BC etc.) foldable HyperOS HALs can
+        // stall preview frames when CameraX Vendor Extensions are combined with analysis/effects.
+        val isXiaomiFoldable = oem == OemFamily.XIAOMI && (
+            "flip" in mdl || "fold" in mdl || "px3d" in mdl || "px7b" in mdl || "2505apx" in mdl || "2405cpx" in mdl
+        )
+
         // CameraX Extensions stabilized significantly on Android 12+ (API 31+); older OEM stacks
         // frequently misreport extension support or drop YUV analysis frames when bound together.
         // sdkInt == 0 occurs in host JVM unit tests where android.os.Build constants are uninitialized.
-        val allowExtensions = if (sdkInt == 0) true else when (oem) {
+        val allowExtensions = if (sdkInt == 0) !isXiaomiFoldable else when (oem) {
             OemFamily.GOOGLE -> sdkInt >= 30
-            OemFamily.ONEPLUS_OPPO, OemFamily.SAMSUNG, OemFamily.XIAOMI, OemFamily.VIVO -> sdkInt >= 31
+            OemFamily.XIAOMI -> sdkInt >= 31 && !isXiaomiFoldable
+            OemFamily.ONEPLUS_OPPO, OemFamily.SAMSUNG, OemFamily.VIVO -> sdkInt >= 31
             OemFamily.HUAWEI_HONOR -> sdkInt >= 33
             OemFamily.GENERIC -> sdkInt >= 31
         }
@@ -71,6 +81,7 @@ internal object DeviceQuirks {
             model = model.ifBlank { "Unknown" },
             sdkInt = sdkInt,
             allowVendorExtensions = allowExtensions,
+            allowFilterPreviewEffect = !isXiaomiFoldable,
             maxTrackingZoomRatio = 10f,
             strictManualExtensionBypass = true,
         )

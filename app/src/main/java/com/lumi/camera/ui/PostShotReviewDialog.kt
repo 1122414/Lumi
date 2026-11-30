@@ -172,7 +172,7 @@ internal fun PostShotReviewDialog(
     review: PostShotReview,
     preferenceSummary: String,
     onDismiss: () -> Unit,
-    onSavedCopy: (String, String) -> Unit,
+    onSavedCopy: (String?, String) -> Unit,
     onResetPreferences: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -186,7 +186,7 @@ internal fun PostShotReviewDialog(
     val activeProposal = review.proposals.firstOrNull { it.id == selectedProposalId }
     val activeCrop: NormalizedCrop? = activeProposal?.crop
 
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(onDismissRequest = { if (!saving) onDismiss() }) {
         Surface(
             shape = RoundedCornerShape(20.dp),
             color = LumiColors.SurfaceDark,
@@ -210,7 +210,14 @@ internal fun PostShotReviewDialog(
                             val y = (activeCrop.top * bmp.height).toInt().coerceIn(0, bmp.height - 1)
                             val w = (activeCrop.width * bmp.width).toInt().coerceIn(1, bmp.width - x)
                             val h = (activeCrop.height * bmp.height).toInt().coerceIn(1, bmp.height - y)
-                            android.graphics.Bitmap.createBitmap(bmp, x, y, w, h)
+                            runCatching { android.graphics.Bitmap.createBitmap(bmp, x, y, w, h) }.getOrDefault(bmp)
+                        }
+                    }
+                    androidx.compose.runtime.DisposableEffect(displayBmp, bmp) {
+                        onDispose {
+                            if (displayBmp !== bmp && !displayBmp.isRecycled) {
+                                displayBmp.recycle()
+                            }
                         }
                     }
                     Box(
@@ -296,17 +303,20 @@ internal fun PostShotReviewDialog(
                             onClick = {
                                 saving = true
                                 scope.launch {
-                                    val saved = withContext(Dispatchers.IO) {
-                                        PostShotRecrop.saveCroppedCopy(
-                                            context = context,
-                                            sourceUri = review.photoUri,
-                                            crop = activeProposal.crop,
-                                            suffix = activeProposal.id,
-                                        )
+                                    val saved = try {
+                                        withContext(Dispatchers.IO) {
+                                            PostShotRecrop.saveCroppedCopy(
+                                                context = context,
+                                                sourceUri = review.photoUri,
+                                                crop = activeProposal.crop,
+                                                suffix = activeProposal.id,
+                                            )
+                                        }
+                                    } finally {
+                                        saving = false
                                     }
-                                    saving = false
                                     onSavedCopy(
-                                        activeProposal.id,
+                                        if (saved != null) activeProposal.id else null,
                                         if (saved != null) "已保存「${activeProposal.title}」副本（原图已保留）"
                                         else "保存裁切副本失败，请检查存储权限。",
                                     )

@@ -137,10 +137,11 @@ internal object FilterShader {
                 c.b -= tempEff * 0.20 - tintEff * 0.05;
                 c = clamp(c, 0.0, 1.0);
 
-                // 3. Selective shadows & highlights recovery
+                // 3. Selective shadows & highlights recovery (avoid pow(0.0, y) NaN on GLES 2.0 drivers)
                 float l = lumaOf(c);
-                float shadowW = pow(1.0 - l, 2.0);
-                float highlightW = pow(l, 2.0);
+                float invL = 1.0 - l;
+                float shadowW = invL * invL;
+                float highlightW = l * l;
                 float toneDelta = uShadows * shadowW * 0.30 * paramScale + uHighlights * highlightW * 0.32 * paramScale;
                 c = clamp(c + vec3(toneDelta), 0.0, 1.0);
 
@@ -151,8 +152,8 @@ internal object FilterShader {
                 // 5. Subtle split toning (protected on skin tones)
                 float splitL = lumaOf(c);
                 float splitScale = (1.0 - 0.58 * skin) * paramScale;
-                c += uShadowTint * pow(1.0 - splitL, 1.7) * splitScale;
-                c += uHighlightTint * pow(splitL, 1.7) * splitScale;
+                c += uShadowTint * pow(max(1.0 - splitL, 0.0001), 1.7) * splitScale;
+                c += uHighlightTint * pow(max(splitL, 0.0001), 1.7) * splitScale;
                 c = clamp(c, 0.0, 1.0);
 
                 // 6. Saturation & skin-protected vibrance (or pure silver-halide monochrome)
@@ -189,11 +190,12 @@ internal object FilterShader {
                     c *= vig;
                 }
 
-                // 9. Midtone-weighted subtle film grain
+                // 9. Midtone-weighted subtle film grain (keep coords in mediump-safe range at 4K)
                 if (uGrain > 0.005) {
                     float gl = lumaOf(c);
                     float midW = 1.0 - abs(gl * 2.0 - 1.0);
-                    float n = hashNoise(gl_FragCoord.xy + vec2(uSeed * 17.3, uSeed * 31.7));
+                    vec2 grainCoord = mod(gl_FragCoord.xy, 256.0) + vec2(uSeed * 17.3, uSeed * 31.7);
+                    float n = hashNoise(grainCoord);
                     c = clamp(c + vec3(n * uGrain * (0.35 + 0.65 * midW)), 0.0, 1.0);
                 }
 
@@ -245,7 +247,12 @@ internal class GlFilterProgram(private val externalOes: Boolean) {
 
     init {
         val vs = compileShader(GLES20.GL_VERTEX_SHADER, FilterShader.VERTEX_SHADER)
-        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, FilterShader.fragmentShader(externalOes))
+        val fs = try {
+            compileShader(GLES20.GL_FRAGMENT_SHADER, FilterShader.fragmentShader(externalOes))
+        } catch (t: Throwable) {
+            GLES20.glDeleteShader(vs)
+            throw t
+        }
         program = GLES20.glCreateProgram()
         GLES20.glAttachShader(program, vs)
         GLES20.glAttachShader(program, fs)

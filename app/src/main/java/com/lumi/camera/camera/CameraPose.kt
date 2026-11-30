@@ -24,17 +24,18 @@ import kotlin.math.abs
 import kotlin.math.hypot
 
 internal class CameraPose(context: Context, private val displayRotation: Int) : SensorEventListener {
-    private val manager = context.getSystemService(SensorManager::class.java)
+    private val manager: SensorManager? = context.getSystemService(SensorManager::class.java)
     private val samples = ArrayDeque<Pair<Long, Pose>>()
 
     fun start(): Boolean {
+        val mgr = manager ?: return false
         // A shot needs relative rotation. Magnetic heading can jump as an indoor compass recalibrates.
-        val relative = manager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
-        if (relative != null && manager.registerListener(this, relative, SensorManager.SENSOR_DELAY_GAME)) return true
-        val absolute = manager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR) ?: return false
-        return manager.registerListener(this, absolute, SensorManager.SENSOR_DELAY_GAME)
+        val relative = mgr.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+        if (relative != null && mgr.registerListener(this, relative, SensorManager.SENSOR_DELAY_GAME)) return true
+        val absolute = mgr.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR) ?: return false
+        return mgr.registerListener(this, absolute, SensorManager.SENSOR_DELAY_GAME)
     }
-    fun close() = manager.unregisterListener(this)
+    fun close() { manager?.unregisterListener(this) }
 
     @Synchronized override fun onSensorChanged(e: SensorEvent) {
         if (e.sensor.type != Sensor.TYPE_GAME_ROTATION_VECTOR && e.accuracy == SensorManager.SENSOR_STATUS_UNRELIABLE) {
@@ -58,17 +59,18 @@ internal class CameraPose(context: Context, private val displayRotation: Int) : 
 }
 
 internal class AmbientLightSensor(context: Context) : SensorEventListener {
-    private val manager = context.getSystemService(SensorManager::class.java)
+    private val manager: SensorManager? = context.getSystemService(SensorManager::class.java)
     @Volatile var latestLux: Float? = null
         private set
 
     fun start(): Boolean {
-        val light = manager.getDefaultSensor(Sensor.TYPE_LIGHT) ?: return false
-        return manager.registerListener(this, light, SensorManager.SENSOR_DELAY_NORMAL)
+        val mgr = manager ?: return false
+        val light = mgr.getDefaultSensor(Sensor.TYPE_LIGHT) ?: return false
+        return mgr.registerListener(this, light, SensorManager.SENSOR_DELAY_NORMAL)
     }
 
     fun close() {
-        manager.unregisterListener(this)
+        manager?.unregisterListener(this)
         latestLux = null
     }
 
@@ -83,33 +85,39 @@ internal class AmbientLightSensor(context: Context) : SensorEventListener {
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 internal class CameraOptics(info: CameraInfo, private val readings: FocalReadings) {
     private val front = info.lensFacing == CameraSelector.LENS_FACING_FRONT
-    private val meta = Camera2CameraInfo.from(info)
-    private val focals = meta.getCameraCharacteristic(C.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-    private val physical = meta.getCameraCharacteristic(C.SENSOR_INFO_PHYSICAL_SIZE)
-    private val pixels = meta.getCameraCharacteristic(C.SENSOR_INFO_PIXEL_ARRAY_SIZE)
-    private val active = meta.getCameraCharacteristic(C.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-    private val ratioControl = Build.VERSION.SDK_INT >= 30 && meta.getCameraCharacteristic(C.CONTROL_ZOOM_RATIO_RANGE) != null
-    private val realtime = meta.getCameraCharacteristic(C.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+    private val meta = runCatching { Camera2CameraInfo.from(info) }.getOrNull()
+    private val focals = meta?.getCameraCharacteristic(C.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+    private val physical = meta?.getCameraCharacteristic(C.SENSOR_INFO_PHYSICAL_SIZE)
+    private val pixels = meta?.getCameraCharacteristic(C.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+    private val active = meta?.getCameraCharacteristic(C.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+    private val ratioControl = Build.VERSION.SDK_INT >= 30 && meta?.getCameraCharacteristic(C.CONTROL_ZOOM_RATIO_RANGE) != null
+    private val realtime = meta?.getCameraCharacteristic(C.SENSOR_INFO_TIMESTAMP_SOURCE) ==
         C.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
 
     fun capabilities(): CameraCapabilities {
-        val isoRange = meta.getCameraCharacteristic(C.SENSOR_INFO_SENSITIVITY_RANGE)
+        val isoRange = meta?.getCameraCharacteristic(C.SENSOR_INFO_SENSITIVITY_RANGE)
             ?.let { it.lower..it.upper } ?: (100..3200)
-        val shutterRange = meta.getCameraCharacteristic(C.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val shutterRange = meta?.getCameraCharacteristic(C.SENSOR_INFO_EXPOSURE_TIME_RANGE)
             ?.let { it.lower..it.upper } ?: (100_000L..1_000_000_000L)
-        val evRange = meta.getCameraCharacteristic(C.CONTROL_AE_COMPENSATION_RANGE)
+        val evRange = meta?.getCameraCharacteristic(C.CONTROL_AE_COMPENSATION_RANGE)
             ?.let { it.lower..it.upper } ?: (-12..12)
-        val evStep = meta.getCameraCharacteristic(C.CONTROL_AE_COMPENSATION_STEP)
+        val evStep = meta?.getCameraCharacteristic(C.CONTROL_AE_COMPENSATION_STEP)
             ?.toFloat()?.takeIf { it.isFinite() && it > 0f } ?: (1f / 6f)
-        val apertures = meta.getCameraCharacteristic(C.LENS_INFO_AVAILABLE_APERTURES)
+        val apertures = meta?.getCameraCharacteristic(C.LENS_INFO_AVAILABLE_APERTURES)
             ?.filter { it.isFinite() && it > 0f }?.sorted() ?: emptyList()
-        val caps = meta.getCameraCharacteristic(C.REQUEST_AVAILABLE_CAPABILITIES)
-        val hwLevel = meta.getCameraCharacteristic(C.INFO_SUPPORTED_HARDWARE_LEVEL)
-        val manualSensor = caps?.contains(C.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true ||
+        val caps = meta?.getCameraCharacteristic(C.REQUEST_AVAILABLE_CAPABILITIES)
+        val hwLevel = meta?.getCameraCharacteristic(C.INFO_SUPPORTED_HARDWARE_LEVEL)
+        val manualSensor = if (caps != null) {
+            caps.contains(C.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
+        } else {
             hwLevel == C.INFO_SUPPORTED_HARDWARE_LEVEL_3 ||
-            hwLevel == C.INFO_SUPPORTED_HARDWARE_LEVEL_FULL
-        val awbModes = meta.getCameraCharacteristic(C.CONTROL_AWB_AVAILABLE_MODES)
-        val manualWb = awbModes?.contains(C.CONTROL_AWB_MODE_OFF) == true
+                hwLevel == C.INFO_SUPPORTED_HARDWARE_LEVEL_FULL
+        }
+        val awbModes = meta?.getCameraCharacteristic(C.CONTROL_AWB_AVAILABLE_MODES)
+        val hasManualPostProcessing = caps?.contains(C.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING) == true ||
+            hwLevel == C.INFO_SUPPORTED_HARDWARE_LEVEL_FULL ||
+            hwLevel == C.INFO_SUPPORTED_HARDWARE_LEVEL_3
+        val manualWb = awbModes?.contains(C.CONTROL_AWB_MODE_OFF) == true && hasManualPostProcessing
         return CameraCapabilities(
             isoRange = isoRange,
             shutterRangeNs = shutterRange,
@@ -122,9 +130,9 @@ internal class CameraOptics(info: CameraInfo, private val readings: FocalReading
     }
 
     fun processingModes(): IspProcessingModes {
-        val edges = meta.getCameraCharacteristic(C.EDGE_AVAILABLE_EDGE_MODES)?.toSet() ?: emptySet()
-        val nr = meta.getCameraCharacteristic(C.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)?.toSet() ?: emptySet()
-        val scenes = meta.getCameraCharacteristic(C.CONTROL_AVAILABLE_SCENE_MODES)?.toSet() ?: emptySet()
+        val edges = meta?.getCameraCharacteristic(C.EDGE_AVAILABLE_EDGE_MODES)?.toSet() ?: emptySet()
+        val nr = meta?.getCameraCharacteristic(C.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)?.toSet() ?: emptySet()
+        val scenes = meta?.getCameraCharacteristic(C.CONTROL_AVAILABLE_SCENE_MODES)?.toSet() ?: emptySet()
         return IspProcessingModes(edgeModes = edges, noiseReductionModes = nr, sceneModes = scenes)
     }
 

@@ -371,6 +371,7 @@ private fun CameraScreen(
     var activeReviewDialogTarget by remember { mutableStateOf<PostShotReview?>(null) }
     var reviewBannerVisible by remember { mutableStateOf(false) }
     var galleryPhotos by remember { mutableStateOf<List<GalleryPhotoItem>>(emptyList()) }
+    var deletingPhotoIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var galleryViewerOpen by remember { mutableStateOf(false) }
     var captureQueue by remember { mutableStateOf(CaptureQueueState()) }
     var filterLiveThumbnails by remember { mutableStateOf<Map<FilterPreset, android.graphics.Bitmap>>(emptyMap()) }
@@ -379,10 +380,12 @@ private fun CameraScreen(
     var autoShotFired by remember { mutableStateOf(false) }
     var wasReady by remember { mutableStateOf(false) }
     var wasHorizonLevel by remember { mutableStateOf(false) }
+    var shutterFlashJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
     fun refreshGallery() {
         scope.launch {
-            galleryPhotos = withContext(Dispatchers.IO) { LumiGalleryStore.loadPhotos(context) }
+            val loaded = withContext(Dispatchers.IO) { LumiGalleryStore.loadPhotos(context) }
+            galleryPhotos = loaded.filterNot { it.id in deletingPhotoIds }
         }
     }
 
@@ -468,7 +471,7 @@ private fun CameraScreen(
     }
 
     LaunchedEffect(lastReview?.capturedAtMs) {
-        if (lastReview != null) {
+        if (lastReview != null && !onboardingFlow.isOverlayVisible) {
             reviewBannerVisible = true
             delay(3200L)
             reviewBannerVisible = false
@@ -476,7 +479,8 @@ private fun CameraScreen(
     }
     fun fireImmediateShutter() {
         hostView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-        scope.launch {
+        shutterFlashJob?.cancel()
+        shutterFlashJob = scope.launch {
             shutterFlashAlpha = 0.72f
             delay(75L)
             shutterFlashAlpha = 0f
@@ -498,22 +502,13 @@ private fun CameraScreen(
         }
     }
 
-    LaunchedEffect(countdownRemaining) {
-        if (countdownRemaining <= 0) return@LaunchedEffect
-        hostView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-        delay(1000L)
-        if (countdownRemaining == 1) {
-            countdownRemaining = 0
-            fireImmediateShutter()
-        } else if (countdownRemaining > 1) {
-            countdownRemaining -= 1
-        }
-    }
-
     LaunchedEffect(activeTray, bound) {
         val enabled = activeTray == BottomTray.FILTER && bound
         session.setFilterPreviewEnabled(enabled)
-        if (!enabled) return@LaunchedEffect
+        if (!enabled) {
+            filterLiveThumbnails = emptyMap()
+            return@LaunchedEffect
+        }
         while (true) {
             val thumbs = withContext(Dispatchers.Default) {
                 val square = session.captureFilterPreviewBitmap() ?: return@withContext null
@@ -524,6 +519,11 @@ private fun CameraScreen(
             }
             delay(380L)
         }
+    }
+
+    LaunchedEffect(filterState.intensity) {
+        delay(220L)
+        uiPrefs.edit().putFloat("filter_intensity", filterState.intensity).apply()
     }
 
     LaunchedEffect(focusTap?.token) {
@@ -556,6 +556,25 @@ private fun CameraScreen(
     val anyDialogOpen = cameraSettingsOpen || modelSettingsOpen || diagnosticOpen ||
         activeReviewDialogTarget != null || referenceDialogOpen || galleryViewerOpen ||
         firstLaunchConsentOpen || privacyHealthOpen || onboardingVisible
+    LaunchedEffect(countdownRemaining, bound, anyDialogOpen) {
+        if (countdownRemaining <= 0) return@LaunchedEffect
+        if (!bound || anyDialogOpen) {
+            countdownRemaining = 0
+            return@LaunchedEffect
+        }
+        hostView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        delay(1000L)
+        if (!bound || anyDialogOpen) {
+            countdownRemaining = 0
+            return@LaunchedEffect
+        }
+        if (countdownRemaining == 1) {
+            countdownRemaining = 0
+            if (!zoom.changing) fireImmediateShutter()
+        } else if (countdownRemaining > 1) {
+            countdownRemaining -= 1
+        }
+    }
     DisposableEffect(owner, bound, zoom.changing, anyDialogOpen, timerOption, countdownRemaining) {
         owner.hardwareShutterHandler = if (!anyDialogOpen) {
             {
@@ -602,8 +621,20 @@ private fun CameraScreen(
         }
     }
 
-    LaunchedEffect(frame.ready, autoShoot, autoShotFired, frame.suggestedZoom, frame.stepProgress?.satisfied) {
-        if (!autoShoot || !frame.ready || autoShotFired || frame.suggestedZoom != null || frame.stepProgress?.satisfied == false) {
+    LaunchedEffect(
+        frame.ready,
+        autoShoot,
+        autoShotFired,
+        frame.suggestedZoom,
+        frame.stepProgress?.satisfied,
+        anyDialogOpen,
+        bound,
+        zoom.changing,
+        countdownRemaining,
+    ) {
+        if (!autoShoot || !frame.ready || autoShotFired || anyDialogOpen || !bound || zoom.changing ||
+            countdownRemaining > 0 || frame.suggestedZoom != null || frame.stepProgress?.satisfied == false
+        ) {
             autoShootProgress = 0f
             return@LaunchedEffect
         }
@@ -664,10 +695,13 @@ private fun CameraScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            val allowModelConfig = BuildConfig.DEBUG || !config.managedGateway
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(10.dp))
-                    .clickable(role = Role.Button) { modelSettingsOpen = true }
+                    .clickable(enabled = allowModelConfig, role = Role.Button) {
+                        if (allowModelConfig) modelSettingsOpen = true
+                    }
                     .padding(horizontal = 4.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -916,7 +950,7 @@ private fun CameraScreen(
                     },
             ) {
                 drawAspectRatioMask(controlsState.aspectRatio)
-                drawCompositionGuides(presetSelection, showGrid)
+                drawCompositionGuides(presetSelection, showGrid, frame.meanLuma)
                 if (showPoseSilhouette) {
                     frame.poseSilhouette?.let { drawPoseSilhouette(it) }
                 }
@@ -993,8 +1027,9 @@ private fun CameraScreen(
                 )
             }
 
-            // Single clean top-center frosted guidance pill + at most one secondary action/progress chip
-            val primaryBanner = remember(
+            // Single clean top-center frosted guidance pill + anti-flicker stabilizer
+            val bannerStabilizer = remember { GuidanceBannerStabilizer() }
+            val rawBanner = remember(
                 frame,
                 bound,
                 lens.front,
@@ -1002,6 +1037,8 @@ private fun CameraScreen(
                 autoShoot,
                 autoShotFired,
                 proactivityMode,
+                viewfinderWidthPx,
+                viewfinderHeightPx,
             ) {
                 resolveGuidanceBanner(
                     frame = frame,
@@ -1011,7 +1048,38 @@ private fun CameraScreen(
                     autoShoot = autoShoot,
                     autoShotFired = autoShotFired,
                     proactivityMode = proactivityMode,
+                    viewWidthPx = viewfinderWidthPx,
+                    viewHeightPx = viewfinderHeightPx,
                 )
+            }
+            var primaryBanner by remember { mutableStateOf<GuidanceBanner?>(null) }
+            LaunchedEffect(lens.front) {
+                bannerStabilizer.reset()
+            }
+            LaunchedEffect(rawBanner, lens.front) {
+                val holdMs = if (lens.front) {
+                    GuidanceBannerStabilizer.SELFIE_HOLD_MS
+                } else {
+                    GuidanceBannerStabilizer.DEFAULT_HOLD_MS
+                }
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                val shown = bannerStabilizer.update(
+                    candidate = rawBanner,
+                    nowMs = nowMs,
+                    minHoldMs = holdMs,
+                )
+                primaryBanner = shown
+                if (shown != rawBanner && rawBanner != null) {
+                    val waitMs = bannerStabilizer.remainingHoldMs(rawBanner, nowMs, holdMs)
+                    if (waitMs > 0L) {
+                        delay(waitMs)
+                        primaryBanner = bannerStabilizer.update(
+                            candidate = rawBanner,
+                            nowMs = android.os.SystemClock.elapsedRealtime(),
+                            minHoldMs = holdMs,
+                        )
+                    }
+                }
             }
             Column(
                 modifier = Modifier
@@ -1285,7 +1353,6 @@ private fun CameraScreen(
                         session.selectFilterPreset(preset)
                     },
                     onIntensityChange = { value ->
-                        uiPrefs.edit().putFloat("filter_intensity", value).apply()
                         session.setFilterIntensity(value)
                     },
                     onToggleAiAdaptive = { enabled ->
@@ -1458,15 +1525,30 @@ private fun CameraScreen(
             onDismiss = { cameraSettingsOpen = false },
         )
     }
+    var dialogCrashCount by remember { mutableIntStateOf(0) }
+    var dialogCrashSummary by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(firstLaunchConsentOpen, privacyHealthOpen) {
+        if (firstLaunchConsentOpen || privacyHealthOpen) {
+            val (cnt, summary) = withContext(Dispatchers.IO) {
+                LumiCrashGuard.crashCount(context) to LumiCrashGuard.latestCrashSummary(context)
+            }
+            dialogCrashCount = cnt
+            dialogCrashSummary = summary
+        }
+    }
     if (firstLaunchConsentOpen || privacyHealthOpen) {
         val isFirst = firstLaunchConsentOpen
         PrivacyAndHealthDialog(
             firstLaunch = isFirst,
-            crashCount = LumiCrashGuard.crashCount(context),
-            latestCrashSummary = LumiCrashGuard.latestCrashSummary(context),
+            crashCount = dialogCrashCount,
+            latestCrashSummary = dialogCrashSummary,
             onClearLocalData = {
                 session.resetPreferences()
-                LumiCrashGuard.clearLogs(context)
+                scope.launch {
+                    withContext(Dispatchers.IO) { LumiCrashGuard.clearLogs(context) }
+                    dialogCrashCount = 0
+                    dialogCrashSummary = null
+                }
                 LumiTelemetry.reset()
                 onMessage("已清除本地偏好与运行日志")
                 privacyHealthOpen = false
@@ -1516,9 +1598,15 @@ private fun CameraScreen(
                 }
             },
             onDeletePhoto = { item ->
+                if (item.id in deletingPhotoIds) return@LumiGalleryViewerDialog
+                deletingPhotoIds = deletingPhotoIds + item.id
                 scope.launch {
-                    val deleted = withContext(Dispatchers.IO) {
-                        LumiGalleryStore.deletePhoto(context, item.uri)
+                    val deleted = try {
+                        withContext(Dispatchers.IO) {
+                            LumiGalleryStore.deletePhoto(context, item.uri)
+                        }
+                    } finally {
+                        deletingPhotoIds = deletingPhotoIds - item.id
                     }
                     if (deleted) {
                         if (lastReview?.photoUri == item.uri) lastReview = null
@@ -1540,8 +1628,10 @@ private fun CameraScreen(
             preferenceSummary = session.preferenceSummary(),
             onDismiss = { activeReviewDialogTarget = null },
             onSavedCopy = { proposalId, msg ->
-                session.recordRecropPreference(proposalId)
-                refreshGallery()
+                if (proposalId != null) {
+                    session.recordRecropPreference(proposalId)
+                    refreshGallery()
+                }
                 onMessage(msg)
             },
             onResetPreferences = session::resetPreferences,

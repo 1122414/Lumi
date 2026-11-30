@@ -75,6 +75,9 @@ internal class SubjectSegmenter(private val context: Context) : AutoCloseable {
             }
         } catch (t: Throwable) {
             Log.w("LumiCamera", "Subject segmentation failed; falling back gracefully", t)
+            if (engine == null || t is OutOfMemoryError || t is UnsatisfiedLinkError) {
+                unavailable = true
+            }
             close()
             null
         } finally {

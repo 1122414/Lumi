@@ -6,7 +6,7 @@ import com.lumi.camera.camera.FrameGeometry
 // All samples use the same upright, cropped coordinates as the model JPEG.
 internal class SubjectPixels(val width: Int, val height: Int, private val pixels: IntArray) {
     fun at(x: Double, y: Double): Int? {
-        if (x < 0 || x >= 1 || y < 0 || y >= 1) return null
+        if (x !in 0.0..<1.0 || y !in 0.0..<1.0) return null
         return pixels[(y * height).toInt() * width + (x * width).toInt()]
     }
 
@@ -36,12 +36,12 @@ internal class SubjectPixels(val width: Int, val height: Int, private val pixels
             val y = planes[0]
             val u = planes[1]
             val v = planes[2]
-            val yb = y.buffer
-            val ub = u.buffer
-            val vb = v.buffer
-            val yStart = yb.position()
-            val uStart = ub.position()
-            val vStart = vb.position()
+            val yb = y.buffer.duplicate().apply { rewind() }
+            val ub = u.buffer.duplicate().apply { rewind() }
+            val vb = v.buffer.duplicate().apply { rewind() }
+            val yStart = 0
+            val uStart = 0
+            val vStart = 0
             val yLimit = yb.limit()
             val uLimit = ub.limit()
             val vLimit = vb.limit()

@@ -83,6 +83,97 @@ internal data class GuidanceBanner(
     val subtle: Boolean = false,
 )
 
+/**
+ * Prevents top guidance text from flickering frame-to-frame when hands move (especially during selfies).
+ * Urgent state transitions (ready/cleared/initial) apply immediately; regular directional text holds
+ * for at least [minHoldMs] before switching.
+ */
+internal class GuidanceBannerStabilizer {
+    private var current: GuidanceBanner? = null
+    private var lastChangedMs: Long = 0L
+
+    fun update(candidate: GuidanceBanner?, nowMs: Long, minHoldMs: Long = DEFAULT_HOLD_MS): GuidanceBanner? {
+        val prev = current
+        if (candidate == null) {
+            current = null
+            lastChangedMs = nowMs
+            return null
+        }
+        if (prev == null) {
+            current = candidate
+            lastChangedMs = nowMs
+            return candidate
+        }
+        if (candidate.text == prev.text && candidate.ready == prev.ready) {
+            current = candidate
+            return candidate
+        }
+        if (isUrgentTransition(prev, candidate) || nowMs - lastChangedMs >= minHoldMs) {
+            current = candidate
+            lastChangedMs = nowMs
+        }
+        return current
+    }
+
+    fun remainingHoldMs(candidate: GuidanceBanner?, nowMs: Long, minHoldMs: Long = DEFAULT_HOLD_MS): Long {
+        val prev = current ?: return 0L
+        if (candidate == null) return 0L
+        if (candidate.text == prev.text && candidate.ready == prev.ready) return 0L
+        if (isUrgentTransition(prev, candidate)) return 0L
+        val elapsed = (nowMs - lastChangedMs).coerceAtLeast(0L)
+        return (minHoldMs - elapsed).coerceAtLeast(0L)
+    }
+
+    private fun isUrgentTransition(prev: GuidanceBanner, candidate: GuidanceBanner): Boolean {
+        return candidate.ready != prev.ready ||
+            prev.subtle ||
+            candidate.subtle ||
+            isStatusText(prev.text) ||
+            isStatusText(candidate.text)
+    }
+
+    private fun isStatusText(text: String): Boolean {
+        return text.startsWith("正在") ||
+            text.startsWith("已锁定") ||
+            text.startsWith("已识别") ||
+            text.startsWith("未检测到") ||
+            text.startsWith("推荐") ||
+            text.startsWith("服务返回") ||
+            text.startsWith("当前模型") ||
+            text.startsWith("未找到模型") ||
+            text.startsWith("接口额度") ||
+            text.startsWith("网络")
+    }
+
+    fun reset() {
+        current = null
+        lastChangedMs = 0L
+    }
+
+    companion object {
+        const val DEFAULT_HOLD_MS = 1_300L
+        const val SELFIE_HOLD_MS = 1_650L
+    }
+}
+
+internal fun directionalMoveCue(
+    ring: Point?,
+    viewWidthPx: Float,
+    viewHeightPx: Float,
+): String? {
+    if (ring == null || viewWidthPx <= 0f || viewHeightPx <= 0f) return null
+    val dx = (ring.x - viewWidthPx * 0.5f) / viewWidthPx
+    val dy = (ring.y - viewHeightPx * 0.5f) / viewHeightPx
+    val absX = abs(dx)
+    val absY = abs(dy)
+    if (absX < 0.045f && absY < 0.045f) return "微调对准绿环"
+    return if (absX >= absY) {
+        if (dx > 0f) "往右移一点" else "往左移一点"
+    } else {
+        if (dy < 0f) "稍微抬高一点" else "稍微放低一点"
+    }
+}
+
 internal fun resolveGuidanceBanner(
     frame: Viewfinder,
     bound: Boolean,
@@ -91,46 +182,56 @@ internal fun resolveGuidanceBanner(
     autoShoot: Boolean,
     autoShotFired: Boolean,
     proactivityMode: ProactivityMode,
+    viewWidthPx: Float = 0f,
+    viewHeightPx: Float = 0f,
 ): GuidanceBanner? {
     val rollWarn = frame.rollDeg?.let { abs(it) > PoseGuidance.READY_MAX_ROLL_DEG } == true
     val pendingStep = frame.stepProgress?.takeIf { !it.satisfied }
-    val secondaryTip = when {
-        frame.directorCue != null -> "${frame.directorCue.category.badge} · ${frame.directorCue.tip}"
-        frame.lightGuidance?.isActionable == true -> frame.lightGuidance.tip
-        else -> null
+    val secondaryTip = if (front) {
+        null
+    } else {
+        when {
+            frame.directorCue != null -> frame.directorCue.tip
+            frame.lightGuidance?.isActionable == true -> frame.lightGuidance.tip
+            else -> null
+        }
     }
+    val moveCue = directionalMoveCue(frame.ring, viewWidthPx, viewHeightPx)
+    val cloudRefining = recommendationStatus != null &&
+        (recommendationStatus.contains("正在") || recommendationStatus.contains("构图…"))
     return when {
         !bound -> GuidanceBanner(if (front) "正在打开前置相机" else "正在打开后置相机", subtle = true)
-        recommendationStatus != null && frame.hasTarget && frame.isOfflineBaseline -> GuidanceBanner(
-            text = frame.reason ?: "端侧构图已就绪",
-            subtitle = recommendationStatus,
+        cloudRefining && frame.hasTarget && frame.isOfflineBaseline && frame.ring != null && !frame.viewpointDrifted -> GuidanceBanner(
+            text = when {
+                frame.ready && autoShoot && !autoShotFired -> "构图就绪 · 自动拍摄中"
+                frame.ready -> "稳住 · 可以拍"
+                rollWarn -> "轻轻调平手机"
+                else -> moveCue ?: frame.reason ?: "端侧构图已就绪"
+            },
+            subtitle = if (front) null else "云端精修中…",
             ready = frame.ready,
         )
         recommendationStatus != null -> GuidanceBanner(recommendationStatus)
         frame.ready && autoShoot && !autoShotFired -> GuidanceBanner("构图就绪 · 自动拍摄中", ready = true)
-        frame.ready && pendingStep != null -> GuidanceBanner("构图已对齐 · ${pendingStep.direction.label}更干净", ready = true)
+        frame.ready && pendingStep != null -> GuidanceBanner("构图就绪 · ${pendingStep.direction.label}", ready = true)
         frame.ready -> GuidanceBanner(
-            text = frame.reason?.let { "构图就绪 · $it" } ?: "构图就绪 · 可以拍",
+            text = "稳住 · 可以拍",
             subtitle = secondaryTip,
             ready = true,
         )
-        frame.viewpointDrifted -> GuidanceBanner(
-            text = "视角已偏离，请回到推荐仰俯角",
-            subtitle = frame.reason,
-        )
-        frame.evidence == GuideEvidence.RETURN_DIRECTION -> GuidanceBanner(
-            text = frame.reason?.let { "返回推荐方向 · $it" } ?: "返回推荐构图方向",
-        )
+        frame.viewpointDrifted -> GuidanceBanner("回到刚才的拍摄角度")
+        frame.evidence == GuideEvidence.RETURN_DIRECTION -> GuidanceBanner("转回推荐构图方向")
         frame.hasTarget && frame.ring == null -> GuidanceBanner("正在找回主体")
-        frame.hasTarget && rollWarn -> GuidanceBanner(
-            text = frame.reason?.let { "$it · 调平画面" } ?: "轻轻调平画面",
-            subtitle = secondaryTip,
+        frame.hasTarget && rollWarn -> GuidanceBanner("轻轻调平手机")
+        frame.hasTarget && moveCue != null -> GuidanceBanner(
+            text = moveCue,
+            subtitle = if (front) null else frame.reason,
         )
         frame.reason != null -> GuidanceBanner(
             text = frame.reason,
             subtitle = secondaryTip,
         )
-        frame.directorCue != null -> GuidanceBanner("${frame.directorCue.category.badge} · ${frame.directorCue.tip}")
+        frame.directorCue != null && !front -> GuidanceBanner(frame.directorCue.tip)
         proactivityMode == ProactivityMode.QUIET -> null
         else -> null
     }
@@ -395,13 +496,6 @@ internal fun LastPhotoThumbSlot(
     processingCount: Int,
     onClick: () -> Unit,
 ) {
-    val infinite = rememberInfiniteTransition(label = "capture queue ring")
-    val spinDeg by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
-        label = "capture spin",
-    )
     val context = LocalContext.current
     val thumb by produceState<android.graphics.Bitmap?>(null, photoUri, cacheKey) {
         value = if (photoUri == null) null else withContext(Dispatchers.IO) {
@@ -451,19 +545,31 @@ internal fun LastPhotoThumbSlot(
         }
 
         if (processingCount > 0) {
-            Canvas(Modifier.fillMaxSize()) {
-                val stroke = 2.dp.toPx()
-                drawArc(
-                    color = LumiColors.Ivory,
-                    startAngle = spinDeg,
-                    sweepAngle = 110f,
-                    useCenter = false,
-                    topLeft = Offset(stroke / 2f, stroke / 2f),
-                    size = Size(size.width - stroke, size.height - stroke),
-                    style = Stroke(width = stroke, cap = StrokeCap.Round),
-                )
-            }
+            ProcessingSpinnerRing()
         }
+    }
+}
+
+@Composable
+private fun ProcessingSpinnerRing() {
+    val infinite = rememberInfiniteTransition(label = "capture queue ring")
+    val spinDeg by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
+        label = "capture spin",
+    )
+    Canvas(Modifier.fillMaxSize()) {
+        val stroke = 2.dp.toPx()
+        drawArc(
+            color = LumiColors.Ivory,
+            startAngle = spinDeg,
+            sweepAngle = 110f,
+            useCenter = false,
+            topLeft = Offset(stroke / 2f, stroke / 2f),
+            size = Size(size.width - stroke, size.height - stroke),
+            style = Stroke(width = stroke, cap = StrokeCap.Round),
+        )
     }
 }
 
@@ -600,40 +706,85 @@ internal fun DrawScope.drawTapReticle(tap: Point) {
     drawCircle(color, 2.8.dp.toPx(), center)
 }
 
-internal fun DrawScope.drawCompositionGuides(selection: PresetSelection, showBaseGrid: Boolean) {
+private fun DrawScope.drawHighContrastLine(
+    color: Color,
+    shadowAlpha: Float,
+    start: Offset,
+    end: Offset,
+    strokeWidth: Float,
+    pathEffect: PathEffect? = null,
+) {
+    drawLine(
+        color = Color.Black.copy(alpha = shadowAlpha),
+        start = start,
+        end = end,
+        strokeWidth = strokeWidth + 1.15.dp.toPx(),
+        pathEffect = pathEffect,
+    )
+    drawLine(
+        color = color,
+        start = start,
+        end = end,
+        strokeWidth = strokeWidth,
+        pathEffect = pathEffect,
+    )
+}
+
+internal fun DrawScope.drawCompositionGuides(
+    selection: PresetSelection,
+    showBaseGrid: Boolean,
+    meanLuma: Int? = null,
+) {
     val w = size.width
     val h = size.height
-    val baseGridColor = Color.White.copy(alpha = 0.16f)
-    val lineColor = Color.White.copy(alpha = 0.24f)
-    val accentColor = LumiColors.Ivory.copy(alpha = 0.62f)
-    val stroke = 0.85.dp.toPx()
+    val brightScene = (meanLuma ?: 0) >= 165
+    val baseShadowAlpha = if (brightScene) 0.46f else 0.30f
+    val lineShadowAlpha = if (brightScene) 0.50f else 0.36f
+    val accentShadowAlpha = if (brightScene) 0.54f else 0.42f
+
+    val baseGridColor = Color.White.copy(alpha = if (brightScene) 0.64f else 0.42f)
+    val lineColor = Color.White.copy(alpha = if (brightScene) 0.74f else 0.52f)
+    val accentColor = LumiColors.Ivory.copy(alpha = if (brightScene) 0.92f else 0.78f)
+    val stroke = (if (brightScene) 1.05f else 0.95f).dp.toPx()
+    val accentStroke = (if (brightScene) 1.25f else 1.15f).dp.toPx()
     val dash = PathEffect.dashPathEffect(floatArrayOf(8.dp.toPx(), 6.dp.toPx()))
     when (selection.preset) {
         CompositionPreset.AUTO -> {
             if (showBaseGrid) {
-                drawLine(baseGridColor, Offset(w / 3f, 0f), Offset(w / 3f, h), stroke)
-                drawLine(baseGridColor, Offset(w * 2f / 3f, 0f), Offset(w * 2f / 3f, h), stroke)
-                drawLine(baseGridColor, Offset(0f, h / 3f), Offset(w, h / 3f), stroke)
-                drawLine(baseGridColor, Offset(0f, h * 2f / 3f), Offset(w, h * 2f / 3f), stroke)
+                drawHighContrastLine(baseGridColor, baseShadowAlpha, Offset(w / 3f, 0f), Offset(w / 3f, h), stroke)
+                drawHighContrastLine(baseGridColor, baseShadowAlpha, Offset(w * 2f / 3f, 0f), Offset(w * 2f / 3f, h), stroke)
+                drawHighContrastLine(baseGridColor, baseShadowAlpha, Offset(0f, h / 3f), Offset(w, h / 3f), stroke)
+                drawHighContrastLine(baseGridColor, baseShadowAlpha, Offset(0f, h * 2f / 3f), Offset(w, h * 2f / 3f), stroke)
             }
         }
         CompositionPreset.RULE_OF_THIRDS -> {
-            val leftColor = if (selection.activeThirdSide == CompositionChoice.LEFT_THIRD) accentColor else lineColor
-            val rightColor = if (selection.activeThirdSide == CompositionChoice.RIGHT_THIRD) accentColor else lineColor
-            drawLine(leftColor, Offset(w / 3f, 0f), Offset(w / 3f, h), stroke)
-            drawLine(rightColor, Offset(w * 2f / 3f, 0f), Offset(w * 2f / 3f, h), stroke)
-            drawLine(lineColor, Offset(0f, h / 3f), Offset(w, h / 3f), stroke)
-            drawLine(lineColor, Offset(0f, h * 2f / 3f), Offset(w, h * 2f / 3f), stroke)
+            val leftActive = selection.activeThirdSide == CompositionChoice.LEFT_THIRD
+            drawHighContrastLine(
+                if (leftActive) accentColor else lineColor,
+                if (leftActive) accentShadowAlpha else lineShadowAlpha,
+                Offset(w / 3f, 0f),
+                Offset(w / 3f, h),
+                if (leftActive) accentStroke else stroke,
+            )
+            drawHighContrastLine(
+                if (!leftActive) accentColor else lineColor,
+                if (!leftActive) accentShadowAlpha else lineShadowAlpha,
+                Offset(w * 2f / 3f, 0f),
+                Offset(w * 2f / 3f, h),
+                if (!leftActive) accentStroke else stroke,
+            )
+            drawHighContrastLine(lineColor, lineShadowAlpha, Offset(0f, h / 3f), Offset(w, h / 3f), stroke)
+            drawHighContrastLine(lineColor, lineShadowAlpha, Offset(0f, h * 2f / 3f), Offset(w, h * 2f / 3f), stroke)
         }
         CompositionPreset.SYMMETRY -> {
-            drawLine(accentColor, Offset(w / 2f, 0f), Offset(w / 2f, h), stroke)
-            drawLine(lineColor, Offset(0f, h / 2f), Offset(w, h / 2f), stroke)
+            drawHighContrastLine(accentColor, accentShadowAlpha, Offset(w / 2f, 0f), Offset(w / 2f, h), accentStroke)
+            drawHighContrastLine(lineColor, lineShadowAlpha, Offset(0f, h / 2f), Offset(w, h / 2f), stroke)
         }
         CompositionPreset.TIGHT -> {
-            drawLine(accentColor, Offset(0f, h * 0.14f), Offset(w, h * 0.14f), stroke, pathEffect = dash)
+            drawHighContrastLine(accentColor, accentShadowAlpha, Offset(0f, h * 0.14f), Offset(w, h * 0.14f), accentStroke, pathEffect = dash)
         }
         CompositionPreset.HEADROOM -> {
-            drawLine(accentColor, Offset(0f, h * 0.24f), Offset(w, h * 0.24f), stroke, pathEffect = dash)
+            drawHighContrastLine(accentColor, accentShadowAlpha, Offset(0f, h * 0.24f), Offset(w, h * 0.24f), accentStroke, pathEffect = dash)
         }
     }
 }

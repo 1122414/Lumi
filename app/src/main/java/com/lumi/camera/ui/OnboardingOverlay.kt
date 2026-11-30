@@ -96,7 +96,7 @@ internal fun OnboardingOverlay(
         val containerMaxHeight = maxHeight
 
         val rawTargetRect = flow.step.target?.let { anchorsInRoot[it] }
-        val targetRect = rawTargetRect?.let { rect ->
+        val targetRect = if (maxWidthPx >= 16f && maxHeightPx >= 16f) rawTargetRect?.let { rect ->
             val padPx = with(density) {
                 when (flow.step.target) {
                     OnboardingTarget.AI_GUIDANCE -> 8.dp.toPx()
@@ -112,7 +112,7 @@ internal fun OnboardingOverlay(
                 right = (rect.right - overlayOrigin.x + padPx).coerceIn(8f, maxWidthPx - 4f),
                 bottom = (rect.bottom - overlayOrigin.y + padPx).coerceIn(8f, maxHeightPx - 4f),
             )
-        }
+        } else null
 
         // Spotlight scrim: leaves live viewfinder visible, dims non-target zones gently
         val scrimAlpha = when (flow.step) {

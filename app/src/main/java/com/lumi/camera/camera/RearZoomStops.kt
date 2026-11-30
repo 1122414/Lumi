@@ -13,7 +13,7 @@ import kotlin.math.round
 
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 internal fun rearZoomStops(context: Context, camera: CameraInfo): List<Float> {
-    val manager = context.getSystemService(CameraManager::class.java)
+    val manager = context.getSystemService(CameraManager::class.java) ?: return listOf(1f)
     fun read(id: String): C? = try {
         manager.getCameraCharacteristics(id)
     } catch (_: CameraAccessException) {
@@ -23,7 +23,8 @@ internal fun rearZoomStops(context: Context, camera: CameraInfo): List<Float> {
     } catch (_: SecurityException) {
         null
     }
-    val logical = read(Camera2CameraInfo.from(camera).cameraId) ?: return listOf(1f)
+    val cameraId = runCatching { Camera2CameraInfo.from(camera).cameraId }.getOrNull() ?: return listOf(1f)
+    val logical = read(cameraId) ?: return listOf(1f)
     fun focalScales(meta: C): List<Float> {
         val size = meta[C.SENSOR_INFO_PHYSICAL_SIZE] ?: return emptyList()
         val diagonal = hypot(size.width, size.height)

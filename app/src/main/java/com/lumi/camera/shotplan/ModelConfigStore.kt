@@ -16,48 +16,98 @@ import javax.crypto.spec.GCMParameterSpec
 internal class ModelConfigStore(context: Context) {
     private val prefs = context.getSharedPreferences("model_settings", Context.MODE_PRIVATE)
 
-    fun read(): ModelConfig = initialModelConfig(
-        hasSaved = prefs.contains("ciphertext"),
-        debug = BuildConfig.DEBUG,
-        saved = {
-            // A restored preference file can outlive its Keystore key. Keep the endpoint editable.
-            val apiKey = try {
+    fun read(): ModelConfig {
+        val hasCipher = prefs.contains("ciphertext")
+        var decryptedAddress = ""
+        var decryptedModel = ""
+        var decryptedKey = ""
+        var decryptFailed = false
+        if (hasCipher) {
+            decryptedAddress = prefs.getString("address", "").orEmpty()
+            decryptedModel = prefs.getString("model", "").orEmpty()
+            decryptedKey = try {
                 val key = checkNotNull(storedKey())
                 val cipher = Cipher.getInstance(TRANSFORMATION)
                 cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, decode("iv")))
                 cipher.doFinal(decode("ciphertext")).toString(Charsets.UTF_8)
-            } catch (_: Exception) { "" }
-            ModelConfig(prefs.getString("address", "").orEmpty(), prefs.getString("model", "").orEmpty(), apiKey)
-        },
-        defaults = {
-            ModelConfig(BuildConfig.LUMI_LLM_BASE_URL, BuildConfig.LUMI_LLM_MODEL, BuildConfig.LUMI_LLM_API_KEY)
-        },
-        managedGateway = {
-            val gwUrl = BuildConfig.LUMI_GATEWAY_URL
-            val gwModel = BuildConfig.LUMI_GATEWAY_MODEL.ifBlank { "lumi-director" }
-            if (gwUrl.isNotBlank()) {
-                ModelConfig(address = gwUrl, model = gwModel, apiKey = "", managedGateway = true)
-            } else null
-        },
-    )
+            } catch (_: Exception) {
+                decryptFailed = true
+                ""
+            }
+        }
+        // If a restored preference file lost its Keystore key and has no usable endpoint,
+        // allow Release managedGateway fallback instead of permanently bricking cloud AI.
+        val hasUsableSaved = hasCipher && !(decryptFailed && decryptedAddress.isBlank())
+        return initialModelConfig(
+            hasSaved = hasUsableSaved,
+            debug = BuildConfig.DEBUG,
+            saved = { ModelConfig(decryptedAddress, decryptedModel, decryptedKey) },
+            defaults = {
+                ModelConfig(BuildConfig.LUMI_LLM_BASE_URL, BuildConfig.LUMI_LLM_MODEL, BuildConfig.LUMI_LLM_API_KEY)
+            },
+            managedGateway = {
+                val gwUrl = BuildConfig.LUMI_GATEWAY_URL
+                val gwModel = BuildConfig.LUMI_GATEWAY_MODEL.ifBlank { "lumi-director" }
+                val gwToken = BuildConfig.LUMI_GATEWAY_TOKEN
+                if (gwUrl.isNotBlank() && chatEndpoint(gwUrl, BuildConfig.DEBUG) != null) {
+                    ModelConfig(address = gwUrl, model = gwModel, apiKey = gwToken, managedGateway = true)
+                } else null
+            },
+        )
+    }
 
     // The IO worker checks commit's result before the camera switches configurations.
     @SuppressLint("ApplySharedPref", "UseKtx")
-    fun save(config: ModelConfig): Boolean = try {
-        val key = storedKey() ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE).run {
-            init(KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256).build())
+    fun save(config: ModelConfig): Boolean {
+        val encryptedPair = encryptWithSelfHeal(config.apiKey) ?: return false
+        val (iv, ciphertext) = encryptedPair
+        return try {
+            prefs.edit().putString("address", config.address).putString("model", config.model)
+                .putString("iv", Base64.encodeToString(iv, Base64.NO_WRAP))
+                .putString("ciphertext", Base64.encodeToString(ciphertext, Base64.NO_WRAP)).commit()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun encryptWithSelfHeal(apiKey: String): Pair<ByteArray, ByteArray>? {
+        repeat(2) { attempt ->
+            try {
+                val key = storedKey() ?: generateSecretKey()
+                val cipher = Cipher.getInstance(TRANSFORMATION)
+                cipher.init(Cipher.ENCRYPT_MODE, key)
+                val encrypted = cipher.doFinal(apiKey.toByteArray(Charsets.UTF_8))
+                return cipher.iv to encrypted
+            } catch (_: Exception) {
+                if (attempt == 0) {
+                    // Keystore key may have been invalidated after OS update / TEE reset; recreate once.
+                    runCatching { deleteStoredKey() }
+                } else {
+                    return null
+                }
+            }
+        }
+        return null
+    }
+
+    private fun generateSecretKey(): SecretKey =
+        KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE).run {
+            init(
+                KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build(),
+            )
             generateKey()
         }
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, key)
-        val encrypted = cipher.doFinal(config.apiKey.toByteArray(Charsets.UTF_8))
-        prefs.edit().putString("address", config.address).putString("model", config.model)
-            .putString("iv", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
-            .putString("ciphertext", Base64.encodeToString(encrypted, Base64.NO_WRAP)).commit()
-    } catch (_: Exception) { false }
+
+    private fun deleteStoredKey() {
+        KeyStore.getInstance(KEYSTORE).run {
+            load(null)
+            if (containsAlias(ALIAS)) deleteEntry(ALIAS)
+        }
+    }
 
     var lastFailed: Boolean
         get() = prefs.getBoolean("last_failed", false)

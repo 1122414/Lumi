@@ -2,6 +2,8 @@ package com.lumi.camera.camera
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import com.lumi.camera.BuildConfig
 import com.lumi.camera.shotplan.AiExposureSuggestion
@@ -27,6 +29,9 @@ internal class ReferenceSessionController(
     private val onMessage: (String) -> Unit,
     private val onRecipeExposure: (AiExposureSuggestion) -> Unit,
 ) {
+    private val timeoutHandler = Handler(Looper.getMainLooper())
+    private var timeoutRunnable: Runnable? = null
+
     var state: ReferenceUiState = ReferenceUiState()
         private set
 
@@ -40,55 +45,71 @@ internal class ReferenceSessionController(
     val currentRecipe: ReferenceRecipe?
         get() = state.recipe
 
-    fun loadImage(uri: Uri) {
-        val gen = ++generation
+    private fun cancelActiveCall() {
+        timeoutRunnable?.let(timeoutHandler::removeCallbacks)
+        timeoutRunnable = null
         activeCall?.cancel(networkExecutor)
         activeCall = null
+    }
+
+    fun loadImage(uri: Uri) {
+        if (isDisposed()) return
+        val gen = ++generation
+        cancelActiveCall()
         analysisJpeg = null
         compareJpeg = null
         state = ReferenceUiState(analyzing = true)
         onStateChanged(state)
-        workerExecutor.execute {
-            val loaded = runCatching { ReferenceImageLoader.load(context, uri) }.getOrNull()
-            mainExecutor.execute {
-                if (isDisposed() || gen != generation) return@execute
-                if (loaded == null) {
-                    state = ReferenceUiState(errorMessage = "无法读取参考图，请换一张图片重试。")
+        val submitted = runCatching {
+            workerExecutor.execute {
+                val loaded = runCatching { ReferenceImageLoader.load(context, uri) }.getOrNull()
+                mainExecutor.execute {
+                    if (isDisposed() || gen != generation) {
+                        loaded?.displayBitmap?.let { bmp -> runCatching { if (!bmp.isRecycled) bmp.recycle() } }
+                        return@execute
+                    }
+                    if (loaded == null) {
+                        state = ReferenceUiState(errorMessage = "无法读取参考图，请换一张图片重试。")
+                        onStateChanged(state)
+                        onMessage("无法读取参考图，请换一张图片。")
+                        return@execute
+                    }
+                    analysisJpeg = loaded.analysisJpeg
+                    compareJpeg = loaded.compactCompareJpeg
+                    val configured = currentConfig().validationError(BuildConfig.DEBUG) == null
+                    state = ReferenceUiState(
+                        previewBitmap = loaded.displayBitmap,
+                        overlayEnabled = false,
+                        overlayAlpha = 0.25f,
+                        analyzing = configured,
+                        recipe = null,
+                        errorMessage = null,
+                    )
                     onStateChanged(state)
-                    onMessage("无法读取参考图，请换一张图片。")
-                    return@execute
-                }
-                analysisJpeg = loaded.analysisJpeg
-                compareJpeg = loaded.compactCompareJpeg
-                val configured = currentConfig().validationError(BuildConfig.DEBUG) == null
-                state = ReferenceUiState(
-                    previewBitmap = loaded.displayBitmap,
-                    overlayEnabled = false,
-                    overlayAlpha = 0.25f,
-                    analyzing = configured,
-                    recipe = null,
-                    errorMessage = null,
-                )
-                onStateChanged(state)
-                if (configured) {
-                    onMessage("参考图已载入，正在拆解拍摄处方（轻点缩略图可开叠图）")
-                    analyzeRecipe(gen, loaded.analysisJpeg)
-                } else {
-                    onMessage("参考图已载入，轻点右上角缩略图可开启 25% 叠图")
+                    if (configured) {
+                        onMessage("参考图已载入，正在拆解拍摄处方（轻点缩略图可开叠图）")
+                        analyzeRecipe(gen, loaded.analysisJpeg)
+                    } else {
+                        onMessage("参考图已载入，轻点右上角缩略图可开启 25% 叠图")
+                    }
                 }
             }
+        }.isSuccess
+        if (!submitted) {
+            state = ReferenceUiState(errorMessage = "无法读取参考图，请换一张图片重试。")
+            onStateChanged(state)
         }
     }
 
     fun retryAnalysis() {
+        if (isDisposed()) return
         val jpeg = analysisJpeg ?: return
         if (currentConfig().validationError(BuildConfig.DEBUG) != null) {
             onMessage("请先配置视觉模型后再拆解处方。")
             return
         }
         val gen = ++generation
-        activeCall?.cancel(networkExecutor)
-        activeCall = null
+        cancelActiveCall()
         state = state.copy(analyzing = true, errorMessage = null)
         onStateChanged(state)
         analyzeRecipe(gen, jpeg)
@@ -110,8 +131,7 @@ internal class ReferenceSessionController(
 
     fun clear() {
         generation++
-        activeCall?.cancel(networkExecutor)
-        activeCall = null
+        cancelActiveCall()
         analysisJpeg = null
         compareJpeg = null
         state = ReferenceUiState()
@@ -121,31 +141,54 @@ internal class ReferenceSessionController(
 
     fun dispose() {
         generation++
-        activeCall?.cancel(networkExecutor)
-        activeCall = null
+        cancelActiveCall()
     }
 
     private fun analyzeRecipe(gen: Int, jpeg: ByteArray) {
+        if (isDisposed()) return
         val cfg = currentConfig()
-        val deadline = SystemClock.elapsedRealtimeNanos() + 20_000_000_000L
+        val deadline = SystemClock.elapsedRealtimeNanos() + ANALYSIS_TIMEOUT_MS * 1_000_000L
         val task = VisionChat(cfg, deadline)
         activeCall = task
-        networkExecutor.execute {
-            val result = runCatching { task.analyzeReference(jpeg) }
-            mainExecutor.execute {
-                if (isDisposed() || gen != generation) return@execute
-                if (activeCall === task) activeCall = null
-                result.onSuccess { recipe ->
-                    state = state.copy(analyzing = false, recipe = recipe, errorMessage = null)
-                    onStateChanged(state)
-                    recipe.targetExposure?.let(onRecipeExposure)
-                    onMessage("参考处方已就绪：${recipe.shotType} · 点推荐构图获取复刻与超越建议")
-                }.onFailure { err ->
-                    val notice = (err as? ModelFailure)?.notice ?: "参考图拆解失败，仍可使用半透明叠图和实时推荐。"
-                    state = state.copy(analyzing = false, errorMessage = notice)
-                    onStateChanged(state)
+        val timer = Runnable {
+            if (isDisposed() || gen != generation || activeCall !== task) return@Runnable
+            cancelActiveCall()
+            state = state.copy(analyzing = false, errorMessage = "参考图拆解超时，仍可使用半透明叠图或重试。")
+            onStateChanged(state)
+        }
+        timeoutRunnable = timer
+        timeoutHandler.postDelayed(timer, ANALYSIS_TIMEOUT_MS)
+        val submitted = runCatching {
+            networkExecutor.execute {
+                val result = runCatching { task.analyzeReference(jpeg) }
+                mainExecutor.execute {
+                    if (isDisposed() || gen != generation) return@execute
+                    if (activeCall === task) {
+                        timeoutRunnable?.let(timeoutHandler::removeCallbacks)
+                        timeoutRunnable = null
+                        activeCall = null
+                    }
+                    result.onSuccess { recipe ->
+                        state = state.copy(analyzing = false, recipe = recipe, errorMessage = null)
+                        onStateChanged(state)
+                        recipe.targetExposure?.let(onRecipeExposure)
+                        onMessage("参考处方已就绪：${recipe.shotType} · 点推荐构图获取复刻与超越建议")
+                    }.onFailure { err ->
+                        val notice = (err as? ModelFailure)?.notice ?: "参考图拆解失败，仍可使用半透明叠图和实时推荐。"
+                        state = state.copy(analyzing = false, errorMessage = notice)
+                        onStateChanged(state)
+                    }
                 }
             }
+        }.isSuccess
+        if (!submitted) {
+            cancelActiveCall()
+            state = state.copy(analyzing = false, errorMessage = "参考图拆解失败，仍可使用半透明叠图和实时推荐。")
+            onStateChanged(state)
         }
+    }
+
+    companion object {
+        private const val ANALYSIS_TIMEOUT_MS = 20_000L
     }
 }

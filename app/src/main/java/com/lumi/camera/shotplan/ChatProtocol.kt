@@ -136,6 +136,7 @@ internal object ChatProtocol {
         requestFilterAdvice: Boolean = false,
         activeFilterPreset: FilterPreset? = null,
         sessionMemoryHint: String? = null,
+        includeReasoningControl: Boolean = true,
     ): ByteArray {
         val liveUrl = "data:image/jpeg;base64," + Base64.encodeToString(jpeg, Base64.NO_WRAP)
         val hasRefImg = referenceJpeg != null && referenceJpeg.isNotEmpty()
@@ -162,8 +163,8 @@ internal object ChatProtocol {
         val messages = JSONArray().put(JSONObject().put("role", "user").put("content", content))
         val body = JSONObject().put("model", model).put("messages", messages).put("stream", false)
         // DeepSeek V4 / Flash routes default to high-effort thinking unless disabled;
-        // other compatible endpoints may reject reasoning_effort.
-        if (disablesReasoning(model)) {
+        // other compatible endpoints may reject reasoning_effort (handled with automatic retry).
+        if (includeReasoningControl && disablesReasoning(model)) {
             val maxTokens = when {
                 candidates.isEmpty() -> 1280
                 hasRefImg || referenceRecipe != null -> 440
@@ -176,7 +177,7 @@ internal object ChatProtocol {
     }
 
     internal fun disablesReasoning(model: String): Boolean {
-        val name = model.substringAfterLast('/').lowercase()
+        val name = model.substringAfterLast('/').lowercase(Locale.ROOT)
         return name in setOf(
             "deepseek-flash",
             "deepseek-v4.1-flash",
@@ -193,12 +194,13 @@ internal object ChatProtocol {
         currentZoom: Float = 1f,
     ): ModelReply? {
         val choice = JSONObject(body).getJSONArray("choices").getJSONObject(0)
-        val finish = choice.optString("finish_reason", "stop")
-        if (finish !in setOf("stop", "length", "null")) return null
+        val finish = choice.optString("finish_reason", "stop").trim().lowercase(Locale.ROOT)
+        if (finish !in setOf("stop", "length", "null", "")) return null
         val message = choice.getJSONObject("message")
-        if (!message.isNull("refusal")) return null
-        val raw = message.opt("content") as? String ?: return null
-        val content = stripMarkdownFence(raw)
+        val refusal = if (message.isNull("refusal")) "" else message.optString("refusal", "")
+        if (refusal.isNotBlank()) return null
+        val raw = extractMessageText(message) ?: return null
+        val content = extractJsonPayload(raw)
         if (content.length > 8192) return null
         if (finish != "length" && Recommendation.hasJsonTokens(content)) {
             val fields = runCatching {
@@ -220,13 +222,95 @@ internal object ChatProtocol {
         }
     }
 
+    internal fun extractMessageText(message: JSONObject): String? {
+        if (message.isNull("content")) return null
+        val raw = message.opt("content") ?: return null
+        if (raw is String) return raw
+        if (raw is JSONArray) {
+            val sb = StringBuilder()
+            for (i in 0 until raw.length()) {
+                val item = raw.opt(i)
+                when (item) {
+                    is String -> sb.append(item)
+                    is JSONObject -> {
+                        val itemType = if (item.isNull("type")) "" else item.optString("type", "").lowercase(Locale.ROOT)
+                        if (itemType in setOf("thinking", "reasoning", "thought", "image_url")) continue
+                        val t = optNonNullString(item, "text")
+                            ?: optNonNullString(item, "content")
+                            ?: ""
+                        if (t.isNotEmpty()) sb.append(t)
+                    }
+                }
+            }
+            return sb.toString().takeIf { it.isNotBlank() }
+        }
+        return null
+    }
+
+    private fun optNonNullString(obj: JSONObject, key: String): String? {
+        if (obj.isNull(key)) return null
+        return obj.optString(key, "").takeIf { it.isNotEmpty() }
+    }
+
+    internal fun extractJsonPayload(raw: String): String {
+        val unfenced = stripMarkdownFence(raw).trim()
+        // Extract the first balanced JSON object even when models wrap or append commentary/objects.
+        val extracted = extractBalancedObject(unfenced)
+        if (extracted != null) return extracted
+        // Fallback: if markdown fence stripping skipped a raw leading JSON object before a trailing fence,
+        // inspect the original raw string.
+        val rawTrimmed = raw.trim()
+        if (rawTrimmed != unfenced) {
+            val rawExtracted = extractBalancedObject(rawTrimmed)
+            if (rawExtracted != null) return rawExtracted
+        }
+        val start = unfenced.indexOf('{')
+        return if (start >= 0) unfenced.substring(start) else unfenced
+    }
+
+    private fun extractBalancedObject(text: String): String? {
+        val start = text.indexOf('{')
+        if (start < 0) return null
+        var depth = 0
+        var inString = false
+        var escape = false
+        for (i in start until text.length) {
+            val ch = text[i]
+            if (inString) {
+                if (escape) {
+                    escape = false
+                } else if (ch == '\\') {
+                    escape = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+            } else {
+                when (ch) {
+                    '"' -> inString = true
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) {
+                            return text.substring(start, i + 1)
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
     private fun stripMarkdownFence(text: String): String {
         val trimmed = text.trim()
-        if (!trimmed.startsWith("```")) return text
-        val firstNewline = trimmed.indexOf('\n')
+        val fenceStart = trimmed.indexOf("```")
+        if (fenceStart < 0) return text
+        // If a JSON object starts before the first code fence, prefer keeping the raw text.
+        val braceBeforeFence = trimmed.indexOf('{')
+        if (braceBeforeFence in 0 until fenceStart) return text
+        val firstNewline = trimmed.indexOf('\n', fenceStart)
         if (firstNewline < 0) return text
         val inner = trimmed.substring(firstNewline + 1)
-        val endFence = inner.lastIndexOf("```")
+        val endFence = inner.indexOf("```")
         return if (endFence >= 0) inner.substring(0, endFence).trim() else text
     }
 

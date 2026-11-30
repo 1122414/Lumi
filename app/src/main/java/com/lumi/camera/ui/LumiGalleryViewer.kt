@@ -5,8 +5,12 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -99,14 +103,17 @@ internal fun LumiGalleryViewerDialog(
         ) {
             HorizontalPager(
                 state = pagerState,
+                key = { page -> photos.getOrNull(page)?.id ?: page },
                 userScrollEnabled = !pageZoomed,
                 modifier = Modifier.fillMaxSize(),
             ) { page ->
-                val item = photos[page]
+                val item = photos.getOrNull(page) ?: return@HorizontalPager
                 ZoomableGalleryPage(
                     item = item,
                     onZoomedChange = { zoomed ->
-                        if (page == pagerState.currentPage) pageZoomed = zoomed
+                        if (photos.getOrNull(pagerState.currentPage)?.id == item.id) {
+                            pageZoomed = zoomed
+                        }
                     },
                 )
             }
@@ -264,6 +271,7 @@ private fun ZoomableGalleryPage(
     }
     var scale by remember(item.uri) { mutableFloatStateOf(1f) }
     var offset by remember(item.uri) { mutableStateOf(Offset.Zero) }
+    val latestOnZoomedChange by rememberUpdatedState(onZoomedChange)
 
     Box(
         modifier = Modifier
@@ -274,38 +282,44 @@ private fun ZoomableGalleryPage(
                         if (scale > 1.05f) {
                             scale = 1f
                             offset = Offset.Zero
-                            onZoomedChange(false)
+                            latestOnZoomedChange(false)
                         } else {
                             scale = 2.5f
-                            onZoomedChange(true)
+                            latestOnZoomedChange(true)
                         }
                     },
                 )
             }
-            .then(
-                if (scale > 1.02f) {
-                    Modifier.pointerInput(item.uri) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            val nextScale = (scale * zoom).coerceIn(1f, 4f)
+            .pointerInput(item.uri) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val pressedCount = event.changes.count { it.pressed }
+                        if (pressedCount >= 2 || scale > 1.02f) {
+                            val zoomChange = if (pressedCount >= 2) event.calculateZoom() else 1f
+                            val panChange = event.calculatePan()
+                            val nextScale = (scale * zoomChange).coerceIn(1f, 4f)
                             scale = nextScale
                             if (nextScale <= 1.02f) {
                                 offset = Offset.Zero
-                                onZoomedChange(false)
+                                latestOnZoomedChange(false)
                             } else {
                                 val maxOffsetX = (size.width * (nextScale - 1f)) / 2f
                                 val maxOffsetY = (size.height * (nextScale - 1f)) / 2f
                                 offset = Offset(
-                                    (offset.x + pan.x).coerceIn(-maxOffsetX, maxOffsetX),
-                                    (offset.y + pan.y).coerceIn(-maxOffsetY, maxOffsetY),
+                                    (offset.x + panChange.x).coerceIn(-maxOffsetX, maxOffsetX),
+                                    (offset.y + panChange.y).coerceIn(-maxOffsetY, maxOffsetY),
                                 )
-                                onZoomedChange(true)
+                                latestOnZoomedChange(true)
+                            }
+                            if (pressedCount >= 2 || nextScale > 1.02f) {
+                                event.changes.forEach { if (it.pressed) it.consume() }
                             }
                         }
-                    }
-                } else {
-                    Modifier
-                },
-            ),
+                    } while (event.changes.any { it.pressed })
+                }
+            },
         contentAlignment = Alignment.Center,
     ) {
         val bmp = bitmap

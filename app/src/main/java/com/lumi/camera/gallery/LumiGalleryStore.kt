@@ -60,13 +60,13 @@ internal object LumiGalleryStore {
             }
         }.toTypedArray()
 
-        val selection = if (Build.VERSION.SDK_INT >= 29) {
-            "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
+        val (selection, selectionArgs) = if (Build.VERSION.SDK_INT >= 29) {
+            "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?" to arrayOf("%Pictures/Lumi%")
         } else {
             @Suppress("DEPRECATION")
-            "${MediaStore.Images.Media.DATA} LIKE ?"
+            "(${MediaStore.Images.Media.DATA} LIKE ? OR ${MediaStore.Images.Media.DISPLAY_NAME} LIKE ?)" to
+                arrayOf("%Pictures/Lumi%", "Lumi_%")
         }
-        val selectionArgs = arrayOf("%Pictures/Lumi%")
         val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC, ${MediaStore.Images.Media._ID} DESC"
 
         val items = mutableListOf<GalleryPhotoItem>()

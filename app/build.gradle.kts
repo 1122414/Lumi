@@ -1,3 +1,4 @@
+import com.android.build.api.variant.FilterConfiguration
 import java.util.Properties
 
 plugins {
@@ -7,25 +8,23 @@ plugins {
 }
 
 val modelSettings = listOf("LUMI_LLM_BASE_URL", "LUMI_LLM_MODEL", "LUMI_LLM_API_KEY")
-val gatewaySettings = listOf("LUMI_GATEWAY_URL", "LUMI_GATEWAY_MODEL")
+val gatewaySettings = listOf("LUMI_GATEWAY_URL", "LUMI_GATEWAY_MODEL", "LUMI_GATEWAY_TOKEN")
 val localSettings = Properties().apply {
     rootProject.file("local.properties").takeIf { it.isFile }?.reader()?.use { load(it) }
 }
 
+fun rawSetting(key: String): String =
+    System.getenv(key)?.takeIf { it.isNotBlank() } ?: localSettings.getProperty(key).orEmpty()
+
 fun buildSetting(key: String): String {
-    val raw = System.getenv(key)?.takeIf { it.isNotBlank() } ?: localSettings.getProperty(key).orEmpty()
-    val clean = raw.trim().takeUnless { s -> s.any(Char::isISOControl) }.orEmpty()
+    val clean = rawSetting(key).trim().takeUnless { s -> s.any(Char::isISOControl) }.orEmpty()
     return "\"" + clean.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 }
 
-val releaseStoreFilePath = System.getenv("LUMI_SIGNING_STORE_FILE")
-    ?: localSettings.getProperty("LUMI_SIGNING_STORE_FILE").orEmpty()
-val releaseStorePassword = System.getenv("LUMI_SIGNING_STORE_PASSWORD")
-    ?: localSettings.getProperty("LUMI_SIGNING_STORE_PASSWORD").orEmpty()
-val releaseKeyAlias = System.getenv("LUMI_SIGNING_KEY_ALIAS")
-    ?: localSettings.getProperty("LUMI_SIGNING_KEY_ALIAS").orEmpty()
-val releaseKeyPassword = System.getenv("LUMI_SIGNING_KEY_PASSWORD")
-    ?: localSettings.getProperty("LUMI_SIGNING_KEY_PASSWORD").orEmpty()
+val releaseStoreFilePath = rawSetting("LUMI_SIGNING_STORE_FILE")
+val releaseStorePassword = rawSetting("LUMI_SIGNING_STORE_PASSWORD")
+val releaseKeyAlias = rawSetting("LUMI_SIGNING_KEY_ALIAS")
+val releaseKeyPassword = rawSetting("LUMI_SIGNING_KEY_PASSWORD")
 val hasReleaseSigning = releaseStoreFilePath.isNotBlank() &&
     file(releaseStoreFilePath).isFile &&
     releaseStorePassword.isNotBlank() &&
@@ -84,7 +83,7 @@ android {
         abi {
             isEnable = !isBuildingBundle
             reset()
-            include("arm64-v8a", "armeabi-v7a")
+            include("arm64-v8a", "armeabi-v7a", "x86_64")
             isUniversalApk = false
         }
     }
@@ -99,6 +98,26 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+// Assign deterministic, strictly distinct versionCodes per ABI split (arm64-v8a > armeabi-v7a)
+// so multi-APK store/beta distribution never rejects duplicate versionCodes.
+val abiVersionOffsets = mapOf(
+    "armeabi-v7a" to 1,
+    "arm64-v8a" to 2,
+    "x86_64" to 3,
+)
+androidComponents {
+    onVariants { variant ->
+        variant.outputs.forEach { output ->
+            val abi = output.filters.find { it.filterType == FilterConfiguration.FilterType.ABI }?.identifier
+            val offset = abiVersionOffsets[abi]
+            if (offset != null) {
+                val baseCode = output.versionCode.orNull ?: 1
+                output.versionCode.set(baseCode * 10 + offset)
+            }
+        }
     }
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }

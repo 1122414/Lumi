@@ -48,6 +48,8 @@ internal data class PostShotReview(
 )
 
 internal object PostShotRecrop {
+    private const val MAX_RECROP_EDGE = 4096
+
     fun buildReview(
         photoUri: Uri,
         subjectBounds: FaceBox?,
@@ -60,9 +62,13 @@ internal object PostShotRecrop {
         backgroundClutter: Double? = null,
         unresolvedStep: Boolean = false,
         faceBox: FaceBox? = null,
+        surfaceRotation: Int = android.view.Surface.ROTATION_0,
+        aspectRatio: com.lumi.camera.camera.CaptureAspectRatio = com.lumi.camera.camera.CaptureAspectRatio.RATIO_3_4,
     ): PostShotReview {
-        val summary = reviewSummary(subjectBounds, rollDeg, wasReady, reason, directorCue)
-        val proposals = generateProposals(subjectBounds, faceBox)
+        val mappedSubject = subjectBounds?.let { mapPortraitBoxToSavedPhoto(it, surfaceRotation, aspectRatio) }
+        val mappedFace = faceBox?.let { mapPortraitBoxToSavedPhoto(it, surfaceRotation, aspectRatio) }
+        val summary = reviewSummary(mappedSubject, rollDeg, wasReady, reason, directorCue)
+        val proposals = generateProposals(mappedSubject, mappedFace)
         val quality = PhotoQualityEvaluator.evaluate(
             subjectBounds = subjectBounds,
             rollDeg = rollDeg,
@@ -74,6 +80,60 @@ internal object PostShotRecrop {
             directorCue = directorCue,
         )
         return PostShotReview(photoUri, summary, proposals, qualityScore = quality)
+    }
+
+    /**
+     * Remaps portrait 3:4 ImageAnalysis UV boxes into the upright saved-photo UV coordinate space
+     * after accounting for device orientation (landscape/upside-down captures) and aspect-ratio
+     * center cropping (1:1 / 9:16).
+     */
+    internal fun mapPortraitBoxToSavedPhoto(
+        box: FaceBox,
+        surfaceRotation: Int,
+        aspectRatio: com.lumi.camera.camera.CaptureAspectRatio,
+    ): FaceBox? {
+        // 1. Rotate from portrait (ROTATION_0) UV into upright saved-photo UV.
+        val rotated = when (surfaceRotation) {
+            android.view.Surface.ROTATION_90 -> FaceBox(
+                left = box.top,
+                top = 1.0 - box.right,
+                right = box.bottom,
+                bottom = 1.0 - box.left,
+            )
+            android.view.Surface.ROTATION_270 -> FaceBox(
+                left = 1.0 - box.bottom,
+                top = box.left,
+                right = 1.0 - box.top,
+                bottom = box.right,
+            )
+            android.view.Surface.ROTATION_180 -> FaceBox(
+                left = 1.0 - box.right,
+                top = 1.0 - box.bottom,
+                right = 1.0 - box.left,
+                bottom = 1.0 - box.top,
+            )
+            else -> box
+        }
+        if (aspectRatio == com.lumi.camera.camera.CaptureAspectRatio.RATIO_3_4) {
+            return rotated
+        }
+        // 2. Apply exact same center-crop transform as CaptureAspectRatio.cropRectFor on a 3:4 / 4:3 frame.
+        val isLandscape = surfaceRotation == android.view.Surface.ROTATION_90 ||
+            surfaceRotation == android.view.Surface.ROTATION_270
+        val baseW = if (isLandscape) 4000 else 3000
+        val baseH = if (isLandscape) 3000 else 4000
+        val cropRect = aspectRatio.cropRectFor(baseW, baseH)
+        val cLeft = cropRect.left.toDouble() / baseW
+        val cTop = cropRect.top.toDouble() / baseH
+        val cW = cropRect.width.toDouble() / baseW
+        val cH = cropRect.height.toDouble() / baseH
+        if (cW <= 0.0 || cH <= 0.0) return rotated
+        val mappedLeft = ((rotated.left - cLeft) / cW).coerceIn(0.0, 1.0)
+        val mappedTop = ((rotated.top - cTop) / cH).coerceIn(0.0, 1.0)
+        val mappedRight = ((rotated.right - cLeft) / cW).coerceIn(0.0, 1.0)
+        val mappedBottom = ((rotated.bottom - cTop) / cH).coerceIn(0.0, 1.0)
+        if (mappedRight - mappedLeft < 0.02 || mappedBottom - mappedTop < 0.02) return null
+        return FaceBox(mappedLeft, mappedTop, mappedRight, mappedBottom)
     }
 
     internal fun reviewSummary(
@@ -248,51 +308,86 @@ internal object PostShotRecrop {
         )
     }
 
-    fun loadPreviewBitmap(context: Context, uri: Uri, maxEdge: Int = 1080): Bitmap? {
+    fun loadPreviewBitmap(context: Context, uri: Uri, maxEdge: Int = 1080): Bitmap? = try {
         val resolver = context.contentResolver
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        val boundsStream = runCatching { resolver.openInputStream(uri) }.getOrNull() ?: return null
-        boundsStream.use { BitmapFactory.decodeStream(it, null, bounds) }
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        var sample = 1
-        while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxEdge) sample *= 2
-        val decode = BitmapFactory.Options().apply { inSampleSize = sample }
-        val decodeStream = runCatching { resolver.openInputStream(uri) }.getOrNull() ?: return null
-        val raw = decodeStream.use { BitmapFactory.decodeStream(it, null, decode) } ?: return null
-        return applyExifOrientation(context, uri, raw)
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            null
+        } else {
+            var sample = 1
+            while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxEdge) sample *= 2
+            val decode = BitmapFactory.Options().apply { inSampleSize = sample }
+            val raw = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decode) }
+            raw?.let { applyExifOrientation(context, uri, it) }
+        }
+    } catch (_: Throwable) {
+        null
     }
 
     fun saveCroppedCopy(context: Context, sourceUri: Uri, crop: NormalizedCrop, suffix: String): Uri? {
         val resolver = context.contentResolver
-        val full = resolver.openInputStream(sourceUri)?.use { BitmapFactory.decodeStream(it) } ?: return null
-        val upright = applyExifOrientation(context, sourceUri, full)
+        var upright: Bitmap? = null
+        var cropped: Bitmap? = null
+        var insertedUri: Uri? = null
         return try {
-            val x = (crop.left * upright.width).toInt().coerceIn(0, upright.width - 1)
-            val y = (crop.top * upright.height).toInt().coerceIn(0, upright.height - 1)
-            val w = (crop.width * upright.width).toInt().coerceIn(1, upright.width - x)
-            val h = (crop.height * upright.height).toInt().coerceIn(1, upright.height - y)
-            val cropped = Bitmap.createBitmap(upright, x, y, w, h)
-            try {
-                val values = ContentValues().apply {
-                    put(MediaStore.Images.Media.DISPLAY_NAME, "Lumi_${suffix}_${System.currentTimeMillis()}.jpg")
-                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                    if (Build.VERSION.SDK_INT >= 29) {
-                        put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Lumi")
-                    }
-                }
-                val dest = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-                val ok = resolver.openOutputStream(dest)?.use { out ->
-                    cropped.compress(Bitmap.CompressFormat.JPEG, 94, out)
-                } == true
-                if (ok) dest else {
-                    resolver.delete(dest, null, null)
-                    null
-                }
-            } finally {
-                if (cropped !== upright) cropped.recycle()
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            resolver.openInputStream(sourceUri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+            var sample = 1
+            while (max(bounds.outWidth, bounds.outHeight) / sample > MAX_RECROP_EDGE) sample *= 2
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
             }
+            val full = resolver.openInputStream(sourceUri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
+                ?: return null
+            upright = applyExifOrientation(context, sourceUri, full)
+            val src = upright!!
+            val x = (crop.left * src.width).toInt().coerceIn(0, src.width - 1)
+            val y = (crop.top * src.height).toInt().coerceIn(0, src.height - 1)
+            val w = (crop.width * src.width).toInt().coerceIn(1, src.width - x)
+            val h = (crop.height * src.height).toInt().coerceIn(1, src.height - y)
+            cropped = Bitmap.createBitmap(src, x, y, w, h)
+
+            val displayName = "Lumi_${suffix}_${System.currentTimeMillis()}.jpg"
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= 29) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Lumi")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dir = java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Lumi")
+                    runCatching { dir.mkdirs() }
+                    @Suppress("DEPRECATION")
+                    put(MediaStore.Images.Media.DATA, java.io.File(dir, displayName).absolutePath)
+                }
+            }
+            val dest = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+            insertedUri = dest
+            val ok = resolver.openOutputStream(dest)?.use { out ->
+                cropped!!.compress(Bitmap.CompressFormat.JPEG, 94, out)
+            } == true
+            if (!ok) {
+                runCatching { resolver.delete(dest, null, null) }
+                insertedUri = null
+                return null
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                val publish = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                resolver.update(dest, publish, null, null)
+            }
+            insertedUri = null
+            dest
+        } catch (_: Throwable) {
+            insertedUri?.let { orphan -> runCatching { resolver.delete(orphan, null, null) } }
+            null
         } finally {
-            upright.recycle()
+            if (cropped != null && cropped !== upright && !cropped!!.isRecycled) cropped!!.recycle()
+            if (upright != null && !upright!!.isRecycled) upright!!.recycle()
         }
     }
 

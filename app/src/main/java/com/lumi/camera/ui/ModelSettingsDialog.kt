@@ -71,6 +71,11 @@ internal fun ModelSettingsDialog(current: ModelConfig, store: ModelConfigStore, 
                     Text("明文传输，仅限可信网络", color = MaterialTheme.colorScheme.error)
                 OutlinedTextField(model, { model = it }, Modifier.fillMaxWidth(),
                     label = { Text("模型名") }, singleLine = true, enabled = !saving)
+                Text(
+                    "请填写支持看图（Vision）的模型，如 gemini-2.5-flash / qwen-vl-max / gpt-4o（纯文本 DeepSeek 不可用）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 Text("API key", style = MaterialTheme.typography.labelMedium)
                 Row(Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.small),
                     verticalAlignment = Alignment.CenterVertically) {
