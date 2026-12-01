@@ -6,10 +6,13 @@ import com.lumi.camera.camera.DeviceQuirks
 import com.lumi.camera.camera.OemFamily
 import com.lumi.camera.camera.Point
 import com.lumi.camera.camera.Viewfinder
+import com.lumi.camera.camera.buildSubjectChoiceChips
+import com.lumi.camera.guidance.Uv
 import com.lumi.camera.observability.LumiCrashGuard
 import com.lumi.camera.shotplan.ChatProtocol
 import com.lumi.camera.shotplan.ConnectionResult
 import com.lumi.camera.shotplan.ProactivityMode
+import com.lumi.camera.shotplan.SubjectCandidate
 import com.lumi.camera.shotplan.VisionChat
 import com.lumi.camera.vision.CloseupFraming
 import com.lumi.camera.vision.FaceBox
@@ -248,5 +251,23 @@ class CompatibilityAndGuidanceTest {
         val clean = LumiCrashGuard.sanitize(raw)
         assertFalse(clean.contains("my-secret-value-123"))
         assertFalse(clean.contains("AIzaSyD1234567890abcdefghijk"))
+    }
+
+    @Test
+    fun buildSubjectChoiceChipsDisambiguatesDuplicateLabelsByPosition() {
+        val candidates = listOf(
+            SubjectCandidate(1, "物体", false, FaceBox(0.1, 0.3, 0.3, 0.7), Uv(0.2, 0.5)),
+            SubjectCandidate(2, "物体", false, FaceBox(0.4, 0.3, 0.6, 0.7), Uv(0.5, 0.5)),
+            SubjectCandidate(3, "人物", true, FaceBox(0.7, 0.2, 0.9, 0.8), Uv(0.8, 0.5)),
+        )
+        val chips = buildSubjectChoiceChips(candidates, activeCandidateId = 2)
+        assertEquals(3, chips.size)
+        assertEquals("左·物体", chips[0].label)
+        assertFalse(chips[0].selected)
+        assertEquals("中·物体", chips[1].label)
+        assertTrue(chips[1].selected)
+        assertEquals("人物", chips[2].label)
+        assertFalse(chips[2].selected)
+        assertTrue(buildSubjectChoiceChips(candidates.take(1), activeCandidateId = 1).isEmpty())
     }
 }

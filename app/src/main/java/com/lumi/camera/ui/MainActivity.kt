@@ -1220,7 +1220,15 @@ private fun CameraScreen(
                 }
             }
 
-            if (frame.closeups.isNotEmpty() && !reviewBannerVisible) {
+            if (frame.subjectChoices.size >= 2 && !reviewBannerVisible) {
+                SubjectChoiceStrip(
+                    choices = frame.subjectChoices,
+                    onSelect = session::selectSubjectCandidate,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 66.dp, start = 14.dp, end = 14.dp),
+                )
+            } else if (frame.closeups.isNotEmpty() && !reviewBannerVisible) {
                 Row(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)

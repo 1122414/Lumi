@@ -399,7 +399,7 @@ private fun TourStepCard(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "Lumi 会实时观察取景画面，分析主体和构图，并告诉你下一步怎么调整。点按右下角「AI 构图 / 离线构图」即可立即获取可执行引导。",
+                        text = "Lumi 会实时观察取景画面，分析主体和构图，并告诉你下一步怎么调整。点按右下角「AI 构图 / 离线构图」即可开始，长按画面也可直接指定主角。",
                         color = LumiColors.TextSecondary,
                         fontSize = 12.5.sp,
                         lineHeight = 19.sp,

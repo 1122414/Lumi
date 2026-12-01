@@ -133,6 +133,31 @@ internal data class SubjectChoiceChip(
     val selected: Boolean,
 )
 
+internal fun buildSubjectChoiceChips(
+    candidates: List<SubjectCandidate>,
+    activeCandidateId: Int?,
+): List<SubjectChoiceChip> {
+    if (candidates.size < 2) return emptyList()
+    val counts = candidates.groupingBy { it.label }.eachCount()
+    return candidates.map { c ->
+        val display = if ((counts[c.label] ?: 0) > 1) {
+            val side = when {
+                c.seed.x < 0.38 -> "左"
+                c.seed.x > 0.62 -> "右"
+                else -> "中"
+            }
+            "$side·${c.label}"
+        } else {
+            c.label
+        }
+        SubjectChoiceChip(
+            id = c.id,
+            label = display,
+            selected = c.id == activeCandidateId,
+        )
+    }
+}
+
 internal data class Viewfinder(
     val canRemember: Boolean = false,
     val hasTarget: Boolean = false,
@@ -960,13 +985,7 @@ internal class CameraSession(
         }
         lastReadyState = guide.ready
         val subjectChoices = if (active != null && lastCandidates.size >= 2) {
-            lastCandidates.map { c ->
-                SubjectChoiceChip(
-                    id = c.id,
-                    label = c.label,
-                    selected = c.id == activeCandidateId,
-                )
-            }
+            buildSubjectChoiceChips(lastCandidates, activeCandidateId)
         } else {
             emptyList()
         }
@@ -1280,7 +1299,7 @@ internal class CameraSession(
         } else {
             Uv((x / size.width).toDouble().coerceIn(0.01, 0.99), (y / size.height).toDouble().coerceIn(0.01, 0.99))
         }
-        if (proactivityMode == ProactivityMode.QUIET || requests.config.validationError(BuildConfig.DEBUG) != null) {
+        if (proactivityMode == ProactivityMode.QUIET) {
             pendingTapPreview = Point(x, y)
             render()
             handler.removeCallbacks(clearPendingTap)
@@ -1288,6 +1307,52 @@ internal class CameraSession(
             return
         }
         recommend(tapUv, Point(x, y))
+    }
+
+    fun selectSubjectCandidate(candidateId: Int) {
+        val picked = lastCandidates.firstOrNull { it.id == candidateId } ?: return
+        val source = lastCandidateFrame ?: return
+        if (binding == null || zoom.changing) return
+        val reordered = lastCandidates.map { c ->
+            c.copy(userPicked = c.id == candidateId)
+        }
+        activeCandidateId = candidateId
+        cancelRecommendation()
+        val ok = try {
+            applyOfflineBaseline(
+                source = source,
+                candidates = reordered,
+                tapUv = picked.seed,
+                capturedZoom = appliedZoom,
+            )
+        } catch (t: Throwable) {
+            Log.w("LumiCamera", "Subject candidate switch failed", t)
+            false
+        }
+        if (ok) {
+            lastCandidates = reordered
+            val size = binding?.size
+            if (size != null) {
+                val ref = source.geometry.referenceSize
+                val centerPreview = FrameMapping(source.geometry, size).referenceToPreview(
+                    Point((picked.seed.x * ref.width).toFloat(), (picked.seed.y * ref.height).toFloat()),
+                )
+                focusOnPreviewPoint(centerPreview.x, centerPreview.y)
+            }
+            val cloudConfigured = requests.config.validationError(BuildConfig.DEBUG) == null
+            if (cloudConfigured) {
+                // Keep the newly switched instant guide active while refining in background if desired.
+                onRecommendationStatus(null)
+                onMessage("已切换主角：${picked.id}·${picked.label}")
+            } else {
+                onRecommendationStatus(null)
+                onMessage("已切换主角：${picked.id}·${picked.label}")
+            }
+            render()
+        } else {
+            // Fallback to a fresh capture centered on the chosen subject.
+            recommend(picked.seed, null, "正在切换至 ${picked.id}·${picked.label}…")
+        }
     }
 
     fun applySuggestedZoom() {
@@ -1348,7 +1413,8 @@ internal class CameraSession(
      */
     private fun applyOfflineBaseline(
         source: SceneFrame,
-        sample: RecommendationFrame,
+        candidates: List<SubjectCandidate>,
+        tapUv: Uv?,
         capturedZoom: Float,
     ): Boolean {
         val obs = source.observation ?: return false
@@ -1356,12 +1422,13 @@ internal class CameraSession(
         val zoomStops = if (lensFacing == CameraSelector.LENS_FACING_FRONT) emptyList() else zoom.keyRatios
         val advice = OnDeviceCompositionAdvisor.advise(
             frame = source,
-            candidates = sample.candidates,
+            candidates = candidates,
             preset = presetSelection.preset,
             currentZoom = capturedZoom,
             zoomStops = zoomStops,
-            tapUv = sample.tapUv,
+            tapUv = tapUv,
         ) ?: return false
+        activeCandidateId = advice.candidateId ?: candidates.firstOrNull { it.userPicked }?.id ?: candidates.firstOrNull()?.id
         val instantOutline = SubjectOutline.instantBox(obs, advice.subject, pixels)
         val baseTarget = when (val decision = RememberedComposition.recommended(source, advice, instantOutline, capturedZoom)) {
             is PlanResult.Accepted -> decision.value
@@ -1400,9 +1467,11 @@ internal class CameraSession(
             observer?.pendingFrame?.await(token)
             return
         }
+        lastCandidateFrame = source
+        lastCandidates = sample.candidates
         val capturedZoom = appliedZoom
         val hasBaseline = try {
-            applyOfflineBaseline(source, sample, capturedZoom)
+            applyOfflineBaseline(source, sample.candidates, sample.tapUv, capturedZoom)
         } catch (t: Throwable) {
             Log.w("LumiCamera", "Offline baseline failed; continuing safely", t)
             false
@@ -1594,6 +1663,9 @@ internal class CameraSession(
         val plan = when (val decision = reply.decision) {
             is PlanResult.Accepted -> decision.value
             is PlanResult.Rejected -> return reject(decision.problem)
+        }
+        if (plan.candidateId != null) {
+            activeCandidateId = plan.candidateId
         }
         val baseTarget = when (val decision = RememberedComposition.recommended(source, plan, outline, capturedZoom)) {
             is PlanResult.Accepted -> decision.value
@@ -1960,6 +2032,9 @@ internal class CameraSession(
         proactiveTrigger.reset()
         run = null
         selection = null
+        lastCandidateFrame = null
+        lastCandidates = emptyList()
+        activeCandidateId = null
         poses?.close()
         poses = null
         lightSensor?.close()

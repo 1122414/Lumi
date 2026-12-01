@@ -13,6 +13,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
@@ -60,6 +62,7 @@ import com.lumi.camera.camera.CloseupOverlay
 import com.lumi.camera.camera.ExposureSolver
 import com.lumi.camera.camera.LiveTelemetry
 import com.lumi.camera.camera.Point
+import com.lumi.camera.camera.SubjectChoiceChip
 import com.lumi.camera.camera.Viewfinder
 import com.lumi.camera.guidance.GuideEvidence
 import com.lumi.camera.guidance.PoseGuidance
@@ -570,6 +573,56 @@ private fun ProcessingSpinnerRing() {
             size = Size(size.width - stroke, size.height - stroke),
             style = Stroke(width = stroke, cap = StrokeCap.Round),
         )
+    }
+}
+
+@Composable
+internal fun SubjectChoiceStrip(
+    choices: List<SubjectChoiceChip>,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (choices.size < 2) return
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = LumiColors.GlassDark,
+        border = BorderStroke(1.dp, LumiColors.Hairline),
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "主角",
+                color = LumiColors.TextMuted,
+                fontSize = 10.sp,
+                modifier = Modifier.padding(start = 2.dp, end = 1.dp),
+            )
+            choices.forEach { chip ->
+                Surface(
+                    onClick = { onSelect(chip.id) },
+                    shape = RoundedCornerShape(13.dp),
+                    color = if (chip.selected) LumiColors.Ivory else Color(0x16FFFFFF),
+                    border = BorderStroke(
+                        1.dp,
+                        if (chip.selected) LumiColors.Ivory else LumiColors.Hairline,
+                    ),
+                ) {
+                    Text(
+                        text = "${chip.id} ${chip.label}",
+                        color = if (chip.selected) LumiColors.IvoryInk else LumiColors.TextPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = if (chip.selected) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+            }
+        }
     }
 }
 
