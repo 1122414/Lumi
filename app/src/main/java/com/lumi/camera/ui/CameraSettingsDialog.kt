@@ -42,10 +42,12 @@ internal fun CameraSettingsDialog(
     modelStatusColor: Color,
     preferenceSummary: String,
     telemetrySummary: String,
+    availableUpdateTag: String? = null,
     canRememberComposition: Boolean,
     onSetNativeProcessing: (NativeProcessingMode) -> Unit,
     onToggleGrid: (Boolean) -> Unit,
     onOpenModelSettings: () -> Unit,
+    onOpenAppUpdate: () -> Unit = {},
     onOpenPrivacyHealth: () -> Unit,
     onReplayOnboarding: () -> Unit,
     onResetPreferences: () -> Unit,
@@ -246,7 +248,43 @@ internal fun CameraSettingsDialog(
                     )
                 }
 
-                // 6. Privacy, Device Compatibility & Session Health
+                // 6. In-App Update (GitHub Releases)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (availableUpdateTag != null) Color(0x1F34D399) else Color(0x10FFFFFF))
+                        .clickable {
+                            onDismiss()
+                            onOpenAppUpdate()
+                        }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("应用更新", color = LumiColors.TextPrimary, fontSize = 13.sp)
+                        Text(
+                            text = if (availableUpdateTag != null) {
+                                "发现新版本 $availableUpdateTag，点击直接下载安装"
+                            } else {
+                                "当前版本 v${BuildConfig.VERSION_NAME} · 从 GitHub Releases 检查更新"
+                            },
+                            color = if (availableUpdateTag != null) LumiColors.Emerald else LumiColors.TextMuted,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        text = if (availableUpdateTag != null) "去更新 ›" else "检查更新 ›",
+                        color = if (availableUpdateTag != null) LumiColors.Emerald else LumiColors.Ivory,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+
+                // 7. Privacy, Device Compatibility & Session Health
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
