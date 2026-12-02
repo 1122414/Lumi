@@ -47,14 +47,17 @@ internal object OnDeviceCompositionAdvisor {
             h = h,
             isPerson = picked.person,
             faceCount = faceCount,
+            preset = preset,
             currentZoom = currentZoom,
             zoomStops = zoomStops,
         )
 
+        val pitchDeg = frame.observation?.pose?.elevationDeg(front = frame.observation.lens.front)
         val directorCue = resolveDirectorCue(
             isPerson = picked.person,
             faceCount = faceCount,
             rollDeg = rollDeg,
+            pitchDeg = pitchDeg,
             lightPosition = lightPos,
             choice = choice,
             backgroundClutter = frame.backgroundClutter,
@@ -218,10 +221,14 @@ internal object OnDeviceCompositionAdvisor {
         h: Double,
         isPerson: Boolean,
         faceCount: Int,
+        preset: CompositionPreset,
         currentZoom: Float,
         zoomStops: List<Float>,
     ): Float? {
         if (zoomStops.size < 2 || currentZoom > 1.35f) return null
+        if (preset == CompositionPreset.CLOSEUP) {
+            return zoomStops.firstOrNull { it in 1.8f..3.2f }
+        }
         if (isPerson && faceCount == 1 && w < 0.24 && h < 0.38) {
             return zoomStops.firstOrNull { it in 1.8f..2.6f }
         }
@@ -235,12 +242,20 @@ internal object OnDeviceCompositionAdvisor {
         isPerson: Boolean,
         faceCount: Int,
         rollDeg: Double,
+        pitchDeg: Double?,
         lightPosition: LightPosition?,
         choice: CompositionChoice,
         backgroundClutter: Double?,
     ): DirectorCue? {
         if (abs(rollDeg) > 4.0) {
             return DirectorCue(DirectorCategory.FRAMING, "调平水平线，建筑线条更笔直")
+        }
+        if (choice == CompositionChoice.LOW_ANGLE_TALL && pitchDeg != null && pitchDeg < -8.0) {
+            return DirectorCue(DirectorCategory.FRAMING, "手机放低一点，微微上仰更显高")
+        }
+        if ((choice == CompositionChoice.CENTER || choice == CompositionChoice.LEADING_FRAME) &&
+            pitchDeg != null && abs(pitchDeg) > 16.0 && !isPerson) {
+            return DirectorCue(DirectorCategory.FRAMING, "手机立直一点，减少建筑线条歪斜")
         }
         if (lightPosition == LightPosition.BACKLIT) {
             return DirectorCue(DirectorCategory.LIGHTING, "侧身迎光或轻提曝光保人脸")
@@ -277,6 +292,8 @@ internal object OnDeviceCompositionAdvisor {
             CompositionChoice.GROUP_BALANCE -> "合影·重心均衡"
             CompositionChoice.SCENIC_PORTRAIT -> "$label·人景大留白"
             CompositionChoice.LEADING_FRAME -> "$label·线条对称聚焦"
+            CompositionChoice.DIAGONAL -> "$label·对角延展动感"
+            CompositionChoice.LOW_ANGLE_TALL -> "$label·贴底显高仰拍"
         }
     }
 

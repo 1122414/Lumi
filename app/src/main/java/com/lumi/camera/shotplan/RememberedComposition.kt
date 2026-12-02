@@ -19,16 +19,17 @@ internal class RememberedComposition private constructor(val geometry: FrameGeom
     val originalChoice: CompositionChoice? = choice, val originalDesiredSubjectCenter: Uv? = desiredSubjectCenter,
     val suggestedZoom: Float? = null, val directorCue: DirectorCue? = null,
     val stepDirection: StepDirection? = null, val referenceGuidance: ReferenceGuidance? = null,
-    val poseSilhouette: PoseSilhouette? = null, val isOfflineBaseline: Boolean = false) {
+    val poseSilhouette: PoseSilhouette? = null, val isOfflineBaseline: Boolean = false,
+    val poseScene: PoseScene? = null, val poseGender: PoseSubjectGroup? = null) {
 
     fun withPreset(selection: PresetSelection, livePose: Pose, liveLens: Lens, shift: TrackedShift?): RememberedComposition {
         val trackedOutline = outline ?: return this
         if (selection.preset == CompositionPreset.AUTO) {
             val restored = RememberedComposition(geometry, observation, backgroundSource, marks, outline,
-                useOutlinePosition, originalChoice, originalDesiredSubjectCenter, originalChoice, originalDesiredSubjectCenter, suggestedZoom, directorCue, stepDirection, referenceGuidance, poseSilhouette, isOfflineBaseline)
+                useOutlinePosition, originalChoice, originalDesiredSubjectCenter, originalChoice, originalDesiredSubjectCenter, suggestedZoom, directorCue, stepDirection, referenceGuidance, poseSilhouette, isOfflineBaseline, poseScene, poseGender)
             val liveTarget = restored.targetFor(livePose, liveLens, shift)
             return RememberedComposition(geometry, liveTarget, backgroundSource, marks, outline,
-                useOutlinePosition, originalChoice, originalDesiredSubjectCenter, originalChoice, originalDesiredSubjectCenter, suggestedZoom, directorCue, stepDirection, referenceGuidance, poseSilhouette, isOfflineBaseline)
+                useOutlinePosition, originalChoice, originalDesiredSubjectCenter, originalChoice, originalDesiredSubjectCenter, suggestedZoom, directorCue, stepDirection, referenceGuidance, poseSilhouette, isOfflineBaseline, poseScene, poseGender)
         }
         val b0 = trackedOutline.bounds
         val w0 = (b0.right - b0.left).coerceIn(0.01, 1.0)
@@ -55,13 +56,16 @@ internal class RememberedComposition private constructor(val geometry: FrameGeom
         }
         val nextSilhouette = PoseSilhouette.inferForPortrait(newChoice, if (trackedOutline.person) 1 else 0, trackedOutline.person)
         val updated = RememberedComposition(geometry, observation, backgroundSource, marks, outline,
-            useOutlinePosition, newChoice, newDesired0, originalChoice, originalDesiredSubjectCenter, suggestedZoom, directorCue, stepDirection, referenceGuidance, nextSilhouette, isOfflineBaseline)
+            useOutlinePosition, newChoice, newDesired0, originalChoice, originalDesiredSubjectCenter, suggestedZoom, directorCue, stepDirection, referenceGuidance, nextSilhouette, isOfflineBaseline, poseScene, poseGender)
         val liveTarget = updated.targetFor(livePose, liveLens, shift)
         return RememberedComposition(geometry, liveTarget, backgroundSource, marks, outline,
-            useOutlinePosition, newChoice, newDesired0, originalChoice, originalDesiredSubjectCenter, suggestedZoom, directorCue, stepDirection, referenceGuidance, nextSilhouette, isOfflineBaseline)
+            useOutlinePosition, newChoice, newDesired0, originalChoice, originalDesiredSubjectCenter, suggestedZoom, directorCue, stepDirection, referenceGuidance, nextSilhouette, isOfflineBaseline, poseScene, poseGender)
     }
 
     fun predictedSubjectCenter(livePose: Pose, liveLens: Lens, shift: TrackedShift?): Uv? {
+        if (shift?.faceConfirmed == true && shift.directSubjectCenter != null) {
+            return shift.directSubjectCenter
+        }
         val trackedOutline = outline ?: return null
         val b = trackedOutline.bounds
         val c0 = Uv((b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0)
@@ -100,16 +104,38 @@ internal class RememberedComposition private constructor(val geometry: FrameGeom
         val liveW = (w0 * zoomScale * apparentScale).coerceIn(0.01, 1.0)
         val liveH = (h0 * (liveLens.fy / backgroundSource.lens.fy) * apparentScale).coerceIn(0.01, 1.0)
         val desired = CompositionChoice.desiredCenterFor(desired0, h0, liveW, liveH, choice)
+        // When live ML Kit face tracking directly sees the locked person on screen right now
+        // (even inside a turning bus/car or after the person walks), trust the live face center
+        // directly instead of clamping to the old world compass heading.
+        if (shift?.faceConfirmed == true) {
+            val liveCenter = predictedSubjectCenter(livePose, liveLens, shift)
+            if (liveCenter != null) {
+                val targetPose = livePose * (liveLens.lookAt(liveCenter) * liveLens.lookAt(desired).inverse())
+                return observation.copy(pose = targetPose, lens = liveLens)
+            }
+        }
         val anchorTargetPose = backgroundSource.pose * (backgroundSource.lens.lookAt(c0) * liveLens.lookAt(desired).inverse())
         val pitchDrift = kotlin.math.abs(livePose.elevationDeg(liveLens.front) - anchorTargetPose.elevationDeg(liveLens.front))
-        val shiftMag = if (shift != null) {
-            kotlin.math.hypot(shift.dx * (liveLens.fx / shift.lens.fx), shift.dy * (liveLens.fy / shift.lens.fy))
-        } else 0.0
-        val maxShift = MAX_PARALLAX_SHIFT * zoomScale
-        if (pitchDrift > MAX_VIEWPOINT_PITCH_DRIFT_DEG || shiftMag > maxShift) {
+        if (pitchDrift >= MAX_VIEWPOINT_PITCH_DRIFT_DEG + 4.0) {
             return observation.copy(pose = anchorTargetPose, lens = liveLens)
         }
-        val liveCenter = predictedSubjectCenter(livePose, liveLens, shift)
+        val pitchFade = if (pitchDrift <= MAX_VIEWPOINT_PITCH_DRIFT_DEG - 2.0) {
+            1.0
+        } else {
+            ((MAX_VIEWPOINT_PITCH_DRIFT_DEG + 4.0 - pitchDrift) / 6.0).coerceIn(0.0, 1.0)
+        }
+        val maxShift = MAX_PARALLAX_SHIFT * zoomScale
+        val boundedShift = if (shift != null && pitchFade > 0.0) {
+            val sx = shift.dx * (liveLens.fx / shift.lens.fx)
+            val sy = shift.dy * (liveLens.fy / shift.lens.fy)
+            val mag = kotlin.math.hypot(sx, sy)
+            val clampRatio = if (mag > maxShift && mag > 1e-6) maxShift / mag else 1.0
+            val totalRatio = clampRatio * pitchFade
+            if (totalRatio < 0.999) {
+                shift.copy(dx = shift.dx * totalRatio, dy = shift.dy * totalRatio)
+            } else shift
+        } else null
+        val liveCenter = predictedSubjectCenter(livePose, liveLens, boundedShift)
         val targetPose = if (liveCenter != null) {
             livePose * (liveLens.lookAt(liveCenter) * liveLens.lookAt(desired).inverse())
         } else {
@@ -150,9 +176,11 @@ internal class RememberedComposition private constructor(val geometry: FrameGeom
         const val GROUP_FACE_ID = -2
 
         // Match only the locked person's face (never the union of unrelated background diners).
+        // Tolerates large shifts (e.g., turning bus/car or walking subject) when tracking ID matches
+        // or when the locked person is the sole face visible in the frame.
         fun matchLiveFace(
             anchor: com.lumi.camera.guidance.SubjectPosition,
-            predicted: Uv,
+            predicted: Uv?,
             trackedFaces: List<com.lumi.camera.vision.TrackedFace>,
             lensScale: Double = 1.0,
         ): Uv? {
@@ -162,10 +190,13 @@ internal class RememberedComposition private constructor(val geometry: FrameGeom
             fun faceCenter(b: com.lumi.camera.vision.FaceBox) = Uv((b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0)
 
             if (anchor.id == GROUP_FACE_ID) {
-                val maxGroupDist = (0.30 * scale).coerceAtMost(0.55)
+                val pred = predicted ?: return if (trackedFaces.size >= 2) {
+                    SubjectCandidates.unionOf(trackedFaces.map { it.box })?.let(::faceCenter)
+                } else null
+                val maxGroupDist = (0.38 * scale).coerceAtMost(0.65)
                 val nearby = trackedFaces.filter { tf ->
                     val c = faceCenter(tf.box)
-                    kotlin.math.hypot(c.x - predicted.x, c.y - predicted.y) <= maxGroupDist
+                    kotlin.math.hypot(c.x - pred.x, c.y - pred.y) <= maxGroupDist
                 }.map { it.box }
                 if (nearby.size < 2) return null
                 val u = SubjectCandidates.unionOf(nearby) ?: return null
@@ -177,18 +208,31 @@ internal class RememberedComposition private constructor(val geometry: FrameGeom
                 if (byId != null) {
                     val c = faceCenter(byId.box)
                     val w = (byId.box.right - byId.box.left).coerceAtLeast(0.01)
-                    val dist = kotlin.math.hypot(c.x - predicted.x, c.y - predicted.y)
                     val ratio = w / expectedW
-                    if (dist <= 0.25 * scale && ratio in 0.45..2.2) return c
+                    val distOk = predicted == null ||
+                        kotlin.math.hypot(c.x - predicted.x, c.y - predicted.y) <= (0.65 * scale).coerceAtMost(0.95)
+                    if (distOk && ratio in 0.40..2.5) return c
                 }
             }
 
-            val maxDist = (0.16 * scale).coerceAtMost(0.32)
+            // Sole face in frame: follow cleanly even through vehicle turns or fast subject movement.
+            if (trackedFaces.size == 1) {
+                val sole = trackedFaces.first()
+                val c = faceCenter(sole.box)
+                val w = (sole.box.right - sole.box.left).coerceAtLeast(0.01)
+                val ratio = w / expectedW
+                val distOk = predicted == null ||
+                    kotlin.math.hypot(c.x - predicted.x, c.y - predicted.y) <= (0.60 * scale).coerceAtMost(0.90)
+                if (distOk && ratio in 0.45..2.2) return c
+            }
+
+            val pred = predicted ?: return null
+            val maxDist = (0.20 * scale).coerceAtMost(0.36)
             return trackedFaces.mapNotNull { tf ->
                 val c = faceCenter(tf.box)
                 val w = (tf.box.right - tf.box.left).coerceAtLeast(0.01)
                 val ratio = w / expectedW
-                val dist = kotlin.math.hypot(c.x - predicted.x, c.y - predicted.y)
+                val dist = kotlin.math.hypot(c.x - pred.x, c.y - pred.y)
                 if (dist <= maxDist && ratio in 0.50..2.0) c to dist else null
             }.minByOrNull { it.second }?.first
         }
@@ -291,7 +335,9 @@ internal class RememberedComposition private constructor(val geometry: FrameGeom
                 directorCue = effectivePlan.directorCue, stepDirection = effectivePlan.stepDirection,
                 referenceGuidance = effectivePlan.referenceGuidance,
                 poseSilhouette = effectivePlan.poseSilhouette,
-                isOfflineBaseline = effectivePlan.isOfflineBaseline))
+                isOfflineBaseline = effectivePlan.isOfflineBaseline,
+                poseScene = effectivePlan.poseScene,
+                poseGender = effectivePlan.poseGender))
         }
     }
 }

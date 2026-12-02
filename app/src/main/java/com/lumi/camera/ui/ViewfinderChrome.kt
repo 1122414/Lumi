@@ -187,13 +187,27 @@ internal fun resolveGuidanceBanner(
     proactivityMode: ProactivityMode,
     viewWidthPx: Float = 0f,
     viewHeightPx: Float = 0f,
+    preset: CompositionPreset = CompositionPreset.AUTO,
 ): GuidanceBanner? {
     val rollWarn = frame.rollDeg?.let { abs(it) > PoseGuidance.READY_MAX_ROLL_DEG } == true
+    val pitchTip = if (front) {
+        null
+    } else {
+        val pitch = frame.pitchDeg
+        when {
+            pitch != null && preset == CompositionPreset.LOW_ANGLE && pitch < -8.0 ->
+                "手机放低一点，微微上仰更显高"
+            pitch != null && preset == CompositionPreset.SYMMETRY && abs(pitch) > 16.0 ->
+                "手机立直减少建筑歪斜"
+            else -> null
+        }
+    }
     val pendingStep = frame.stepProgress?.takeIf { !it.satisfied }
     val secondaryTip = if (front) {
         null
     } else {
         when {
+            pitchTip != null -> pitchTip
             frame.directorCue != null -> frame.directorCue.tip
             frame.lightGuidance?.isActionable == true -> frame.lightGuidance.tip
             else -> null
@@ -235,6 +249,7 @@ internal fun resolveGuidanceBanner(
             subtitle = secondaryTip,
         )
         frame.directorCue != null && !front -> GuidanceBanner(frame.directorCue.tip)
+        pitchTip != null -> GuidanceBanner(pitchTip, subtle = true)
         proactivityMode == ProactivityMode.QUIET -> null
         else -> null
     }
@@ -352,8 +367,9 @@ internal fun MinimalPresetTabRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 18.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly,
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         CompositionPreset.entries.forEach { preset ->
@@ -365,23 +381,23 @@ internal fun MinimalPresetTabRow(
             }
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .clickable(role = Role.RadioButton) { onSelect(preset) }
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
             ) {
                 Text(
                     text = text,
-                    color = if (selected) LumiColors.TextPrimary else LumiColors.TextMuted,
-                    fontSize = 13.sp,
-                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                    color = if (selected) LumiColors.Ivory else LumiColors.TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1,
                 )
                 Box(
                     Modifier
-                        .width(16.dp)
-                        .height(2.dp)
+                        .width(14.dp)
+                        .height(1.8.dp)
                         .clip(RoundedCornerShape(1.dp))
                         .background(if (selected) LumiColors.Ivory else Color.Transparent),
                 )
@@ -451,7 +467,7 @@ internal fun TactileShutterButton(
     }
     Box(
         modifier = modifier
-            .size(74.dp)
+            .size(60.dp)
             .clip(CircleShape)
             .clickable(
                 interactionSource = interaction,
@@ -464,7 +480,7 @@ internal fun TactileShutterButton(
         contentAlignment = Alignment.Center,
     ) {
         Canvas(Modifier.fillMaxSize()) {
-            val ringStroke = 2.4.dp.toPx()
+            val ringStroke = 2.2.dp.toPx()
             val radius = size.minDimension / 2f - ringStroke
             drawCircle(
                 color = outerColor,
@@ -480,12 +496,12 @@ internal fun TactileShutterButton(
                     useCenter = false,
                     topLeft = Offset(ringStroke, ringStroke),
                     size = Size(size.width - ringStroke * 2f, size.height - ringStroke * 2f),
-                    style = Stroke(width = 3.2.dp.toPx(), cap = StrokeCap.Round),
+                    style = Stroke(width = 2.8.dp.toPx(), cap = StrokeCap.Round),
                 )
             }
             drawCircle(
                 color = if (enabled) Color.White else Color(0x66FFFFFF),
-                radius = (radius - 5.dp.toPx()) * innerScale,
+                radius = (radius - 4.2.dp.toPx()) * innerScale,
                 center = center,
             )
         }
@@ -506,29 +522,29 @@ internal fun LastPhotoThumbSlot(
         }
     }
 
-    Box(modifier = Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+    Box(modifier = Modifier.size(44.dp), contentAlignment = Alignment.Center) {
         if (photoUri == null) {
             Box(
                 modifier = Modifier
-                    .size(46.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0x16FFFFFF))
-                    .border(1.dp, LumiColors.Hairline, RoundedCornerShape(12.dp)),
+                    .size(42.dp)
+                    .clip(CircleShape)
+                    .background(Color(0x1EFFFFFF))
+                    .border(1.dp, LumiColors.Hairline, CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
-                ReferenceFrameIcon(tint = LumiColors.TextMuted, size = 18.dp)
+                ReferenceFrameIcon(tint = LumiColors.TextMuted, size = 16.dp)
             }
         } else {
             Surface(
                 onClick = onClick,
-                shape = RoundedCornerShape(12.dp),
+                shape = CircleShape,
                 color = Color(0x22FFFFFF),
                 border = BorderStroke(
                     width = 1.dp,
                     color = if (processingCount > 0) LumiColors.Ivory else LumiColors.HairlineStrong,
                 ),
                 modifier = Modifier
-                    .size(46.dp)
+                    .size(42.dp)
                     .semantics { contentDescription = "打开 Lumi 相册与精裁复盘" },
             ) {
                 val bmp = thumb
@@ -541,7 +557,7 @@ internal fun LastPhotoThumbSlot(
                     )
                 } else {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        ReferenceFrameIcon(tint = LumiColors.Ivory, size = 18.dp)
+                        ReferenceFrameIcon(tint = LumiColors.Ivory, size = 16.dp)
                     }
                 }
             }
@@ -833,11 +849,28 @@ internal fun DrawScope.drawCompositionGuides(
             drawHighContrastLine(accentColor, accentShadowAlpha, Offset(w / 2f, 0f), Offset(w / 2f, h), accentStroke)
             drawHighContrastLine(lineColor, lineShadowAlpha, Offset(0f, h / 2f), Offset(w, h / 2f), stroke)
         }
-        CompositionPreset.TIGHT -> {
-            drawHighContrastLine(accentColor, accentShadowAlpha, Offset(0f, h * 0.14f), Offset(w, h * 0.14f), accentStroke, pathEffect = dash)
+        CompositionPreset.SCENIC_SPACE -> {
+            // Lower-third horizon band + quiet upper-sky breathing zone
+            drawHighContrastLine(accentColor, accentShadowAlpha, Offset(0f, h * 0.66f), Offset(w, h * 0.66f), accentStroke)
+            drawHighContrastLine(lineColor, lineShadowAlpha, Offset(w / 3f, h * 0.45f), Offset(w / 3f, h), stroke, pathEffect = dash)
+            drawHighContrastLine(lineColor, lineShadowAlpha, Offset(w * 2f / 3f, h * 0.45f), Offset(w * 2f / 3f, h), stroke, pathEffect = dash)
         }
-        CompositionPreset.HEADROOM -> {
-            drawHighContrastLine(accentColor, accentShadowAlpha, Offset(0f, h * 0.24f), Offset(w, h * 0.24f), accentStroke, pathEffect = dash)
+        CompositionPreset.LOW_ANGLE -> {
+            // Foot bottom baseline (92%) + upper headroom guide (28%) for tall full-body proportions
+            drawHighContrastLine(accentColor, accentShadowAlpha, Offset(0f, h * 0.92f), Offset(w, h * 0.92f), accentStroke, pathEffect = dash)
+            drawHighContrastLine(lineColor, lineShadowAlpha, Offset(0f, h * 0.28f), Offset(w, h * 0.28f), stroke, pathEffect = dash)
+            drawHighContrastLine(baseGridColor, baseShadowAlpha, Offset(w * 0.5f, h * 0.28f), Offset(w * 0.5f, h * 0.92f), stroke, pathEffect = dash)
+        }
+        CompositionPreset.DIAGONAL -> {
+            // Dynamic main & secondary diagonals
+            drawHighContrastLine(accentColor, accentShadowAlpha, Offset(0f, 0f), Offset(w, h), stroke)
+            drawHighContrastLine(lineColor, lineShadowAlpha, Offset(w, 0f), Offset(0f, h), stroke, pathEffect = dash)
+        }
+        CompositionPreset.CLOSEUP -> {
+            // Upper-third eye line (34%) + clean top headroom margin (14%)
+            drawHighContrastLine(accentColor, accentShadowAlpha, Offset(0f, h * 0.34f), Offset(w, h * 0.34f), accentStroke, pathEffect = dash)
+            drawHighContrastLine(lineColor, lineShadowAlpha, Offset(0f, h * 0.14f), Offset(w, h * 0.14f), stroke, pathEffect = dash)
+            drawHighContrastLine(baseGridColor, baseShadowAlpha, Offset(w * 0.5f, h * 0.14f), Offset(w * 0.5f, h * 0.55f), stroke, pathEffect = dash)
         }
     }
 }

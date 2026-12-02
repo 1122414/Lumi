@@ -10,9 +10,11 @@ import com.lumi.camera.shotplan.CompositionPreset
 import com.lumi.camera.shotplan.PlanProblem
 import com.lumi.camera.shotplan.PlanResult
 import com.lumi.camera.shotplan.PresetSelection
-import com.lumi.camera.shotplan.validatedPlan
+import com.lumi.camera.shotplan.Recommendation
 import com.lumi.camera.shotplan.RememberedComposition
 import com.lumi.camera.shotplan.SelectedSubject
+import com.lumi.camera.shotplan.SubjectCandidate
+import com.lumi.camera.shotplan.validatedPlan
 import kotlin.math.cos
 import kotlin.math.sin
 import org.junit.Assert.*
@@ -454,5 +456,97 @@ class SubjectOutlineTest {
         }
         assertTrue("pulled-back zoomed subject should match", scaledShift.matched)
         assertTrue("tracker should adapt apparent scale below 0.90, got ${scaledShift.scale}", scaledShift.scale < 0.90)
+    }
+
+    @Test fun trackerRejectsSingleFrameTeleportGlitchAndOnlyCommitsConsistentMove() {
+        val pixels0 = image()
+        val outline = SubjectOutline.from(source, toy, pixels0, segment)!!
+        val tracker = SubjectTracker.from(outline, pixels0)!!
+
+        // Frame 1: locked stationary match.
+        val steady = tracker.track(source.copy(timeNs = 40_000_000L), pixels0)
+        assertTrue(steady.matched)
+        assertEquals(0.0, steady.dx, 0.015)
+
+        // Frame 2: sudden 1-frame far jump glitch (+0.32 away) must NOT teleport immediately while locked.
+        val glitchImg = image(dx = 0.32, dy = -0.18, pose = source)
+        val afterGlitch = tracker.track(source.copy(timeNs = 80_000_000L), glitchImg)
+        assertTrue(afterGlitch.matched)
+        assertTrue("1-frame glitch should stay anchored near 0, got dx=${afterGlitch.dx}", kotlin.math.abs(afterGlitch.dx) < 0.05)
+
+        // Frame 3: returning to real stationary image keeps tracking rock-steady with zero ping-pong.
+        val recovered = tracker.track(source.copy(timeNs = 120_000_000L), pixels0)
+        assertTrue(recovered.matched)
+        assertEquals(0.0, recovered.dx, 0.02)
+        assertEquals(0.0, recovered.dy, 0.02)
+    }
+
+    @Test fun faceConfirmedTrackingFollowsPersonThroughVehicleTurnAndZoomGuardRejectsOversizedZoom() {
+        // 1. Even if IMU predicted position went offscreen (null) during a turning bus, sole live face matches cleanly.
+        val anchor = SubjectPosition(id = 42, center = Uv(0.36, 0.42), width = 0.24)
+        val liveFace = TrackedFace(id = 42, box = FaceBox(0.54, 0.30, 0.78, 0.56))
+        val matched = RememberedComposition.matchLiveFace(anchor, predicted = null, trackedFaces = listOf(liveFace))
+        assertNotNull("Live face must still match when IMU prediction is null", matched)
+        assertEquals(0.66, matched!!.x, 0.01)
+
+        // 2. When faceConfirmed shift reports person at x=0.66 and choice is LEFT_THIRD (desired ~0.36),
+        //    even after a 40° world turn, green ring must point RIGHT (ring.x > 0.60), NEVER stuck left!
+        val pixels0 = image()
+        val geometry = FrameGeometry(Extent(120, 160), Crop(0, 0, 120, 160), 0)
+        val frame = SceneFrame(1, 0, geometry, source, null, Background(IntArray(40 * 52)), pixels0)
+        val plan = validatedPlan(mapOf(
+            "subject" to fields,
+            "choice" to "left_third",
+            "confidence" to 0.9,
+            "reason" to "人物左三分",
+        ))!!
+        val outline = SubjectOutline.from(source, toy, pixels0, segment)!!
+        val remembered = (RememberedComposition.recommended(frame, plan, outline) as PlanResult.Accepted).value
+        val turnRad = Math.toRadians(40.0) / 2.0
+        val turnedPose = Pose(cos(turnRad), 0.0, -sin(turnRad), 0.0)
+        val liveFaceShift = TrackedShift(
+            dx = 0.0,
+            dy = 0.0,
+            lens = source.lens,
+            timeNs = 100_000_000L,
+            matched = true,
+            faceConfirmed = true,
+            directSubjectCenter = Uv(0.66, 0.45),
+        )
+        val liveTarget = remembered.targetFor(turnedPose, source.lens, liveFaceShift)
+        val guide = PoseGuidance(remembered.observation).update(turnedPose, source.lens, 100_000_000L, liveTarget)
+        assertNotNull(guide.ring)
+        assertTrue("Person at x=0.66 targeting left_third must aim RIGHT (x > 0.60), got ${guide.ring}", guide.ring!!.x > 0.60)
+
+        // 3. Zoom sanity guard: close-up person filling 62% width must NOT be told to switch to 2x!
+        val closeupCandidate = SubjectCandidate(
+            id = 1,
+            label = "人物",
+            person = true,
+            box = FaceBox(0.06, 0.13, 0.68, 0.72),
+            seed = Uv(0.37, 0.42),
+        )
+        val closeupRes = Recommendation.evaluateCandidate(
+            fields = mapOf("candidate" to 1, "name" to "人物", "choice" to "left_third", "zoom" to 2.0, "reason" to "左三分"),
+            candidates = listOf(closeupCandidate),
+            zoomStops = listOf(1.0f, 2.0f, 4.0f),
+            currentZoom = 1.0f,
+        ) as PlanResult.Accepted
+        assertNull("2x zoom on 62%-wide close-up would crop head and must be suppressed", closeupRes.value.suggestedZoom)
+
+        val distantCandidate = SubjectCandidate(
+            id = 1,
+            label = "人物",
+            person = true,
+            box = FaceBox(0.38, 0.30, 0.60, 0.68),
+            seed = Uv(0.49, 0.49),
+        )
+        val distantRes = Recommendation.evaluateCandidate(
+            fields = mapOf("candidate" to 1, "name" to "人物", "choice" to "left_third", "zoom" to 2.0, "reason" to "左三分"),
+            candidates = listOf(distantCandidate),
+            zoomStops = listOf(1.0f, 2.0f, 4.0f),
+            currentZoom = 1.0f,
+        ) as PlanResult.Accepted
+        assertEquals(2.0f, distantRes.value.suggestedZoom)
     }
 }

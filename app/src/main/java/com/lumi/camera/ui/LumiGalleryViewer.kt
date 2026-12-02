@@ -64,6 +64,7 @@ internal fun LumiGalleryViewerDialog(
     initialIndex: Int = 0,
     onOpenRecrop: (GalleryPhotoItem) -> Unit,
     onDeletePhoto: (GalleryPhotoItem) -> Unit,
+    onSharePhoto: (GalleryPhotoItem) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     if (photos.isEmpty()) {
@@ -208,6 +209,7 @@ internal fun LumiGalleryViewerDialog(
                     GalleryActionChip(
                         label = "分享",
                         onClick = {
+                            onSharePhoto(currentItem)
                             val share = Intent(Intent.ACTION_SEND).apply {
                                 type = "image/jpeg"
                                 putExtra(Intent.EXTRA_STREAM, currentItem.uri)

@@ -54,9 +54,9 @@ internal fun FilterBar(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(LumiColors.Obsidian)
-            .padding(horizontal = 14.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .background(Color.Transparent)
+            .padding(horizontal = 14.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -169,7 +169,7 @@ private fun AiSmartFilterCard(
         if (previewBitmap != null) {
             Image(
                 bitmap = previewBitmap.asImageBitmap(),
-                contentDescription = "AI 智能滤镜实时预览",
+                contentDescription = "AI 智能滤镜参考图",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -237,7 +237,7 @@ private fun FilterPreviewCard(
         if (previewBitmap != null) {
             Image(
                 bitmap = previewBitmap.asImageBitmap(),
-                contentDescription = "${preset.displayName} 实时预览",
+                contentDescription = "${preset.displayName} 参考图",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )

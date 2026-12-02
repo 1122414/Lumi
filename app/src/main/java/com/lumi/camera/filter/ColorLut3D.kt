@@ -176,138 +176,144 @@ internal class ColorLut3D(
 
             when (preset) {
                 FilterPreset.OXYGEN -> {
-                    // Fuji Astia / sunlit airy look: soft highlight rolloff, luminous emerald greens, clean sky cyan
-                    r = filmicCurve(r, contrast = 0.96f, toeLift = 0.025f, shoulder = 0.18f)
-                    g = filmicCurve(g, contrast = 0.97f, toeLift = 0.028f, shoulder = 0.16f)
-                    b = filmicCurve(b, contrast = 0.98f, toeLift = 0.036f, shoulder = 0.15f)
+                    // Fuji Astia / sunlit airy look: luminous cyan-azure skies, mint-emerald foliage, lifted clean highlights
+                    r = filmicCurve(r, contrast = 0.94f, toeLift = 0.036f, shoulder = 0.24f)
+                    g = filmicCurve(g, contrast = 0.95f, toeLift = 0.044f, shoulder = 0.20f)
+                    b = filmicCurve(b, contrast = 0.97f, toeLift = 0.056f, shoulder = 0.18f)
                     val hsl = rgbToHsl(r, g, b)
-                    // Shift blues slightly toward bright azure-cyan; brighten lush greens
-                    val skyW = hueBell(hsl[0], 215f, 38f)
-                    val greenW = hueBell(hsl[0], 115f, 40f)
-                    hsl[0] = wrapHue(hsl[0] - skyW * 8f + greenW * 6f)
-                    hsl[1] = (hsl[1] * (1f + skyW * 0.16f + greenW * 0.12f)).coerceIn(0f, 1f)
-                    hsl[2] = (hsl[2] + 0.035f + greenW * 0.025f).coerceIn(0f, 1f)
+                    val skyW = hueBell(hsl[0], 215f, 44f)
+                    val greenW = hueBell(hsl[0], 115f, 44f)
+                    val yellowW = hueBell(hsl[0], 55f, 34f)
+                    hsl[0] = wrapHue(hsl[0] - skyW * 16f + greenW * 12f)
+                    hsl[1] = (hsl[1] * (1.06f + skyW * 0.30f + greenW * 0.24f - yellowW * 0.12f)).coerceIn(0f, 1f)
+                    hsl[2] = (hsl[2] + 0.052f + greenW * 0.035f + skyW * 0.025f).coerceIn(0f, 1f)
                     hslToRgb(hsl[0], hsl[1], hsl[2], out)
                 }
 
                 FilterPreset.MIST -> {
-                    // Japanese airy overcast editorial: soft contrast, cool slate shadows, restrained greens
-                    r = filmicCurve(r, contrast = 0.90f, toeLift = 0.042f, shoulder = 0.22f)
-                    g = filmicCurve(g, contrast = 0.91f, toeLift = 0.048f, shoulder = 0.20f)
-                    b = filmicCurve(b, contrast = 0.93f, toeLift = 0.064f, shoulder = 0.18f)
+                    // Japanese airy overcast editorial: signature cool misty matte blacks, desaturated muted greens, pale cyan wash
+                    r = filmicCurve(r, contrast = 0.85f, toeLift = 0.068f, shoulder = 0.26f)
+                    g = filmicCurve(g, contrast = 0.87f, toeLift = 0.078f, shoulder = 0.24f)
+                    b = filmicCurve(b, contrast = 0.90f, toeLift = 0.104f, shoulder = 0.22f)
                     val hsl = rgbToHsl(r, g, b)
-                    val greenW = hueBell(hsl[0], 110f, 42f)
-                    val blueW = hueBell(hsl[0], 215f, 45f)
-                    hsl[0] = wrapHue(hsl[0] + greenW * 12f - blueW * 6f)
-                    hsl[1] = (hsl[1] * (0.86f - greenW * 0.16f + blueW * 0.08f)).coerceIn(0f, 1f)
-                    hsl[2] = (hsl[2] + 0.022f).coerceIn(0f, 1f)
+                    val greenW = hueBell(hsl[0], 110f, 46f)
+                    val blueW = hueBell(hsl[0], 212f, 48f)
+                    val warmW = hueBell(hsl[0], 42f, 36f)
+                    hsl[0] = wrapHue(hsl[0] + greenW * 20f - blueW * 10f)
+                    hsl[1] = (hsl[1] * (0.74f - greenW * 0.26f - warmW * 0.16f + blueW * 0.14f)).coerceIn(0f, 1f)
+                    hsl[2] = (hsl[2] + 0.038f).coerceIn(0f, 1f)
                     hslToRgb(hsl[0], hsl[1], hsl[2], out)
                 }
 
                 FilterPreset.GOLDEN -> {
-                    // Sunset golden-hour emulsion: creamy amber highlights, warm sepia toe, controlled yellow
-                    r = filmicCurve(r, contrast = 1.08f, toeLift = 0.035f, shoulder = 0.24f)
-                    g = filmicCurve(g, contrast = 1.05f, toeLift = 0.024f, shoulder = 0.24f)
-                    b = filmicCurve(b, contrast = 1.00f, toeLift = 0.012f, shoulder = 0.26f)
+                    // Sunset golden-hour emulsion: rich amber-gold highlights, honey caramel midtones, warm espresso shadows
+                    r = filmicCurve(r, contrast = 1.14f, toeLift = 0.046f, shoulder = 0.26f)
+                    g = filmicCurve(g, contrast = 1.08f, toeLift = 0.030f, shoulder = 0.26f)
+                    b = filmicCurve(b, contrast = 1.00f, toeLift = 0.014f, shoulder = 0.30f)
                     val l = luma(r, g, b)
-                    r = (r + 0.065f * l + 0.020f * (1f - l)).coerceIn(0f, 1f)
-                    g = (g + 0.028f * l + 0.008f * (1f - l)).coerceIn(0f, 1f)
-                    b = (b - 0.055f * (0.35f + 0.65f * l)).coerceIn(0f, 1f)
+                    r = (r + 0.115f * l + 0.042f * (1f - l)).coerceIn(0f, 1f)
+                    g = (g + 0.046f * l + 0.014f * (1f - l)).coerceIn(0f, 1f)
+                    b = (b - 0.105f * (0.30f + 0.70f * l)).coerceIn(0f, 1f)
                     val hsl = rgbToHsl(r, g, b)
-                    val orangeW = hueBell(hsl[0], 34f, 34f)
-                    hsl[1] = (hsl[1] * (1.06f + orangeW * 0.14f)).coerceIn(0f, 1f)
+                    val orangeW = hueBell(hsl[0], 34f, 38f)
+                    val blueW = hueBell(hsl[0], 215f, 42f)
+                    hsl[0] = wrapHue(hsl[0] - blueW * 14f)
+                    hsl[1] = (hsl[1] * (1.14f + orangeW * 0.22f - blueW * 0.24f)).coerceIn(0f, 1f)
                     hslToRgb(hsl[0], hsl[1], hsl[2], out)
                 }
 
                 FilterPreset.CLASSIC_FILM -> {
-                    // Fuji Classic Chrome inspired: teal skies, earthy muted greens, punchy crimson, lifted film toe
-                    r = filmicCurve(r, contrast = 1.12f, toeLift = 0.048f, shoulder = 0.22f)
-                    g = filmicCurve(g, contrast = 1.11f, toeLift = 0.052f, shoulder = 0.20f)
-                    b = filmicCurve(b, contrast = 1.08f, toeLift = 0.058f, shoulder = 0.24f)
+                    // Fuji Classic Chrome inspired: strong teal skies, deep earthy olive greens, punchy crimson, creamy warm highlights
+                    r = filmicCurve(r, contrast = 1.24f, toeLift = 0.056f, shoulder = 0.24f)
+                    g = filmicCurve(g, contrast = 1.22f, toeLift = 0.062f, shoulder = 0.22f)
+                    b = filmicCurve(b, contrast = 1.18f, toeLift = 0.072f, shoulder = 0.26f)
                     val hsl = rgbToHsl(r, g, b)
-                    val blueW = hueBell(hsl[0], 215f, 40f)
-                    val greenW = hueBell(hsl[0], 115f, 42f)
-                    val redW = hueBell(hsl[0], 5f, 28f)
-                    hsl[0] = wrapHue(hsl[0] - blueW * 16f - greenW * 10f)
-                    hsl[1] = (hsl[1] * (0.94f - greenW * 0.24f - blueW * 0.08f + redW * 0.18f)).coerceIn(0f, 1f)
+                    val blueW = hueBell(hsl[0], 215f, 44f)
+                    val greenW = hueBell(hsl[0], 115f, 46f)
+                    val redW = hueBell(hsl[0], 5f, 30f)
+                    hsl[0] = wrapHue(hsl[0] - blueW * 24f - greenW * 16f)
+                    hsl[1] = (hsl[1] * (0.88f - greenW * 0.36f - blueW * 0.14f + redW * 0.28f)).coerceIn(0f, 1f)
                     hslToRgb(hsl[0], hsl[1], hsl[2], out)
                     val l = luma(out[0], out[1], out[2])
-                    // Subtle warm creamy highlight paper tone
-                    out[0] = (out[0] + 0.028f * l * l).coerceIn(0f, 1f)
-                    out[1] = (out[1] + 0.018f * l * l).coerceIn(0f, 1f)
-                    out[2] = (out[2] - 0.014f * l * l + 0.024f * (1f - l) * (1f - l)).coerceIn(0f, 1f)
+                    out[0] = (out[0] + 0.052f * l * l - 0.018f * (1f - l) * (1f - l)).coerceIn(0f, 1f)
+                    out[1] = (out[1] + 0.032f * l * l + 0.012f * (1f - l) * (1f - l)).coerceIn(0f, 1f)
+                    out[2] = (out[2] - 0.028f * l * l + 0.044f * (1f - l) * (1f - l)).coerceIn(0f, 1f)
                 }
 
                 FilterPreset.NIGHT_MOOD -> {
-                    // CineStill 800T inspired: deep cyan-teal shadows, tungsten amber highlights, vibrant neon separation
-                    r = filmicCurve(r, contrast = 1.16f, toeLift = 0.018f, shoulder = 0.20f)
-                    g = filmicCurve(g, contrast = 1.15f, toeLift = 0.026f, shoulder = 0.20f)
-                    b = filmicCurve(b, contrast = 1.12f, toeLift = 0.048f, shoulder = 0.18f)
+                    // CineStill 800T inspired: dramatic deep teal-blue shadows, warm tungsten amber/magenta highlights, vivid neon pop
+                    r = filmicCurve(r, contrast = 1.28f, toeLift = 0.016f, shoulder = 0.22f)
+                    g = filmicCurve(g, contrast = 1.26f, toeLift = 0.032f, shoulder = 0.22f)
+                    b = filmicCurve(b, contrast = 1.22f, toeLift = 0.068f, shoulder = 0.18f)
                     val l = luma(r, g, b)
                     val hi = l * l
                     val lo = (1f - l) * (1f - l)
-                    r = (r - 0.042f * lo + 0.055f * hi).coerceIn(0f, 1f)
-                    g = (g + 0.012f * lo + 0.016f * hi).coerceIn(0f, 1f)
-                    b = (b + 0.072f * lo - 0.036f * hi).coerceIn(0f, 1f)
+                    r = (r - 0.075f * lo + 0.095f * hi).coerceIn(0f, 1f)
+                    g = (g + 0.022f * lo + 0.024f * hi).coerceIn(0f, 1f)
+                    b = (b + 0.135f * lo - 0.068f * hi).coerceIn(0f, 1f)
                     val hsl = rgbToHsl(r, g, b)
-                    val neonW = hueBell(hsl[0], 325f, 35f) + hueBell(hsl[0], 190f, 35f)
-                    hsl[1] = (hsl[1] * (1.06f + neonW * 0.18f)).coerceIn(0f, 1f)
+                    val neonW = hueBell(hsl[0], 325f, 38f) + hueBell(hsl[0], 190f, 38f)
+                    hsl[1] = (hsl[1] * (1.14f + neonW * 0.28f)).coerceIn(0f, 1f)
                     hslToRgb(hsl[0], hsl[1], hsl[2], out)
                 }
 
                 FilterPreset.SOFT_PORTRAIT -> {
-                    // Kodak Portra 400 inspired: velvety low-contrast midtones, peachy-ivory highlights, soft pastel background
-                    r = filmicCurve(r, contrast = 0.93f, toeLift = 0.040f, shoulder = 0.22f)
-                    g = filmicCurve(g, contrast = 0.92f, toeLift = 0.036f, shoulder = 0.22f)
-                    b = filmicCurve(b, contrast = 0.92f, toeLift = 0.034f, shoulder = 0.23f)
+                    // Kodak Portra 400 inspired: dreamy velvety midtones, rosy-peach ivory highlights, pastel airiness
+                    r = filmicCurve(r, contrast = 0.88f, toeLift = 0.056f, shoulder = 0.26f)
+                    g = filmicCurve(g, contrast = 0.88f, toeLift = 0.048f, shoulder = 0.26f)
+                    b = filmicCurve(b, contrast = 0.89f, toeLift = 0.052f, shoulder = 0.26f)
                     val hsl = rgbToHsl(r, g, b)
-                    val skinHue = hueBell(hsl[0], 24f, 26f)
-                    hsl[1] = (hsl[1] * (0.94f + skinHue * 0.08f)).coerceIn(0f, 1f)
-                    hsl[2] = (hsl[2] + 0.028f + skinHue * 0.020f).coerceIn(0f, 1f)
+                    val skinHue = hueBell(hsl[0], 24f, 28f)
+                    val greenW = hueBell(hsl[0], 115f, 40f)
+                    hsl[1] = (hsl[1] * (0.86f + skinHue * 0.14f - greenW * 0.20f)).coerceIn(0f, 1f)
+                    hsl[2] = (hsl[2] + 0.046f + skinHue * 0.028f).coerceIn(0f, 1f)
                     hslToRgb(hsl[0], hsl[1], hsl[2], out)
                     val l = luma(out[0], out[1], out[2])
-                    out[0] = (out[0] + 0.024f * l).coerceIn(0f, 1f)
-                    out[1] = (out[1] + 0.012f * l).coerceIn(0f, 1f)
-                    out[2] = (out[2] + 0.004f * l).coerceIn(0f, 1f)
+                    out[0] = (out[0] + 0.052f * l + 0.018f * (1f - l)).coerceIn(0f, 1f)
+                    out[1] = (out[1] + 0.022f * l + 0.010f * (1f - l)).coerceIn(0f, 1f)
+                    out[2] = (out[2] + 0.016f * l + 0.018f * (1f - l)).coerceIn(0f, 1f)
                 }
 
                 FilterPreset.MONOCHROME -> {
-                    // Kodak Tri-X 400 silver-halide B&W: red-weighted panchromatic response (luminous skin, dramatic skies)
-                    val panchro = (0.38f * r + 0.52f * g + 0.10f * b).coerceIn(0f, 1f)
-                    val bw = filmicCurve(panchro, contrast = 1.24f, toeLift = 0.022f, shoulder = 0.18f)
-                    // Subtle selenium silver split-tone (cool shadow, clean warm-neutral paper highlight)
-                    out[0] = (bw + 0.010f * bw * bw - 0.006f * (1f - bw)).coerceIn(0f, 1f)
+                    // Kodak Tri-X 400 / Leica Monochrom inspired: crisp punchy silver-halide B&W, dramatic dark skies, luminous skin
+                    val panchro = (0.42f * r + 0.50f * g + 0.08f * b).coerceIn(0f, 1f)
+                    val bw = filmicCurve(panchro, contrast = 1.42f, toeLift = 0.020f, shoulder = 0.20f)
+                    out[0] = (bw + 0.012f * bw * bw - 0.008f * (1f - bw)).coerceIn(0f, 1f)
                     out[1] = (bw + 0.006f * bw * bw).coerceIn(0f, 1f)
-                    out[2] = (bw + 0.014f * (1f - bw) * (1f - bw)).coerceIn(0f, 1f)
+                    out[2] = (bw + 0.016f * (1f - bw) * (1f - bw)).coerceIn(0f, 1f)
                 }
 
                 FilterPreset.RETRO_CCD -> {
-                    // Early-2000s Sony/Canon CCD compact: crisp digital highlight bite, cool-cyan highlight cast, punchy primaries
-                    r = filmicCurve(r, contrast = 1.14f, toeLift = 0.018f, shoulder = 0.10f)
-                    g = filmicCurve(g, contrast = 1.15f, toeLift = 0.026f, shoulder = 0.10f)
-                    b = filmicCurve(b, contrast = 1.16f, toeLift = 0.032f, shoulder = 0.08f)
+                    // Early-2000s Sony/Canon CCD compact: unmistakable icy cyan-mint cast, punchy digital contrast, glowing highlights
+                    r = filmicCurve(r, contrast = 1.24f, toeLift = 0.022f, shoulder = 0.06f)
+                    g = filmicCurve(g, contrast = 1.26f, toeLift = 0.038f, shoulder = 0.06f)
+                    b = filmicCurve(b, contrast = 1.28f, toeLift = 0.052f, shoulder = 0.04f)
                     val l = luma(r, g, b)
                     val lo = (1f - l) * (1f - l)
                     val hi = l * l
-                    r = (r - 0.016f * lo - 0.012f * hi).coerceIn(0f, 1f)
-                    g = (g + 0.024f * lo + 0.018f * hi).coerceIn(0f, 1f)
-                    b = (b + 0.036f * lo + 0.044f * hi).coerceIn(0f, 1f)
+                    r = (r - 0.040f * lo - 0.028f * hi).coerceIn(0f, 1f)
+                    g = (g + 0.036f * lo + 0.028f * hi).coerceIn(0f, 1f)
+                    b = (b + 0.072f * lo + 0.088f * hi).coerceIn(0f, 1f)
                     val hsl = rgbToHsl(r, g, b)
-                    hsl[1] = (hsl[1] * 1.12f).coerceIn(0f, 1f)
+                    hsl[1] = (hsl[1] * 1.22f).coerceIn(0f, 1f)
                     hslToRgb(hsl[0], hsl[1], hsl[2], out)
                 }
 
                 FilterPreset.COOL_FILM -> {
-                    // Glacial blue-slate cinema stock: crisp whites, clean deep slate shadows, muted warm tones
-                    r = filmicCurve(r, contrast = 1.07f, toeLift = 0.034f, shoulder = 0.20f)
-                    g = filmicCurve(g, contrast = 1.07f, toeLift = 0.042f, shoulder = 0.18f)
-                    b = filmicCurve(b, contrast = 1.08f, toeLift = 0.062f, shoulder = 0.16f)
+                    // Glacial blue-slate cinema stock: bold icy steel-blue shadows, strongly suppressed warm yellows, crisp cool mood
+                    r = filmicCurve(r, contrast = 1.16f, toeLift = 0.042f, shoulder = 0.22f)
+                    g = filmicCurve(g, contrast = 1.16f, toeLift = 0.058f, shoulder = 0.20f)
+                    b = filmicCurve(b, contrast = 1.18f, toeLift = 0.096f, shoulder = 0.16f)
                     val hsl = rgbToHsl(r, g, b)
-                    val blueW = hueBell(hsl[0], 210f, 45f)
-                    val yellowW = hueBell(hsl[0], 55f, 35f)
-                    hsl[0] = wrapHue(hsl[0] - blueW * 6f)
-                    hsl[1] = (hsl[1] * (0.88f - yellowW * 0.20f + blueW * 0.12f)).coerceIn(0f, 1f)
+                    val blueW = hueBell(hsl[0], 210f, 48f)
+                    val yellowW = hueBell(hsl[0], 55f, 42f)
+                    val greenW = hueBell(hsl[0], 115f, 42f)
+                    hsl[0] = wrapHue(hsl[0] - blueW * 10f + greenW * 14f)
+                    hsl[1] = (hsl[1] * (0.80f - yellowW * 0.34f - greenW * 0.18f + blueW * 0.24f)).coerceIn(0f, 1f)
                     hslToRgb(hsl[0], hsl[1], hsl[2], out)
+                    val l = luma(out[0], out[1], out[2])
+                    out[0] = (out[0] - 0.038f * (1f - l) - 0.022f * l).coerceIn(0f, 1f)
+                    out[2] = (out[2] + 0.058f * (1f - l) + 0.034f * l).coerceIn(0f, 1f)
                 }
 
                 FilterPreset.ORIGINAL -> {

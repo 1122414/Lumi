@@ -98,7 +98,7 @@ internal object PhotoFilterRenderer {
             upright = applyOrientationAndMirror(decoded, orientation, mirrorHorizontal)
             if (upright !== decoded) decoded.recycle()
 
-            cropped = if (aspectRatio != CaptureAspectRatio.RATIO_3_4) {
+            cropped = if (aspectRatio == CaptureAspectRatio.RATIO_1_1) {
                 val rect = aspectRatio.cropRectFor(upright.width, upright.height)
                 if (rect.width < upright.width || rect.height < upright.height) {
                     Bitmap.createBitmap(upright, rect.left, rect.top, rect.width, rect.height).also {

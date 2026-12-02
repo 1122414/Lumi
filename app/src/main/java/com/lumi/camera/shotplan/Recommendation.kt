@@ -41,11 +41,17 @@ internal class Recommendation private constructor(
     val filterSuggestion: AiFilterSuggestion? = null,
     val poseSilhouette: PoseSilhouette? = null,
     val isOfflineBaseline: Boolean = false,
+    val poseScene: PoseScene? = null,
+    val poseGender: PoseSubjectGroup? = null,
 ) {
     fun withMeasuredBounds(bounds: FaceBox): Recommendation {
         val selectedChoice = choice ?: return this
         val computed = CompositionChoice.aimPointFor(bounds, selectedChoice)
-        return Recommendation(computed, confidence, computed == Uv.CENTER, reason, subject, selectedChoice, suggestedZoom, candidateId, directorCue, stepDirection, exposureSuggestion, referenceGuidance, filterSuggestion, poseSilhouette, isOfflineBaseline)
+        return Recommendation(
+            computed, confidence, computed == Uv.CENTER, reason, subject, selectedChoice, suggestedZoom,
+            candidateId, directorCue, stepDirection, exposureSuggestion, referenceGuidance, filterSuggestion,
+            poseSilhouette, isOfflineBaseline, poseScene, poseGender,
+        )
     }
 
     val caption: String = run {
@@ -72,8 +78,8 @@ internal class Recommendation private constructor(
         private val jsonToken = java.util.regex.Pattern.compile(
             """[ \t\r\n]+|[{}\[\],:]|true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|(?:"(?:[^"\\\x00-\x1f]++|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+")""")
 
-        private val candidateAllowedKeys = setOf("candidate", "choice", "reason", "name", "zoom", "confidence", "focus", "tip", "step", "exposure", "pose_cue", "beyond_tip", "filter", "pose_silhouette")
-        private val choiceAllowedKeys = setOf("subject", "choice", "confidence", "reason", "zoom", "focus", "tip", "step", "exposure", "pose_cue", "beyond_tip", "filter", "pose_silhouette")
+        private val candidateAllowedKeys = setOf("candidate", "choice", "reason", "name", "zoom", "confidence", "focus", "tip", "step", "exposure", "pose_cue", "beyond_tip", "filter", "pose_silhouette", "pose_scene", "pose_gender")
+        private val choiceAllowedKeys = setOf("subject", "choice", "confidence", "reason", "zoom", "focus", "tip", "step", "exposure", "pose_cue", "beyond_tip", "filter", "pose_silhouette", "pose_scene", "pose_gender")
 
         fun offline(
             aimPoint: Uv,
@@ -107,6 +113,22 @@ internal class Recommendation private constructor(
             return end == text.length
         }
 
+        private fun filterSafeZoomSuggestion(
+            suggestedZoom: Float?,
+            currentZoom: Float,
+            bounds: FaceBox,
+        ): Float? {
+            if (suggestedZoom == null) return null
+            val safeCurrent = currentZoom.coerceAtLeast(0.5f)
+            if (suggestedZoom > safeCurrent * 1.15f) {
+                val factor = (suggestedZoom / safeCurrent).toDouble()
+                val bw = (bounds.right - bounds.left).coerceIn(0.0, 1.0)
+                val bh = (bounds.bottom - bounds.top).coerceIn(0.0, 1.0)
+                if (bw * factor > 0.92 || bh * factor > 1.15) return null
+            }
+            return suggestedZoom
+        }
+
         private fun parseValidReason(raw: Any?): String? {
             val reason = (raw as? String)?.trim() ?: return null
             if (reason.isEmpty() || reason.length > 80 ||
@@ -137,18 +159,27 @@ internal class Recommendation private constructor(
             val confidence = if ("confidence" in fields && fields["confidence"] != null) {
                 (fields["confidence"] as? Number)?.toDouble()?.takeIf { it in 0.0..1.0 } ?: return malformed
             } else 1.0
-            val suggestedZoom = SubjectCandidates.resolveSuggestedZoom(fields["zoom"], zoomStops, currentZoom)
+            val rawSuggestedZoom = SubjectCandidates.resolveSuggestedZoom(fields["zoom"], zoomStops, currentZoom)
             val directorCue = DirectorCue.parse(fields["focus"], fields["tip"])
             val stepDirection = StepDirection.parse(fields["step"])
             val exposureSuggestion = AiExposureSuggestion.parse(fields["exposure"])
             val referenceGuidance = ReferenceGuidance.parse(fields["pose_cue"], fields["beyond_tip"])
             val filterSuggestion = AiFilterSuggestion.parse(fields["filter"])
+            val poseScene = PoseScene.parse(fields["pose_scene"])
+            val poseGender = PoseSubjectGroup.parse(fields["pose_gender"])
             val subject = picked.toSelectedSubject(nameOverride)
+            val suggestedZoom = filterSafeZoomSuggestion(rawSuggestedZoom, currentZoom, subject.bounds)
             val poseSilhouette = PoseSilhouette.parse(fields["pose_silhouette"])
                 ?: PoseSilhouette.inferForPortrait(choice, faceCount = if (subject.person) 1 else 0, isPerson = subject.person)
             val aim = CompositionChoice.aimPointFor(subject.bounds, choice)
             return PlanResult.Accepted(
-                Recommendation(aim, confidence, aim == Uv.CENTER, reason, subject, choice, suggestedZoom, candidateId = id, directorCue = directorCue, stepDirection = stepDirection, exposureSuggestion = exposureSuggestion, referenceGuidance = referenceGuidance, filterSuggestion = filterSuggestion, poseSilhouette = poseSilhouette)
+                Recommendation(
+                    aim, confidence, aim == Uv.CENTER, reason, subject, choice, suggestedZoom,
+                    candidateId = id, directorCue = directorCue, stepDirection = stepDirection,
+                    exposureSuggestion = exposureSuggestion, referenceGuidance = referenceGuidance,
+                    filterSuggestion = filterSuggestion, poseSilhouette = poseSilhouette,
+                    poseScene = poseScene, poseGender = poseGender,
+                ),
             )
         }
 
@@ -167,17 +198,29 @@ internal class Recommendation private constructor(
                 val reason = parseValidReason(fields["reason"]) ?: return malformed
                 if (confidence !in 0.0..1.0) return malformed
                 if (confidence < 0.70) return PlanResult.Rejected(PlanProblem.LOW_CONFIDENCE)
-                val suggestedZoom = SubjectCandidates.resolveSuggestedZoom(fields["zoom"], zoomStops, currentZoom)
+                val suggestedZoom = filterSafeZoomSuggestion(
+                    SubjectCandidates.resolveSuggestedZoom(fields["zoom"], zoomStops, currentZoom),
+                    currentZoom,
+                    subject.bounds,
+                )
                 val directorCue = DirectorCue.parse(fields["focus"], fields["tip"])
                 val stepDirection = StepDirection.parse(fields["step"])
                 val exposureSuggestion = AiExposureSuggestion.parse(fields["exposure"])
                 val referenceGuidance = ReferenceGuidance.parse(fields["pose_cue"], fields["beyond_tip"])
                 val filterSuggestion = AiFilterSuggestion.parse(fields["filter"])
+                val poseScene = PoseScene.parse(fields["pose_scene"])
+                val poseGender = PoseSubjectGroup.parse(fields["pose_gender"])
                 val poseSilhouette = PoseSilhouette.parse(fields["pose_silhouette"])
                     ?: PoseSilhouette.inferForPortrait(choice, faceCount = if (subject.person) 1 else 0, isPerson = subject.person)
                 val aim = CompositionChoice.aimPointFor(subject.bounds, choice)
                 return PlanResult.Accepted(
-                    Recommendation(aim, confidence, aim == Uv.CENTER, reason, subject, choice, suggestedZoom, directorCue = directorCue, stepDirection = stepDirection, exposureSuggestion = exposureSuggestion, referenceGuidance = referenceGuidance, filterSuggestion = filterSuggestion, poseSilhouette = poseSilhouette)
+                    Recommendation(
+                        aim, confidence, aim == Uv.CENTER, reason, subject, choice, suggestedZoom,
+                        directorCue = directorCue, stepDirection = stepDirection,
+                        exposureSuggestion = exposureSuggestion, referenceGuidance = referenceGuidance,
+                        filterSuggestion = filterSuggestion, poseSilhouette = poseSilhouette,
+                        poseScene = poseScene, poseGender = poseGender,
+                    ),
                 )
             }
             if (fields.keys != setOf("aimPoint", "confidence", "alreadyGood", "reason", "subject")) return malformed

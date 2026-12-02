@@ -92,9 +92,12 @@ internal object ChatProtocol {
                 append("。图中编号框为候选主体：$listText。")
                 append(pickInstruction)
                 append("name 填一至六字主体简称。")
-                append("choice 必选其一：keep(保持现状)、center(居中平衡)、left_third(放左三分右侧留白)、right_third(放右三分左侧留白)、tight_top(减少顶部多余留白)、more_headroom(增加顶部留白)、pull_in(拉回安全区)、lower_third(低三分显天空/建筑顶部)、group_balance(多人合影重心平衡)、scenic_portrait(人小景大留白意境)、leading_frame(借景/道路建筑线条对称聚焦)。")
+                append("choice 必选其一：keep(保持现状)、center(居中平衡)、left_third(放左三分右侧留白)、right_third(放右三分左侧留白)、tight_top(减少顶部多余留白)、more_headroom(增加顶部留白)、pull_in(拉回安全区)、lower_third(低三分显天空/建筑顶部)、group_balance(多人合影重心平衡)、scenic_portrait(人小景大留白意境)、leading_frame(借景/道路建筑线条对称聚焦)、diagonal(对角线延展动感)、low_angle_tall(脚贴底显高仰拍)。")
                 append("若主体明显偏左/偏右或周边杂乱，优先选 center、left_third、right_third、scenic_portrait 或 leading_frame；多人合影优先 group_balance；大天空/高建筑优先 lower_third。")
-                append("若主角是人物且适合姿势引导，可附加 \"pose_silhouette\":\"half_left\"|\"half_right\"|\"center_portrait\"|\"full_scenic\"|\"group\"，否则省略。")
+                append("若主角是人物且适合姿势引导，可附加 \"pose_silhouette\":\"half_left\"|\"half_right\"|\"center_portrait\"|\"full_scenic\"|\"group\"|\"side_left\"|\"side_right\"|\"lean_wall\"|\"casual_stand\"|\"walk_stride\"|\"seated_diagonal\"|\"selfie_angle\"，否则省略。")
+                if (!hasReferenceImage && referenceRecipe == null && candidates.any { it.person }) {
+                    append("若画面中有真人，请结合现场环境（墙/栏杆/桌面/风景/光线）与人物性别气质，附加：1) \"pose_cue\"（22字以内摄影师可直接张嘴念给被拍者听的动作口令，女生重自然曲线与手部轻互动，男生重松弛感不僵硬如插兜/靠墙/看侧方）；2) \"pose_scene\":\"street_stand\"|\"lean_support\"|\"cafe_sit\"|\"scenic_full\"|\"portrait_closeup\"|\"selfie\"；3) \"pose_gender\":\"female\"|\"male\"|\"couple\"|\"group\"。")
+                }
                 append("再按问题严重度选最值钱的 1 个执导维度 focus(framing/background/lighting/pose)，用 12 字以内零术语口语写一条 tip（如避开背景杂物、收仰俯角校正建筑线条、借侧光、微调姿势）；若仅需转动构图可省略 focus 和 tip。")
                 append("仅当原地转动无法避开背后柱子/路人/遮挡物或需改变拍摄距离时，可加 \"step\":\"left\"|\"right\"|\"closer\"|\"back\"，否则省略。")
                 if (zoomHint.isNotEmpty()) append(zoomHint)

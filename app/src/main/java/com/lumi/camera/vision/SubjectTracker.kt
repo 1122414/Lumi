@@ -14,6 +14,8 @@ internal data class TrackedShift(
     val timeNs: Long,
     val matched: Boolean,
     val scale: Double = 1.0,
+    val faceConfirmed: Boolean = false,
+    val directSubjectCenter: Uv? = null,
 )
 
 // Lightweight IMU-assisted 2D translation + apparent-scale tracker (~1-2ms/frame, zero TFLite).
@@ -33,6 +35,10 @@ internal class SubjectTracker private constructor(
     private var lastLensFx = source.lens.fx
     private var lastLensFy = source.lens.fy
     private var lastTimeNs = source.timeNs
+    private var wasMatched = true
+    private var pendingJumpDx: Double? = null
+    private var pendingJumpDy: Double? = null
+    private var pendingJumpScale: Double = 1.0
 
     fun track(current: Observation, image: SubjectPixels): TrackedShift {
         val projection = RotationProjection(source, current)
@@ -198,6 +204,9 @@ internal class SubjectTracker private constructor(
         val acceptInterior = if (reacquired) REACQUIRE_INTERIOR_ERROR else MAX_INTERIOR_ERROR
         val acceptTotal = if (reacquired) REACQUIRE_TOTAL_ERROR else MAX_TOTAL_ERROR
         if (!bestCost.isFinite() || bestInteriorError > acceptInterior || bestTotalError > acceptTotal) {
+            wasMatched = false
+            pendingJumpDx = null
+            pendingJumpDy = null
             return TrackedShift(initDx, initDy, current.lens, current.timeNs, matched = false, scale = initScale)
         }
 
@@ -214,33 +223,63 @@ internal class SubjectTracker private constructor(
         }
         search(coarseDx, coarseDy, fineScales, reach = 3, step = 0.006, withMotionPenalty = !reacquired)
         if (!bestCost.isFinite() || bestInteriorError > acceptInterior || bestTotalError > acceptTotal) {
+            wasMatched = false
+            pendingJumpDx = null
+            pendingJumpDy = null
             return TrackedShift(initDx, initDy, current.lens, current.timeNs, matched = false, scale = initScale)
         }
 
-        // Anti-drift deadband: on smooth/low-texture objects, ignore negligible noisy moves
-        // when staying at the current anchor is practically just as good.
         val moveDist = hypot(bestDx - initDx, bestDy - initDy)
         val scaleDist = abs(bestScale - initScale)
-        if (!reacquired && baseline != null &&
-            baseline.interiorError <= MAX_INTERIOR_ERROR &&
-            moveDist < 0.028 && scaleDist < 0.05 &&
-            (baseline.cost - bestCost) < 1.8
-        ) {
-            bestDx = initDx
-            bestDy = initDy
-            bestScale = initScale
+
+        // Hysteresis guard against ping-pong on repetitive/screen textures:
+        // 1) Small moves within deadband stay anchored when improvement is marginal.
+        // 2) Large sudden jumps (> 0.09) while currently locked require either a decisive cost win
+        //    over baseline OR 2 consecutive consistent frames before committing (eliminates 1-frame teleports).
+        if (!reacquired && baseline != null && baseline.interiorError <= MAX_INTERIOR_ERROR) {
+            val improvement = baseline.cost - bestCost
+            if (moveDist < 0.032 && scaleDist < 0.05 && improvement < 2.2) {
+                bestDx = initDx
+                bestDy = initDy
+                bestScale = initScale
+            } else if (moveDist > 0.085 && improvement < 4.5) {
+                bestDx = initDx
+                bestDy = initDy
+                bestScale = initScale
+            }
         }
 
+        val postGuardDist = hypot(bestDx - initDx, bestDy - initDy)
+        val jumpGuardThreshold = 0.14 * scaleRatio.coerceAtLeast(1.0)
+        if (wasMatched && postGuardDist > jumpGuardThreshold) {
+            val prevPendingX = pendingJumpDx
+            val prevPendingY = pendingJumpDy
+            val confirmed = prevPendingX != null && prevPendingY != null &&
+                hypot(bestDx - prevPendingX, bestDy - prevPendingY) <= 0.06 * scaleRatio.coerceAtLeast(1.0)
+            if (!confirmed) {
+                pendingJumpDx = bestDx
+                pendingJumpDy = bestDy
+                pendingJumpScale = bestScale
+                lastLensFx = current.lens.fx
+                lastLensFy = current.lens.fy
+                lastTimeNs = current.timeNs
+                return TrackedShift(initDx, initDy, current.lens, current.timeNs, matched = true, scale = initScale)
+            }
+        }
+        pendingJumpDx = null
+        pendingJumpDy = null
+
         val dtMs = ((current.timeNs - lastTimeNs) / 1_000_000.0).coerceIn(1.0, 250.0)
-        val alpha = if (reacquired || moveDist > 0.14) 1.0
-            else (1.0 - kotlin.math.exp(-dtMs / 30.0)).coerceIn(0.35, 0.90)
-        val scaleAlpha = if (reacquired) 0.75 else (alpha * 0.65).coerceIn(0.25, 0.65)
+        val alpha = if (reacquired && !wasMatched) 1.0
+            else (1.0 - kotlin.math.exp(-dtMs / 32.0)).coerceIn(0.32, 0.88)
+        val scaleAlpha = if (reacquired && !wasMatched) 0.75 else (alpha * 0.60).coerceIn(0.22, 0.60)
         lastDx = initDx + alpha * (bestDx - initDx)
         lastDy = initDy + alpha * (bestDy - initDy)
         lastScale = (initScale + scaleAlpha * (bestScale - initScale)).coerceIn(MIN_SCALE, MAX_SCALE)
         lastLensFx = current.lens.fx
         lastLensFy = current.lens.fy
         lastTimeNs = current.timeNs
+        wasMatched = true
         return TrackedShift(lastDx, lastDy, current.lens, current.timeNs, matched = true, scale = lastScale)
     }
 

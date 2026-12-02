@@ -100,6 +100,128 @@ internal fun DrawScope.drawPoseSilhouette(silhouette: PoseSilhouette) {
                 fineStroke = fineStroke,
             )
         }
+        PoseSilhouette.SIDE_GLANCE_LEFT -> {
+            drawHalfBodyFigure(
+                centerX = size.width * 0.36f,
+                headTopY = size.height * 0.19f,
+                headRadius = size.width * 0.092f,
+                shoulderSpan = size.width * 0.40f,
+                tilt = -0.10f,
+                strokeColor = strokeColor,
+                guideColor = guideColor,
+                stroke = stroke,
+                fineStroke = fineStroke,
+            )
+            // Raised hand-to-hair / collar arc on right side
+            val arm = Path().apply {
+                moveTo(size.width * 0.54f, size.height * 0.56f)
+                quadraticTo(size.width * 0.60f, size.height * 0.40f, size.width * 0.45f, size.height * 0.30f)
+            }
+            drawPath(arm, color = strokeColor, style = stroke)
+        }
+        PoseSilhouette.SIDE_GLANCE_RIGHT -> {
+            drawHalfBodyFigure(
+                centerX = size.width * 0.64f,
+                headTopY = size.height * 0.19f,
+                headRadius = size.width * 0.092f,
+                shoulderSpan = size.width * 0.40f,
+                tilt = 0.10f,
+                strokeColor = strokeColor,
+                guideColor = guideColor,
+                stroke = stroke,
+                fineStroke = fineStroke,
+            )
+            val arm = Path().apply {
+                moveTo(size.width * 0.46f, size.height * 0.56f)
+                quadraticTo(size.width * 0.40f, size.height * 0.40f, size.width * 0.55f, size.height * 0.30f)
+            }
+            drawPath(arm, color = strokeColor, style = stroke)
+        }
+        PoseSilhouette.LEAN_WALL -> {
+            // Subtle vertical support/wall line on left
+            drawLine(
+                color = guideColor,
+                start = Offset(size.width * 0.24f, size.height * 0.14f),
+                end = Offset(size.width * 0.24f, size.height * 0.88f),
+                strokeWidth = fineStroke.width,
+            )
+            drawFullBodyFigure(
+                centerX = size.width * 0.44f,
+                headTopY = size.height * 0.22f,
+                height = size.height * 0.62f,
+                strokeColor = strokeColor,
+                guideColor = guideColor,
+                stroke = stroke,
+                fineStroke = fineStroke,
+            )
+        }
+        PoseSilhouette.CASUAL_STAND -> {
+            drawFullBodyFigure(
+                centerX = size.width * 0.50f,
+                headTopY = size.height * 0.20f,
+                height = size.height * 0.66f,
+                strokeColor = strokeColor,
+                guideColor = guideColor,
+                stroke = stroke,
+                fineStroke = fineStroke,
+            )
+            // Casual hand-in-pocket bent elbow accent
+            val elbow = Path().apply {
+                moveTo(size.width * 0.38f, size.height * 0.34f)
+                quadraticTo(size.width * 0.31f, size.height * 0.44f, size.width * 0.41f, size.height * 0.52f)
+            }
+            drawPath(elbow, color = strokeColor, style = stroke)
+        }
+        PoseSilhouette.WALK_STRIDE -> {
+            drawFullBodyFigure(
+                centerX = size.width * 0.45f,
+                headTopY = size.height * 0.22f,
+                height = size.height * 0.64f,
+                strokeColor = strokeColor,
+                guideColor = guideColor,
+                stroke = stroke,
+                fineStroke = fineStroke,
+            )
+            // Forward stride diagonal cue line
+            val stride = Path().apply {
+                moveTo(size.width * 0.45f, size.height * 0.54f)
+                lineTo(size.width * 0.60f, size.height * 0.85f)
+            }
+            drawPath(stride, color = strokeColor, style = stroke)
+        }
+        PoseSilhouette.SEATED_DIAGONAL -> {
+            drawHalfBodyFigure(
+                centerX = size.width * 0.42f,
+                headTopY = size.height * 0.20f,
+                headRadius = size.width * 0.088f,
+                shoulderSpan = size.width * 0.38f,
+                tilt = -0.06f,
+                strokeColor = strokeColor,
+                guideColor = guideColor,
+                stroke = stroke,
+                fineStroke = fineStroke,
+            )
+            // Diagonal leg extension guide toward bottom-right corner
+            drawLine(
+                color = guideColor,
+                start = Offset(size.width * 0.44f, size.height * 0.58f),
+                end = Offset(size.width * 0.78f, size.height * 0.88f),
+                strokeWidth = 1.4.dp.toPx(),
+            )
+        }
+        PoseSilhouette.SELFIE_ANGLE -> {
+            drawHalfBodyFigure(
+                centerX = size.width * 0.50f,
+                headTopY = size.height * 0.21f,
+                headRadius = size.width * 0.115f,
+                shoulderSpan = size.width * 0.52f,
+                tilt = -0.08f,
+                strokeColor = strokeColor,
+                guideColor = guideColor,
+                stroke = stroke,
+                fineStroke = fineStroke,
+            )
+        }
     }
 }
 

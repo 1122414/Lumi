@@ -121,11 +121,11 @@ internal object FilterShader {
                         float lutL = lumaOf(lutRgb);
                         float lumaScale = clamp(lutL / baseL, 0.65, 1.38);
                         vec3 naturalSkin = clamp(base * lumaScale, 0.0, 1.0);
-                        lutRgb = mix(lutRgb, naturalSkin, clamp(skin * 0.68, 0.0, 0.78));
+                        lutRgb = mix(lutRgb, naturalSkin, clamp(skin * 0.46, 0.0, 0.56));
                     }
                     c = mix(base, lutRgb, uLutStrength);
-                    // Attenuate base parametric math when 3D LUT is driving primary look so AI/telemetry deltas refine cleanly
-                    paramScale = 0.42;
+                    // Keep parametric grading expressive on top of 3D LUT for unmistakable editorial looks
+                    paramScale = 0.72;
                 }
 
                 // 2. Exposure & adaptive tonal recovery (telemetry + AI delta)
@@ -159,7 +159,7 @@ internal object FilterShader {
                 // 6. Saturation & skin-protected vibrance (or pure silver-halide monochrome)
                 float gray = dot(c, vec3(0.36, 0.54, 0.10));
                 if (uSaturation <= -0.99) {
-                    c = mix(vec3(gray), c, 0.18);
+                    c = mix(vec3(gray), c, 0.04);
                 } else {
                     float mx = max(c.r, max(c.g, c.b));
                     float mn = min(c.r, min(c.g, c.b));
@@ -178,15 +178,15 @@ internal object FilterShader {
                     vec3 n3 = texture2D(uTexture, clamp(vTexCoord + vec2(0.0, stepUv.y), 0.0, 1.0)).rgb;
                     vec3 n4 = texture2D(uTexture, clamp(vTexCoord - vec2(0.0, stepUv.y), 0.0, 1.0)).rgb;
                     vec3 blur = (base + n1 + n2 + n3 + n4) * 0.2;
-                    float bloomMask = smoothstep(0.60, 0.96, lumaOf(blur));
-                    c = clamp(c + blur * bloomMask * uGlow * 0.52, 0.0, 1.0);
+                    float bloomMask = smoothstep(0.55, 0.94, lumaOf(blur));
+                    c = clamp(c + blur * bloomMask * uGlow * 0.68, 0.0, 1.0);
                 }
 
                 // 8. Optical vignette
                 if (uVignette > 0.005) {
                     vec2 centered = vTexCoord - vec2(0.5, 0.5);
-                    float dist = dot(centered, centered) * 2.4;
-                    float vig = clamp(1.0 - dist * uVignette, 0.64, 1.0);
+                    float dist = dot(centered, centered) * 2.5;
+                    float vig = clamp(1.0 - dist * uVignette, 0.54, 1.0);
                     c *= vig;
                 }
 

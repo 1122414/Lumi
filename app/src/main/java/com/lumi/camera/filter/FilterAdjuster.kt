@@ -125,7 +125,7 @@ internal data class FilterUiState(
 }
 
 internal object FilterAdjuster {
-    const val DEFAULT_INTENSITY = 0.85f
+    const val DEFAULT_INTENSITY = 0.92f
 
     // Zero-latency local weather/environment heuristic used by AI_SMART before a DS scene reply arrives.
     fun localPresetForTelemetry(telemetry: LiveTelemetry): FilterPreset {
@@ -266,7 +266,7 @@ internal object FilterAdjuster {
             grain = max(0f, base.grain + totalDelta.grain),
             intensity = clampedIntensity,
             lutPresetId = resolvedPreset.id,
-            lutStrength = 0.80f,
+            lutStrength = 0.94f,
         ).clamped()
 
         val reason = when {

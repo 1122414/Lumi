@@ -72,9 +72,13 @@ import com.lumi.camera.shotplan.ModelConfig
 import com.lumi.camera.shotplan.ModelFailure
 import com.lumi.camera.shotplan.ModelReply
 import com.lumi.camera.shotplan.OnDeviceCompositionAdvisor
+import com.lumi.camera.shotplan.PhotoCritique
+import com.lumi.camera.shotplan.PhotoCritiqueProtocol
 import com.lumi.camera.shotplan.PlanProblem
 import com.lumi.camera.shotplan.PlanResult
+import com.lumi.camera.shotplan.PoseScene
 import com.lumi.camera.shotplan.PoseSilhouette
+import com.lumi.camera.shotplan.PoseSubjectGroup
 import com.lumi.camera.shotplan.PresetSelection
 import com.lumi.camera.shotplan.ProactiveTrigger
 import com.lumi.camera.shotplan.SessionShotMemory
@@ -92,6 +96,7 @@ import com.lumi.camera.ui.ReferenceUiState
 import com.lumi.camera.vision.CloseupFraming
 import com.lumi.camera.vision.CloseupProposal
 import com.lumi.camera.vision.CompositionAnalyzer
+import com.lumi.camera.vision.FaceBox
 import com.lumi.camera.vision.LightGuidance
 import com.lumi.camera.vision.LightGuidanceStabilizer
 import com.lumi.camera.vision.OutlineAttempt
@@ -168,6 +173,7 @@ internal data class Viewfinder(
     val outline: List<Point?> = emptyList(),
     val evidence: GuideEvidence = GuideEvidence.NO_OBSERVATION,
     val rollDeg: Double? = null,
+    val pitchDeg: Double? = null,
     val suggestedZoom: Float? = null,
     val candidates: List<CandidateOverlay> = emptyList(),
     val subjectChoices: List<SubjectChoiceChip> = emptyList(),
@@ -181,6 +187,10 @@ internal data class Viewfinder(
     val poseSilhouette: PoseSilhouette? = null,
     val isOfflineBaseline: Boolean = false,
     val meanLuma: Int? = null,
+    val liveFaceCount: Int = 0,
+    val livePrimaryFaceBox: FaceBox? = null,
+    val poseScene: PoseScene? = null,
+    val poseGender: PoseSubjectGroup? = null,
 )
 
 internal data class ViewfinderZoom(val ratio: Float = 1f, val min: Float = 1f, val max: Float = 1f,
@@ -215,7 +225,7 @@ internal class CameraSession(
     initialFilterIntensity: Float = FilterAdjuster.DEFAULT_INTENSITY,
     initialFilterAiAdaptive: Boolean = true,
     initialFlash: FlashOption = FlashOption.OFF,
-    initialAspectRatio: CaptureAspectRatio = CaptureAspectRatio.RATIO_3_4,
+    initialAspectRatio: CaptureAspectRatio = CaptureAspectRatio.FULL,
 ) : DefaultLifecycleObserver, DisplayManager.DisplayListener {
     private data class Binding(
         val size: Extent,
@@ -298,6 +308,7 @@ internal class CameraSession(
     private var latestLens: Lens? = null
     private var latestLensZoom = 1f
     private var latestShift: TrackedShift? = null
+    private var lastFaceTrackedNs: Long = 0L
     private var latestStepProgress: StepProgress? = null
     private var stepSatisfiedSinceNs: Long? = null
     private val lightStabilizer = LightGuidanceStabilizer()
@@ -737,6 +748,7 @@ internal class CameraSession(
             run = null
             selection = null
             latestShift = null
+            lastFaceTrackedNs = 0L
             latestStepProgress = null
             trackerLostSinceNs = null
             subjectLostNotified = false
@@ -751,38 +763,64 @@ internal class CameraSession(
         val active = run
         val obs = frame.observation
         var faceTracked = false
-        if (active?.target?.outline?.person == true && obs != null) {
+        val activeOutline = active?.target?.outline
+        if (activeOutline?.person == true && obs != null) {
             val anchorFace = active.target.backgroundSource.subject
             if (anchorFace != null) {
                 val predicted = RotationProjection(active.target.backgroundSource, obs).project(anchorFace.center)
-                if (predicted != null) {
-                    val lensScale = obs.lens.fx / active.target.backgroundSource.lens.fx
-                    val liveCenter = RememberedComposition.matchLiveFace(anchorFace, predicted, frame.trackedFaces, lensScale)
-                    if (liveCenter != null) {
-                        val rawDx = liveCenter.x - predicted.x
-                        val rawDy = liveCenter.y - predicted.y
-                        val prev = latestShift
-                        val dx = if (prev != null) {
-                            val initDx = prev.dx * (obs.lens.fx / prev.lens.fx)
-                            initDx + 0.55 * (rawDx - initDx)
-                        } else rawDx
-                        val dy = if (prev != null) {
-                            val initDy = prev.dy * (obs.lens.fy / prev.lens.fy)
-                            initDy + 0.55 * (rawDy - initDy)
-                        } else rawDy
-                        latestShift = TrackedShift(dx, dy, obs.lens, obs.timeNs, matched = true)
-                        trackerLostSinceNs = null
-                        if (subjectLostNotified) {
-                            subjectLostNotified = false
-                            onRecommendationStatus(null)
-                        }
-                        faceTracked = true
+                val lensScale = obs.lens.fx / active.target.backgroundSource.lens.fx
+                val liveCenter = RememberedComposition.matchLiveFace(anchorFace, predicted, frame.trackedFaces, lensScale)
+                if (liveCenter != null) {
+                    val ob = activeOutline.bounds
+                    val bodyC0 = Uv((ob.left + ob.right) / 2.0, (ob.top + ob.bottom) / 2.0)
+                    val offsetX = (bodyC0.x - anchorFace.center.x) * lensScale
+                    val offsetY = (bodyC0.y - anchorFace.center.y) * (obs.lens.fy / active.target.backgroundSource.lens.fy)
+                    val rawBodyCenter = Uv(
+                        (liveCenter.x + offsetX).coerceIn(0.02, 0.98),
+                        (liveCenter.y + offsetY).coerceIn(0.02, 0.98),
+                    )
+                    val prev = latestShift
+                    val prevBody = prev?.directSubjectCenter
+                    val smoothedBody = if (prevBody != null) {
+                        Uv(
+                            prevBody.x + 0.55 * (rawBodyCenter.x - prevBody.x),
+                            prevBody.y + 0.55 * (rawBodyCenter.y - prevBody.y),
+                        )
+                    } else rawBodyCenter
+                    val rawDx = if (predicted != null) liveCenter.x - predicted.x else 0.0
+                    val rawDy = if (predicted != null) liveCenter.y - predicted.y else 0.0
+                    val dx = if (prev != null && predicted != null) {
+                        val initDx = prev.dx * (obs.lens.fx / prev.lens.fx)
+                        initDx + 0.55 * (rawDx - initDx)
+                    } else rawDx
+                    val dy = if (prev != null && predicted != null) {
+                        val initDy = prev.dy * (obs.lens.fy / prev.lens.fy)
+                        initDy + 0.55 * (rawDy - initDy)
+                    } else rawDy
+                    latestShift = TrackedShift(
+                        dx = dx,
+                        dy = dy,
+                        lens = obs.lens,
+                        timeNs = obs.timeNs,
+                        matched = true,
+                        faceConfirmed = true,
+                        directSubjectCenter = smoothedBody,
+                    )
+                    lastFaceTrackedNs = now
+                    trackerLostSinceNs = null
+                    if (subjectLostNotified) {
+                        subjectLostNotified = false
+                        onRecommendationStatus(null)
                     }
+                    faceTracked = true
                 }
             }
         }
         val shift = frame.shift
-        if (!faceTracked && shift != null && now >= zoomSettleUntilNs) {
+        val holdRecentFace = active?.target?.outline?.person == true &&
+            latestShift?.faceConfirmed == true &&
+            (now - lastFaceTrackedNs) in 0L..450_000_000L
+        if (!faceTracked && !holdRecentFace && shift != null && now >= zoomSettleUntilNs) {
             if (shift.matched) {
                 latestShift = shift
                 trackerLostSinceNs = null
@@ -830,6 +868,7 @@ internal class CameraSession(
         val identified = selection
         val pose = poses?.latestAt(now) ?: current?.pose
         val rollDeg = pose?.horizonRollDeg()
+        val pitchDeg = pose?.elevationDeg(front = lensFacing == CameraSelector.LENS_FACING_FRONT)
         val candidateOverlays = pendingCandidateGeometry?.let { candGeom ->
             if (pendingCandidates.isEmpty()) emptyList() else {
                 val candRef = candGeom.referenceSize
@@ -849,11 +888,14 @@ internal class CameraSession(
             onFrame(Viewfinder(
                 canRemember = current != null,
                 rollDeg = rollDeg,
+                pitchDeg = pitchDeg,
                 candidates = candidateOverlays,
                 closeups = emptyList(),
                 tapPoint = pendingTapPreview,
                 lightGuidance = null,
                 meanLuma = fresh?.meanLuma,
+                liveFaceCount = fresh?.faces?.size ?: 0,
+                livePrimaryFaceBox = fresh?.faces?.maxByOrNull { (it.right - it.left) * (it.bottom - it.top) },
             ))
             return
         }
@@ -888,23 +930,41 @@ internal class CameraSession(
         fun preview(p: Uv) = mapping.referenceToPreview(Point((p.x * ref.width).toFloat(), (p.y * ref.height).toFloat()))
         val outlineSource = active?.target?.outline ?: identified?.outline
         val outline = if (outlineSource == null || pose == null || lens == null || subjectLost) emptyList() else {
-            val liveObs = outlineSource.sourceObservation.copy(timeNs = now, pose = pose, lens = lens)
-            val projection = RotationProjection(outlineSource.sourceObservation, liveObs)
             val shift = latestShift
-            val shiftDx = if (shift != null) shift.dx * (lens.fx / shift.lens.fx) else 0.0
-            val shiftDy = if (shift != null) shift.dy * (lens.fy / shift.lens.fy) else 0.0
-            val apparentScale = (shift?.scale ?: 1.0).coerceIn(0.55, 1.55)
             val ob = outlineSource.bounds
-            val anchorCenter = projection.project(Uv((ob.left + ob.right) / 2.0, (ob.top + ob.bottom) / 2.0))
-            outlineSource.capturePoints.map { point ->
-                point?.let(projection::project)?.let { p ->
-                    val scaled = if (anchorCenter != null && abs(apparentScale - 1.0) > 0.01) {
-                        Uv(
-                            anchorCenter.x + (p.x - anchorCenter.x) * apparentScale,
-                            anchorCenter.y + (p.y - anchorCenter.y) * apparentScale,
+            val directCenter = if (shift?.faceConfirmed == true) shift.directSubjectCenter else null
+            if (directCenter != null) {
+                val scaleX = lens.fx / outlineSource.sourceObservation.lens.fx
+                val scaleY = lens.fy / outlineSource.sourceObservation.lens.fy
+                val c0x = (ob.left + ob.right) / 2.0
+                val c0y = (ob.top + ob.bottom) / 2.0
+                outlineSource.capturePoints.map { point ->
+                    point?.let { p ->
+                        preview(
+                            Uv(
+                                (directCenter.x + (p.x - c0x) * scaleX).coerceIn(-0.2, 1.2),
+                                (directCenter.y + (p.y - c0y) * scaleY).coerceIn(-0.2, 1.2),
+                            ),
                         )
-                    } else p
-                    preview(Uv(scaled.x + shiftDx, scaled.y + shiftDy))
+                    }
+                }
+            } else {
+                val liveObs = outlineSource.sourceObservation.copy(timeNs = now, pose = pose, lens = lens)
+                val projection = RotationProjection(outlineSource.sourceObservation, liveObs)
+                val shiftDx = if (shift != null) shift.dx * (lens.fx / shift.lens.fx) else 0.0
+                val shiftDy = if (shift != null) shift.dy * (lens.fy / shift.lens.fy) else 0.0
+                val apparentScale = (shift?.scale ?: 1.0).coerceIn(0.55, 1.55)
+                val anchorCenter = projection.project(Uv((ob.left + ob.right) / 2.0, (ob.top + ob.bottom) / 2.0))
+                outlineSource.capturePoints.map { point ->
+                    point?.let(projection::project)?.let { p ->
+                        val scaled = if (anchorCenter != null && abs(apparentScale - 1.0) > 0.01) {
+                            Uv(
+                                anchorCenter.x + (p.x - anchorCenter.x) * apparentScale,
+                                anchorCenter.y + (p.y - anchorCenter.y) * apparentScale,
+                            )
+                        } else p
+                        preview(Uv(scaled.x + shiftDx, scaled.y + shiftDy))
+                    }
                 }
             }
         }
@@ -964,6 +1024,7 @@ internal class CameraSession(
             abs(zoom.ratio - targetZoom) > 0.15f && targetZoom in zoom.min..zoom.max
         }
         val viewpointDrifted = active != null && pose != null && lens != null &&
+            latestShift?.faceConfirmed != true &&
             active.target.isViewpointDrifted(pose, lens)
         val rawStep = if (active?.target?.stepDirection != null) latestStepProgress else null
         val visibleStep = when {
@@ -999,6 +1060,7 @@ internal class CameraSession(
             outline = outline,
             evidence = evidence,
             rollDeg = guide.rollDeg ?: rollDeg,
+            pitchDeg = pitchDeg,
             suggestedZoom = activeSuggestedZoom,
             candidates = candidateOverlays,
             subjectChoices = subjectChoices,
@@ -1012,6 +1074,10 @@ internal class CameraSession(
             poseSilhouette = active?.target?.poseSilhouette,
             isOfflineBaseline = active?.target?.isOfflineBaseline == true,
             meanLuma = fresh?.meanLuma,
+            liveFaceCount = fresh?.faces?.size ?: 0,
+            livePrimaryFaceBox = fresh?.faces?.maxByOrNull { (it.right - it.left) * (it.bottom - it.top) },
+            poseScene = active?.target?.poseScene,
+            poseGender = active?.target?.poseGender,
         ))
     }
 
@@ -1050,14 +1116,40 @@ internal class CameraSession(
             }
             active.guidance.resetHold()
             if (preset != CompositionPreset.AUTO) {
-                aestheticPrefs.recordComposition(updated.choice, zoom.ratio)
+                val isPortrait = latest?.faces?.isNotEmpty() == true || active.target.outline?.person == true
+                aestheticPrefs.recordComposition(
+                    choice = updated.choice,
+                    zoomRatio = zoom.ratio,
+                    isPortrait = isPortrait,
+                    filterId = filterController.state.resolvedPreset.id,
+                )
             }
             render()
         }
     }
 
-    fun recordRecropPreference(proposalId: String) {
-        aestheticPrefs.recordRecrop(proposalId)
+    fun recordRecropPreference(proposalId: String, isPortrait: Boolean = false) {
+        aestheticPrefs.recordRecrop(proposalId, isPortrait = isPortrait)
+    }
+
+    fun recordPhotoShared(uri: Uri) {
+        aestheticPrefs.recordPhotoShared(uri.toString())
+    }
+
+    fun recordPhotoDeleted(uri: Uri) {
+        aestheticPrefs.recordPhotoDeleted(uri.toString())
+    }
+
+    fun critiquePhoto(bitmap: android.graphics.Bitmap): Result<PhotoCritique> {
+        val cfg = requests.config
+        cfg.validationError(BuildConfig.DEBUG)?.let {
+            return Result.failure(IllegalStateException(it))
+        }
+        return runCatching {
+            val jpeg = PhotoCritiqueProtocol.encodeForCritique(bitmap)
+            val deadlineNs = SystemClock.elapsedRealtimeNanos() + TimeUnit.SECONDS.toNanos(20)
+            VisionChat(cfg, deadlineNs).critiquePhoto(jpeg)
+        }
     }
 
     fun preferenceSummary(): String = aestheticPrefs.read().summaryLabel()
@@ -1127,6 +1219,7 @@ internal class CameraSession(
             run = null
             selection = null
             latestShift = null
+            lastFaceTrackedNs = 0L
             latestStepProgress = null
             trackerLostSinceNs = null
             subjectLostNotified = false
@@ -1318,15 +1411,25 @@ internal class CameraSession(
         }
         activeCandidateId = candidateId
         cancelRecommendation()
-        val ok = try {
-            applyOfflineBaseline(
-                source = source,
-                candidates = reordered,
-                tapUv = picked.seed,
-                capturedZoom = appliedZoom,
-            )
-        } catch (t: Throwable) {
-            Log.w("LumiCamera", "Subject candidate switch failed", t)
+        val now = SystemClock.elapsedRealtimeNanos()
+        val sourceLens = source.observation?.lens
+        val currentLens = liveLens(sourceLens)
+        val lensMatches = sourceLens != null && currentLens != null &&
+            abs(sourceLens.fx - currentLens.fx) / sourceLens.fx.coerceAtLeast(1e-3) < 0.12
+        val frameFresh = (now - source.capturedNs) in 0L..4_000_000_000L
+        val ok = if (lensMatches && frameFresh) {
+            try {
+                applyOfflineBaseline(
+                    source = source,
+                    candidates = reordered,
+                    tapUv = picked.seed,
+                    capturedZoom = appliedZoom,
+                )
+            } catch (t: Throwable) {
+                Log.w("LumiCamera", "Subject candidate switch failed", t)
+                false
+            }
+        } else {
             false
         }
         if (ok) {
@@ -1507,7 +1610,8 @@ internal class CameraSession(
         val capturedPreset = presetSelection.preset
         val candidates = sample.candidates
         val userTapped = sample.tapUv != null
-        val preferencePrior = aestheticPrefs.read().promptPrior()
+        val isPortraitContext = candidates.any { it.person } || source.faces.isNotEmpty()
+        val preferencePrior = aestheticPrefs.read().promptPrior(isPortrait = isPortraitContext)
         val sessionMemoryHint = sessionMemory.promptSummary(System.currentTimeMillis())
         val telemetrySummary = currentTelemetry(source).promptSummary(exposureController.capabilities)
         val requestExposureAdvice = exposureController.exposureMode != ExposureControlMode.AUTO
@@ -1717,9 +1821,11 @@ internal class CameraSession(
             val matchesPreset = when (activePreset) {
                 CompositionPreset.AUTO -> true
                 CompositionPreset.RULE_OF_THIRDS -> plan.choice == CompositionChoice.LEFT_THIRD || plan.choice == CompositionChoice.RIGHT_THIRD
-                CompositionPreset.SYMMETRY -> plan.choice == CompositionChoice.CENTER || plan.choice == CompositionChoice.KEEP
-                CompositionPreset.TIGHT -> plan.choice == CompositionChoice.TIGHT_TOP || plan.choice == CompositionChoice.KEEP
-                CompositionPreset.HEADROOM -> plan.choice == CompositionChoice.MORE_HEADROOM || plan.choice == CompositionChoice.KEEP
+                CompositionPreset.SYMMETRY -> plan.choice == CompositionChoice.CENTER || plan.choice == CompositionChoice.LEADING_FRAME || plan.choice == CompositionChoice.KEEP
+                CompositionPreset.SCENIC_SPACE -> plan.choice == CompositionChoice.SCENIC_PORTRAIT || plan.choice == CompositionChoice.LOWER_THIRD || plan.choice == CompositionChoice.KEEP
+                CompositionPreset.LOW_ANGLE -> plan.choice == CompositionChoice.LOW_ANGLE_TALL || plan.choice == CompositionChoice.KEEP
+                CompositionPreset.DIAGONAL -> plan.choice == CompositionChoice.DIAGONAL || plan.choice == CompositionChoice.KEEP
+                CompositionPreset.CLOSEUP -> plan.choice == CompositionChoice.TIGHT_TOP || plan.choice == CompositionChoice.KEEP
             }
             if (matchesPreset) baseTarget else {
                 val poseNow = poses?.latestAt(SystemClock.elapsedRealtimeNanos()) ?: baseTarget.backgroundSource.pose
@@ -1862,6 +1968,12 @@ internal class CameraSession(
         val captureClutter = latest?.backgroundClutter
         val captureFaceBox = latest?.faces?.maxByOrNull { (it.right - it.left) * (it.bottom - it.top) }
         val captureLightTag = latest?.lumaStats?.lightGuidance?.position?.name
+        val captureSubjectVsBgDiff = latest?.lumaStats?.subjectVsBgDiff
+        val captureHighlightClip = latest?.lumaStats?.highlightClipPct
+        val captureShadowClip = latest?.lumaStats?.shadowClipPct
+        val captureIsPortrait = captureFaceBox != null || run?.target?.outline?.person == true
+        val captureFilterId = filterController.state.resolvedPreset.id
+        val capturePoseCue = run?.target?.referenceGuidance?.poseCue
         val captureUnresolvedStep = run?.target?.stepDirection != null && latestStepProgress?.satisfied != true
         val activeGrade = filterController.activeGrade
         val activeAspect = aspectRatio
@@ -1880,7 +1992,13 @@ internal class CameraSession(
                 filterSaveMs = filterSaveMs,
             )
             proactiveTrigger.onManualOrCaptured(SystemClock.elapsedRealtimeNanos(), capturePose)
-            aestheticPrefs.recordComposition(captureChoice, captureZoom)
+            aestheticPrefs.recordComposition(
+                choice = captureChoice,
+                zoomRatio = captureZoom,
+                isPortrait = captureIsPortrait,
+                filterId = captureFilterId,
+                photoKey = uri?.toString(),
+            )
             if (uri != null) {
                 val review = PostShotRecrop.buildReview(
                     photoUri = uri,
@@ -1896,6 +2014,9 @@ internal class CameraSession(
                     faceBox = captureFaceBox,
                     surfaceRotation = captureRotation,
                     aspectRatio = activeAspect,
+                    subjectVsBgDiff = captureSubjectVsBgDiff,
+                    highlightClipPct = captureHighlightClip,
+                    shadowClipPct = captureShadowClip,
                 )
                 sessionMemory.record(
                     SessionShotRecord(
@@ -1907,6 +2028,7 @@ internal class CameraSession(
                         rollDeg = captureRoll,
                         lightTag = captureLightTag,
                         tipGiven = captureCue?.tip,
+                        poseCue = capturePoseCue,
                     ),
                 )
                 onCaptured(review)
@@ -1915,7 +2037,7 @@ internal class CameraSession(
             }
         }
 
-        if (!activeGrade.isIdentity || activeAspect != CaptureAspectRatio.RATIO_3_4) {
+        if (!activeGrade.isIdentity || activeAspect == CaptureAspectRatio.RATIO_1_1) {
             if (inFlightFilteredCaptures + capturePipeline.pendingCount >= 4) {
                 onMessage("正在处理前几张照片，请稍候…")
                 return

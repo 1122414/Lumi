@@ -47,9 +47,11 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -84,6 +86,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -111,6 +114,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import com.lumi.camera.BuildConfig
+import com.lumi.camera.update.AppUpdater
+import com.lumi.camera.update.ReleaseInfo
+import com.lumi.camera.update.UpdateCheckResult
 import com.lumi.camera.camera.CameraControlsUiState
 import com.lumi.camera.camera.CameraPermissions
 import com.lumi.camera.camera.CameraSession
@@ -145,8 +151,12 @@ import com.lumi.camera.shotplan.CompositionPreset
 import com.lumi.camera.shotplan.ConnectionResult
 import com.lumi.camera.shotplan.ModelConfig
 import com.lumi.camera.shotplan.ModelConfigStore
+import com.lumi.camera.shotplan.PoseCatalog
+import com.lumi.camera.shotplan.PoseScene
+import com.lumi.camera.shotplan.PoseSubjectGroup
 import com.lumi.camera.shotplan.PresetSelection
 import com.lumi.camera.shotplan.ProactivityMode
+import com.lumi.camera.shotplan.ReferenceGuidance
 import com.lumi.camera.shotplan.SubjectCandidates
 import com.lumi.camera.vision.PostShotRecrop
 import com.lumi.camera.vision.PostShotReview
@@ -160,6 +170,7 @@ private enum class BottomTray {
     NONE,
     FILTER,
     EXPOSURE,
+    POSE,
 }
 
 class MainActivity : ComponentActivity() {
@@ -210,8 +221,7 @@ class MainActivity : ComponentActivity() {
                 Box(
                     Modifier
                         .fillMaxSize()
-                        .background(LumiColors.Obsidian)
-                        .safeDrawingPadding(),
+                        .background(LumiColors.Obsidian),
                 ) {
                     if (allowed) {
                         val initial by produceState<ModelConfig?>(null, store) {
@@ -228,16 +238,18 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     } else {
-                        CameraPermissionGate(
-                            requested = requested,
-                            onRequestPermission = permissions::requestCamera,
-                            onOpenSettings = {
-                                startActivity(Intent(
-                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                    Uri.fromParts("package", packageName, null),
-                                ))
-                            },
-                        )
+                        Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+                            CameraPermissionGate(
+                                requested = requested,
+                                onRequestPermission = permissions::requestCamera,
+                                onOpenSettings = {
+                                    startActivity(Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.fromParts("package", packageName, null),
+                                    ))
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -300,6 +312,13 @@ private fun CameraScreen(
     var activeTray by remember { mutableStateOf(BottomTray.NONE) }
     var showGrid by remember { mutableStateOf(uiPrefs.getBoolean("show_grid", true)) }
     var showPoseSilhouette by remember { mutableStateOf(uiPrefs.getBoolean("show_pose_silhouette", true)) }
+    var preferredSinglePoseGroup by remember {
+        mutableStateOf(PoseSubjectGroup.parse(uiPrefs.getString("pose_group", null)) ?: PoseSubjectGroup.FEMALE)
+    }
+    var manualPoseGroup by remember { mutableStateOf<PoseSubjectGroup?>(null) }
+    var manualPoseScene by remember { mutableStateOf<PoseScene?>(null) }
+    var poseIndex by remember { mutableIntStateOf(0) }
+    var useCloudPoseCue by remember { mutableStateOf(true) }
 
     var proactivityMode by remember {
         mutableStateOf(ProactivityMode.fromWire(uiPrefs.getString("proactivity_mode", null)))
@@ -316,7 +335,15 @@ private fun CameraScreen(
         }
     }
     val initialAspectRatio = remember {
-        CaptureAspectRatio.fromWire(uiPrefs.getString("aspect_ratio", null))
+        if (!uiPrefs.getBoolean("scheme2_full_default_v1", false)) {
+            uiPrefs.edit()
+                .putBoolean("scheme2_full_default_v1", true)
+                .putString("aspect_ratio", CaptureAspectRatio.FULL.wire)
+                .apply()
+            CaptureAspectRatio.FULL
+        } else {
+            CaptureAspectRatio.fromWire(uiPrefs.getString("aspect_ratio", null))
+        }
     }
     var timerOption by remember {
         mutableStateOf(TimerOption.fromWire(uiPrefs.getString("timer_option", null)))
@@ -367,6 +394,8 @@ private fun CameraScreen(
     var exposureState by remember { mutableStateOf(ExposureUiState(mode = exposureMode)) }
     var referenceState by remember { mutableStateOf(ReferenceUiState()) }
     var referenceDialogOpen by remember { mutableStateOf(false) }
+    var updateDialogOpen by remember { mutableStateOf(false) }
+    var availableUpdate by remember { mutableStateOf<ReleaseInfo?>(null) }
     var lastReview by remember { mutableStateOf<PostShotReview?>(null) }
     var activeReviewDialogTarget by remember { mutableStateOf<PostShotReview?>(null) }
     var reviewBannerVisible by remember { mutableStateOf(false) }
@@ -374,7 +403,11 @@ private fun CameraScreen(
     var deletingPhotoIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var galleryViewerOpen by remember { mutableStateOf(false) }
     var captureQueue by remember { mutableStateOf(CaptureQueueState()) }
-    var filterLiveThumbnails by remember { mutableStateOf<Map<FilterPreset, android.graphics.Bitmap>>(emptyMap()) }
+    val filterReferenceThumbnails by produceState<Map<FilterPreset, android.graphics.Bitmap>>(emptyMap()) {
+        value = withContext(Dispatchers.Default) {
+            FilterThumbnailRenderer.referencePresets()
+        }
+    }
     var autoShoot by remember { mutableStateOf(false) }
     var autoShootProgress by remember { mutableFloatStateOf(0f) }
     var autoShotFired by remember { mutableStateOf(false) }
@@ -391,6 +424,21 @@ private fun CameraScreen(
 
     LaunchedEffect(Unit) {
         galleryPhotos = withContext(Dispatchers.IO) { LumiGalleryStore.loadPhotos(context) }
+    }
+
+    LaunchedEffect(Unit) {
+        delay(1800L)
+        val result = withContext(Dispatchers.IO) {
+            AppUpdater.checkLatestRelease(currentVersion = BuildConfig.VERSION_NAME)
+        }
+        when (result) {
+            is UpdateCheckResult.UpdateAvailable -> availableUpdate = result.release
+            is UpdateCheckResult.UpToDate -> {
+                availableUpdate = null
+                withContext(Dispatchers.IO) { AppUpdater.cleanupOldApks(context) }
+            }
+            is UpdateCheckResult.Failed -> Unit
+        }
     }
 
     fun setFailure(failed: Boolean) {
@@ -502,25 +550,6 @@ private fun CameraScreen(
         }
     }
 
-    LaunchedEffect(activeTray, bound) {
-        val enabled = activeTray == BottomTray.FILTER && bound
-        session.setFilterPreviewEnabled(enabled)
-        if (!enabled) {
-            filterLiveThumbnails = emptyMap()
-            return@LaunchedEffect
-        }
-        while (true) {
-            val thumbs = withContext(Dispatchers.Default) {
-                val square = session.captureFilterPreviewBitmap() ?: return@withContext null
-                FilterThumbnailRenderer.renderAllPresets(square)
-            }
-            if (thumbs != null) {
-                filterLiveThumbnails = thumbs
-            }
-            delay(380L)
-        }
-    }
-
     LaunchedEffect(filterState.intensity) {
         delay(220L)
         uiPrefs.edit().putFloat("filter_intensity", filterState.intensity).apply()
@@ -555,7 +584,7 @@ private fun CameraScreen(
     }
     val anyDialogOpen = cameraSettingsOpen || modelSettingsOpen || diagnosticOpen ||
         activeReviewDialogTarget != null || referenceDialogOpen || galleryViewerOpen ||
-        firstLaunchConsentOpen || privacyHealthOpen || onboardingVisible
+        firstLaunchConsentOpen || privacyHealthOpen || updateDialogOpen || onboardingVisible
     LaunchedEffect(countdownRemaining, bound, anyDialogOpen) {
         if (countdownRemaining <= 0) return@LaunchedEffect
         if (!bound || anyDialogOpen) {
@@ -677,225 +706,68 @@ private fun CameraScreen(
         else -> "可用"
     }
 
-    Box(Modifier.fillMaxSize()) {
-    Column(
-        Modifier.fillMaxSize(),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-    // 1. Minimalist Top Bar (Wordmark + Quick Ratio/Timer pill | Flash, Flip, Reference, AI mode, Settings)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(50.dp)
-            .padding(horizontal = 14.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            val allowModelConfig = BuildConfig.DEBUG || !config.managedGateway
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable(enabled = allowModelConfig, role = Role.Button) {
-                        if (allowModelConfig) modelSettingsOpen = true
-                    }
-                    .padding(horizontal = 4.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = "Lumi",
-                    color = LumiColors.TextPrimary,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Medium,
-                    letterSpacing = 0.4.sp,
-                )
-                Box(
-                    Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(modelDotColor),
-                )
-            }
-
-            val quickBadgeActive = quickControlsOpen ||
-                controlsState.aspectRatio != CaptureAspectRatio.RATIO_3_4 ||
-                timerOption != TimerOption.OFF
-            val quickLabel = buildString {
-                append(controlsState.aspectRatio.label)
-                if (timerOption != TimerOption.OFF) append("·${timerOption.label}")
-            }
-            Surface(
-                onClick = { quickControlsOpen = !quickControlsOpen },
-                shape = RoundedCornerShape(12.dp),
-                color = if (quickBadgeActive) LumiColors.IvoryMuted else Color(0x16FFFFFF),
-                border = BorderStroke(
-                    1.dp,
-                    if (quickBadgeActive) LumiColors.Ivory.copy(alpha = 0.65f) else LumiColors.Hairline,
-                ),
-            ) {
-                Text(
-                    text = quickLabel,
-                    color = if (quickBadgeActive) LumiColors.Ivory else LumiColors.TextSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                )
-            }
-        }
-
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (controlsState.hasFlash) {
-                val flashActive = controlsState.flash != FlashOption.OFF
-                TopIconButton(
-                    description = controlsState.flash.label,
-                    active = flashActive,
-                    enabled = bound && !zoom.changing,
-                    onClick = {
-                        val next = session.cycleFlash()
-                        uiPrefs.edit().putString("flash_option", next.wire).apply()
-                        onMessage(next.label)
-                    },
-                ) {
-                    Box(Modifier.graphicsLayer { rotationZ = uiIconRotation }) {
-                        FlashIcon(
-                            option = controlsState.flash,
-                            tint = if (flashActive) LumiColors.Ivory else LumiColors.TextPrimary,
-                        )
-                    }
-                }
-            }
-
-            if (lens.canSwitch) {
-                TopIconButton(
-                    description = if (lens.front) "切换到后置摄像头" else "切换到前置摄像头",
-                    enabled = bound && !zoom.changing,
-                    onClick = session::switchCamera,
-                ) {
-                    Box(Modifier.graphicsLayer { rotationZ = uiIconRotation }) {
-                        LensFlipIcon(
-                            tint = if (bound && !zoom.changing) LumiColors.TextPrimary else LumiColors.TextMuted,
-                        )
-                    }
-                }
-            }
-
-            TopIconButton(
-                description = "导入或管理参考图",
-                active = referenceState.hasReference,
-                modifier = Modifier.onGloballyPositioned { coords ->
-                    onboardingAnchors[OnboardingTarget.REFERENCE_PHOTO] = coords.boundsInRoot()
-                },
-                onClick = {
-                    if (referenceState.hasReference) referenceDialogOpen = true
-                    else launchReferencePicker()
-                },
-            ) {
-                Box(Modifier.graphicsLayer { rotationZ = uiIconRotation }) {
-                    ReferenceFrameIcon(
-                        tint = if (referenceState.hasReference) LumiColors.Ivory else LumiColors.TextPrimary,
-                    )
-                }
-            }
-
-            Box {
-                val aiHighlighted = proactivityMode == ProactivityMode.PROACTIVE || autoShoot
-                TopIconButton(
-                    description = "AI 主动程度与自动拍",
-                    active = aiHighlighted,
-                    onClick = { aiMenuOpen = true },
-                ) {
-                    Box(Modifier.graphicsLayer { rotationZ = uiIconRotation }) {
-                        AiModeReticleIcon(
-                            tint = when {
-                                autoShoot -> LumiColors.Emerald
-                                proactivityMode == ProactivityMode.PROACTIVE -> LumiColors.Ivory
-                                proactivityMode == ProactivityMode.QUIET -> LumiColors.TextMuted
-                                else -> LumiColors.TextPrimary
-                            },
-                        )
-                    }
-                }
-                DropdownMenu(
-                    expanded = aiMenuOpen,
-                    onDismissRequest = { aiMenuOpen = false },
-                    containerColor = LumiColors.SurfaceDark,
-                ) {
-                    ProactivityMode.entries.forEach { mode ->
-                        val selected = proactivityMode == mode
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = buildString {
-                                        append(if (selected) "✓ " else "   ")
-                                        append("AI ${mode.label}模式")
-                                        append(
-                                            when (mode) {
-                                                ProactivityMode.PROACTIVE -> "（停稳自动分析）"
-                                                ProactivityMode.MANUAL -> "（点按触发）"
-                                                ProactivityMode.QUIET -> "（仅水平仪）"
-                                            },
-                                        )
-                                    },
-                                    color = if (selected) LumiColors.Ivory else LumiColors.TextPrimary,
-                                    fontSize = 13.sp,
-                                )
-                            },
-                            onClick = {
-                                aiMenuOpen = false
-                                proactivityMode = mode
-                                uiPrefs.edit().putString("proactivity_mode", mode.wire).apply()
-                                session.setProactivityMode(mode)
-                            },
-                        )
-                    }
-                    HorizontalDivider(color = LumiColors.Hairline)
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = if (autoShoot) "✓ 到位自动快门 · 已开启" else "   到位自动快门 · 关闭",
-                                color = if (autoShoot) LumiColors.Emerald else LumiColors.TextPrimary,
-                                fontSize = 13.sp,
-                            )
-                        },
-                        onClick = {
-                            aiMenuOpen = false
-                            autoShoot = !autoShoot
-                            onMessage(if (autoShoot) "已开启到位自动快门" else "已关闭自动快门")
-                        },
-                    )
-                }
-            }
-
-            TopIconButton(
-                description = "相机设置",
-                onClick = { cameraSettingsOpen = true },
-            ) {
-                Box(Modifier.graphicsLayer { rotationZ = uiIconRotation }) {
-                    SettingsHexIcon(tint = LumiColors.TextPrimary)
-                }
-            }
+    LaunchedEffect(frame.referenceGuidance?.poseCue) {
+        if (!frame.referenceGuidance?.poseCue.isNullOrBlank()) {
+            useCloudPoseCue = true
         }
     }
+    LaunchedEffect(lens.front) {
+        manualPoseScene = null
+    }
+    val inferredPoseGroup = PoseCatalog.inferGroup(
+        faceCount = frame.liveFaceCount,
+        preferredSingle = preferredSinglePoseGroup,
+    )
+    val activePoseGroup = manualPoseGroup ?: frame.poseGender ?: inferredPoseGroup
+    val inferredPoseScene = PoseCatalog.inferScene(
+        front = lens.front,
+        faceBox = frame.livePrimaryFaceBox,
+        zoomRatio = zoom.ratio,
+        meanLuma = frame.meanLuma,
+    )
+    val activePoseScene = manualPoseScene ?: frame.poseScene ?: inferredPoseScene
+    val activeCatalogPose = remember(activePoseGroup, activePoseScene, poseIndex) {
+        PoseCatalog.pick(activePoseGroup, activePoseScene, poseIndex)
+    }
+    val cloudPoseCue = frame.referenceGuidance?.poseCue?.takeIf { it.isNotBlank() && useCloudPoseCue }
+    val effectivePoseCue = cloudPoseCue ?: activeCatalogPose.cue
+    val isCloudCustomPose = cloudPoseCue != null
+    val hasPortraitContext = frame.liveFaceCount > 0 ||
+        lens.front ||
+        frame.poseSilhouette != null ||
+        !frame.referenceGuidance?.poseCue.isNullOrBlank() ||
+        activeTray == BottomTray.POSE
+    val displayedPoseSilhouette = if (!showPoseSilhouette) {
+        null
+    } else if (activeTray == BottomTray.POSE || poseIndex > 0 || manualPoseScene != null) {
+        activeCatalogPose.silhouette
+    } else {
+        frame.poseSilhouette
+    }
 
-    // 2. 3:4 Live Viewfinder Hero
     Box(
         modifier = Modifier
-            .fillMaxWidth()
-            .weight(1f),
-        contentAlignment = Alignment.Center,
+            .fillMaxSize()
+            .background(LumiColors.Obsidian),
     ) {
-        Box(
-            modifier = Modifier
+        // Layer 1: Live Viewfinder Hero — true edge-to-edge full-bleed in FULL mode (0 black bars),
+        // or exact aspect container when 9:16 / 3:4 / 1:1 is chosen. CameraX ViewPort tracks size automatically.
+        val isFullBleed = controlsState.aspectRatio == CaptureAspectRatio.FULL
+        val viewfinderModifier = when (controlsState.aspectRatio) {
+            CaptureAspectRatio.FULL -> Modifier.fillMaxSize()
+            CaptureAspectRatio.RATIO_9_16 -> Modifier
+                .align(Alignment.Center)
+                .fillMaxWidth()
+                .aspectRatio(9f / 16f)
+            CaptureAspectRatio.RATIO_3_4, CaptureAspectRatio.RATIO_1_1 -> Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 48.dp)
                 .fillMaxWidth()
                 .aspectRatio(3f / 4f)
+        }
+        Box(
+            modifier = viewfinderModifier
                 .background(Color.Black)
                 .onSizeChanged { sz ->
                     viewfinderWidthPx = sz.width.toFloat()
@@ -951,9 +823,7 @@ private fun CameraScreen(
             ) {
                 drawAspectRatioMask(controlsState.aspectRatio)
                 drawCompositionGuides(presetSelection, showGrid, frame.meanLuma)
-                if (showPoseSilhouette) {
-                    frame.poseSilhouette?.let { drawPoseSilhouette(it) }
-                }
+                displayedPoseSilhouette?.let { drawPoseSilhouette(it) }
                 drawCloseupFrames(frame.closeups)
                 drawCandidateBrackets(frame.candidates)
                 frame.tapPoint?.let { tap -> drawTapReticle(tap) }
@@ -1027,7 +897,7 @@ private fun CameraScreen(
                 )
             }
 
-            // Single clean top-center frosted guidance pill + anti-flicker stabilizer
+            // Single clean top-center frosted guidance pill + anti-flicker stabilizer (clears 46dp floating top bar)
             val bannerStabilizer = remember { GuidanceBannerStabilizer() }
             val rawBanner = remember(
                 frame,
@@ -1039,6 +909,7 @@ private fun CameraScreen(
                 proactivityMode,
                 viewfinderWidthPx,
                 viewfinderHeightPx,
+                presetSelection.preset,
             ) {
                 resolveGuidanceBanner(
                     frame = frame,
@@ -1050,6 +921,7 @@ private fun CameraScreen(
                     proactivityMode = proactivityMode,
                     viewWidthPx = viewfinderWidthPx,
                     viewHeightPx = viewfinderHeightPx,
+                    preset = presetSelection.preset,
                 )
             }
             var primaryBanner by remember { mutableStateOf<GuidanceBanner?>(null) }
@@ -1084,8 +956,9 @@ private fun CameraScreen(
             Column(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
+                    .then(if (isFullBleed) Modifier.statusBarsPadding() else Modifier)
                     .padding(
-                        top = 12.dp,
+                        top = if (isFullBleed) 50.dp else 12.dp,
                         start = 16.dp,
                         end = if (referenceState.hasReference) 74.dp else 16.dp,
                     ),
@@ -1122,7 +995,7 @@ private fun CameraScreen(
                 }
                 val targetZoom = frame.suggestedZoom
                 val step = frame.stepProgress
-                val refGuide = frame.referenceGuidance
+                val beyondTip = frame.referenceGuidance?.beyondTip
                 when {
                     targetZoom != null -> {
                         Surface(
@@ -1143,8 +1016,8 @@ private fun CameraScreen(
                     step != null -> {
                         StepProgressPill(step)
                     }
-                    refGuide != null -> {
-                        ReferenceCoachBanner(refGuide)
+                    beyondTip != null -> {
+                        ReferenceCoachBanner(ReferenceGuidance(beyondTip = beyondTip))
                     }
                     else -> {
                         AiExposureActionPill(
@@ -1163,168 +1036,564 @@ private fun CameraScreen(
                     onOpenSheet = { referenceDialogOpen = true },
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(end = 10.dp, top = 10.dp),
+                        .then(if (isFullBleed) Modifier.statusBarsPadding() else Modifier)
+                        .padding(end = 10.dp, top = if (isFullBleed) 50.dp else 10.dp),
                 )
             }
+        }
 
-            val activePose = frame.poseSilhouette
-            if (activePose != null && !reviewBannerVisible) {
-                PoseSilhouetteToggleChip(
-                    silhouette = activePose,
-                    visible = showPoseSilhouette,
-                    onToggle = {
-                        showPoseSilhouette = !showPoseSilhouette
-                        uiPrefs.edit().putBoolean("show_pose_silhouette", showPoseSilhouette).apply()
-                    },
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(start = 12.dp, bottom = 58.dp),
+        // Layer 2: Floating Translucent Top Bar over upper edge (clears status bar)
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            Color(0xA809090B),
+                            Color(0x4E09090B),
+                            Color.Transparent,
+                        ),
+                    ),
                 )
-            }
-
-            val bannerReview = lastReview
-            if (reviewBannerVisible && bannerReview != null) {
-                Surface(
-                    onClick = {
-                        reviewBannerVisible = false
-                        activeReviewDialogTarget = bannerReview
-                    },
-                    shape = RoundedCornerShape(18.dp),
-                    color = LumiColors.GlassDark,
-                    border = BorderStroke(1.dp, LumiColors.Ivory.copy(alpha = 0.7f)),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 66.dp, start = 16.dp, end = 16.dp),
+                .statusBarsPadding(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp)
+                    .padding(horizontal = 14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    val allowModelConfig = BuildConfig.DEBUG || !config.managedGateway
                     Row(
-                        Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(enabled = allowModelConfig, role = Role.Button) {
+                                if (allowModelConfig) modelSettingsOpen = true
+                            }
+                            .padding(horizontal = 4.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = bannerReview.summary,
+                            text = "Lumi",
                             color = LumiColors.TextPrimary,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.Medium,
+                            letterSpacing = 0.4.sp,
                         )
+                        Box(
+                            Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(modelDotColor),
+                        )
+                    }
+
+                    val quickBadgeActive = quickControlsOpen ||
+                        controlsState.aspectRatio != CaptureAspectRatio.FULL ||
+                        timerOption != TimerOption.OFF
+                    val quickLabel = buildString {
+                        append(controlsState.aspectRatio.label)
+                        if (timerOption != TimerOption.OFF) append("·${timerOption.label}")
+                    }
+                    Surface(
+                        onClick = { quickControlsOpen = !quickControlsOpen },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (quickBadgeActive) LumiColors.IvoryMuted else Color(0x3809090B),
+                        border = BorderStroke(
+                            1.dp,
+                            if (quickBadgeActive) LumiColors.Ivory.copy(alpha = 0.65f) else LumiColors.Hairline,
+                        ),
+                    ) {
                         Text(
-                            text = "精裁 ›",
-                            color = LumiColors.Ivory,
+                            text = quickLabel,
+                            color = if (quickBadgeActive) LumiColors.Ivory else LumiColors.TextSecondary,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                         )
                     }
                 }
-            }
 
-            if (frame.subjectChoices.size >= 2 && !reviewBannerVisible) {
-                SubjectChoiceStrip(
-                    choices = frame.subjectChoices,
-                    onSelect = session::selectSubjectCandidate,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 66.dp, start = 14.dp, end = 14.dp),
-                )
-            } else if (frame.closeups.isNotEmpty() && !reviewBannerVisible) {
                 Row(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 66.dp, start = 16.dp, end = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    frame.closeups.forEach { proposal ->
-                        Surface(
-                            onClick = { session.selectCloseupProposal(proposal.id) },
-                            shape = RoundedCornerShape(16.dp),
-                            color = LumiColors.GlassDark,
-                            border = BorderStroke(1.dp, LumiColors.Ivory.copy(alpha = 0.72f)),
+                    if (controlsState.hasFlash) {
+                        val flashActive = controlsState.flash != FlashOption.OFF
+                        TopIconButton(
+                            description = controlsState.flash.label,
+                            active = flashActive,
+                            enabled = bound && !zoom.changing,
+                            onClick = {
+                                val next = session.cycleFlash()
+                                uiPrefs.edit().putString("flash_option", next.wire).apply()
+                                onMessage(next.label)
+                            },
                         ) {
-                            Text(
-                                text = proposal.label,
-                                color = LumiColors.Ivory,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                            Box(Modifier.graphicsLayer { rotationZ = uiIconRotation }) {
+                                FlashIcon(
+                                    option = controlsState.flash,
+                                    tint = if (flashActive) LumiColors.Ivory else LumiColors.TextPrimary,
+                                )
+                            }
+                        }
+                    }
+
+                    if (lens.canSwitch) {
+                        TopIconButton(
+                            description = if (lens.front) "切换到后置摄像头" else "切换到前置摄像头",
+                            enabled = bound && !zoom.changing,
+                            onClick = session::switchCamera,
+                        ) {
+                            Box(Modifier.graphicsLayer { rotationZ = uiIconRotation }) {
+                                LensFlipIcon(
+                                    tint = if (bound && !zoom.changing) LumiColors.TextPrimary else LumiColors.TextMuted,
+                                )
+                            }
+                        }
+                    }
+
+                    TopIconButton(
+                        description = "导入或管理参考图",
+                        active = referenceState.hasReference,
+                        modifier = Modifier.onGloballyPositioned { coords ->
+                            onboardingAnchors[OnboardingTarget.REFERENCE_PHOTO] = coords.boundsInRoot()
+                        },
+                        onClick = {
+                            if (referenceState.hasReference) referenceDialogOpen = true
+                            else launchReferencePicker()
+                        },
+                    ) {
+                        Box(Modifier.graphicsLayer { rotationZ = uiIconRotation }) {
+                            ReferenceFrameIcon(
+                                tint = if (referenceState.hasReference) LumiColors.Ivory else LumiColors.TextPrimary,
                             )
+                        }
+                    }
+
+                    Box {
+                        val aiHighlighted = proactivityMode == ProactivityMode.PROACTIVE || autoShoot
+                        TopIconButton(
+                            description = "AI 主动程度与自动拍",
+                            active = aiHighlighted,
+                            onClick = { aiMenuOpen = true },
+                        ) {
+                            Box(Modifier.graphicsLayer { rotationZ = uiIconRotation }) {
+                                AiModeReticleIcon(
+                                    tint = when {
+                                        autoShoot -> LumiColors.Emerald
+                                        proactivityMode == ProactivityMode.PROACTIVE -> LumiColors.Ivory
+                                        proactivityMode == ProactivityMode.QUIET -> LumiColors.TextMuted
+                                        else -> LumiColors.TextPrimary
+                                    },
+                                )
+                            }
+                        }
+                        DropdownMenu(
+                            expanded = aiMenuOpen,
+                            onDismissRequest = { aiMenuOpen = false },
+                            containerColor = LumiColors.SurfaceDark,
+                        ) {
+                            ProactivityMode.entries.forEach { mode ->
+                                val selected = proactivityMode == mode
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = buildString {
+                                                append(if (selected) "✓ " else "   ")
+                                                append("AI ${mode.label}模式")
+                                                append(
+                                                    when (mode) {
+                                                        ProactivityMode.PROACTIVE -> "（停稳自动分析）"
+                                                        ProactivityMode.MANUAL -> "（点按触发）"
+                                                        ProactivityMode.QUIET -> "（仅水平仪）"
+                                                    },
+                                                )
+                                            },
+                                            color = if (selected) LumiColors.Ivory else LumiColors.TextPrimary,
+                                            fontSize = 13.sp,
+                                        )
+                                    },
+                                    onClick = {
+                                        aiMenuOpen = false
+                                        proactivityMode = mode
+                                        uiPrefs.edit().putString("proactivity_mode", mode.wire).apply()
+                                        session.setProactivityMode(mode)
+                                    },
+                                )
+                            }
+                            HorizontalDivider(color = LumiColors.Hairline)
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (autoShoot) "✓ 到位自动快门 · 已开启" else "   到位自动快门 · 关闭",
+                                        color = if (autoShoot) LumiColors.Emerald else LumiColors.TextPrimary,
+                                        fontSize = 13.sp,
+                                    )
+                                },
+                                onClick = {
+                                    aiMenuOpen = false
+                                    autoShoot = !autoShoot
+                                    onMessage(if (autoShoot) "已开启到位自动快门" else "已关闭自动快门")
+                                },
+                            )
+                        }
+                    }
+
+                    TopIconButton(
+                        description = if (availableUpdate != null) "相机设置（有新版本可更新）" else "相机设置",
+                        onClick = { cameraSettingsOpen = true },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Box(Modifier.graphicsLayer { rotationZ = uiIconRotation }) {
+                                SettingsHexIcon(tint = LumiColors.TextPrimary)
+                            }
+                            if (availableUpdate != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(LumiColors.Emerald),
+                                )
+                            }
                         }
                     }
                 }
             }
+        }
 
-            // Bottom 3-point overlay inside viewfinder: Filter (left) | Compact Zoom (center) | Exposure ± (right)
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-            ) {
-                val filterActive = activeTray == BottomTray.FILTER || filterState.isActive
-                ViewfinderCornerCircle(
-                    active = filterActive,
-                    description = "滤镜与环境调色",
-                    onClick = {
-                        activeTray = if (activeTray == BottomTray.FILTER) BottomTray.NONE else BottomTray.FILTER
-                    },
-                    modifier = Modifier.align(Alignment.BottomStart),
-                ) {
-                    Column(
-                        modifier = Modifier.graphicsLayer { rotationZ = uiIconRotation },
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(1.dp),
-                    ) {
-                        FilterRingsIcon(
-                            tint = if (filterActive) LumiColors.Ivory else LumiColors.TextPrimary,
-                            size = 17.dp,
+        // Layer 3: Scheme 2 Seamless Translucent Gradient Bottom Control Deck (floats directly on full-bleed preview)
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to Color.Transparent,
+                        0.22f to Color(0x6609090B),
+                        0.60f to Color(0xB409090B),
+                        1.0f to Color(0xD809090B),
+                    ),
+                )
+                .navigationBarsPadding()
+                .padding(top = 18.dp, bottom = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            // Single mutually-exclusive contextual slot (Review > Subject Choices > Closeups > Pose Coach Pill)
+            val bannerReview = lastReview
+            if (activeTray == BottomTray.NONE) {
+                when {
+                    reviewBannerVisible && bannerReview != null -> {
+                        Surface(
+                            onClick = {
+                                reviewBannerVisible = false
+                                activeReviewDialogTarget = bannerReview
+                            },
+                            shape = RoundedCornerShape(18.dp),
+                            color = LumiColors.GlassDark,
+                            border = BorderStroke(1.dp, LumiColors.Ivory.copy(alpha = 0.7f)),
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = bannerReview.summary,
+                                    color = LumiColors.TextPrimary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Text(
+                                    text = "精裁 ›",
+                                    color = LumiColors.Ivory,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                    frame.subjectChoices.size >= 2 -> {
+                        SubjectChoiceStrip(
+                            choices = frame.subjectChoices,
+                            onSelect = session::selectSubjectCandidate,
+                            modifier = Modifier.padding(horizontal = 14.dp),
                         )
-                        Text(
-                            text = filterState.badgeLabel,
-                            color = if (filterActive) LumiColors.Ivory else LumiColors.TextSecondary,
-                            fontSize = 8.sp,
-                            maxLines = 1,
+                    }
+                    frame.closeups.isNotEmpty() -> {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            frame.closeups.forEach { proposal ->
+                                Surface(
+                                    onClick = { session.selectCloseupProposal(proposal.id) },
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = LumiColors.GlassDark,
+                                    border = BorderStroke(1.dp, LumiColors.Ivory.copy(alpha = 0.72f)),
+                                ) {
+                                    Text(
+                                        text = proposal.label,
+                                        color = LumiColors.Ivory,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    hasPortraitContext -> {
+                        PoseCoachPill(
+                            group = activePoseGroup,
+                            cue = effectivePoseCue,
+                            isCloudCustom = isCloudCustomPose,
+                            onOpenDrawer = { activeTray = BottomTray.POSE },
+                            onNextPose = {
+                                useCloudPoseCue = false
+                                poseIndex += 1
+                            },
+                            modifier = Modifier.padding(horizontal = 16.dp),
                         )
                     }
                 }
+            }
+
+            // Slim unified tool strip: Filter | ZoomWheel | Pose | Exposure
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val filterActive = activeTray == BottomTray.FILTER || filterState.isActive
+                SlimToolChip(
+                    label = if (filterState.isActive) filterState.badgeLabel else "滤镜",
+                    active = filterActive,
+                    onClick = {
+                        activeTray = if (activeTray == BottomTray.FILTER) BottomTray.NONE else BottomTray.FILTER
+                    },
+                    icon = {
+                        FilterRingsIcon(
+                            tint = if (filterActive) LumiColors.Ivory else LumiColors.TextSecondary,
+                            size = 13.dp,
+                        )
+                    },
+                )
 
                 if (bound && zoom.max > zoom.min) {
                     ZoomWheel(
                         zoom = zoom,
                         select = session::setZoom,
-                        modifier = Modifier.align(Alignment.BottomCenter),
                     )
                 }
 
+                val poseActive = activeTray == BottomTray.POSE
+                SlimToolChip(
+                    label = "摆姿·${activePoseGroup.shortLabel}",
+                    active = poseActive,
+                    onClick = {
+                        activeTray = if (activeTray == BottomTray.POSE) BottomTray.NONE else BottomTray.POSE
+                    },
+                )
+
                 val exposureActive = activeTray == BottomTray.EXPOSURE || exposureMode != ExposureControlMode.AUTO
-                ViewfinderCornerCircle(
+                val expLabel = when (exposureMode) {
+                    ExposureControlMode.AUTO -> "曝光"
+                    ExposureControlMode.AI_AUTO -> "AI曝光"
+                    ExposureControlMode.MANUAL -> "M挡"
+                }
+                SlimToolChip(
+                    label = expLabel,
                     active = exposureActive,
-                    description = "曝光与 M 手动挡",
                     onClick = {
                         activeTray = if (activeTray == BottomTray.EXPOSURE) BottomTray.NONE else BottomTray.EXPOSURE
                     },
-                    modifier = Modifier.align(Alignment.BottomEnd),
-                ) {
-                    Column(
-                        modifier = Modifier.graphicsLayer { rotationZ = uiIconRotation },
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(1.dp),
-                    ) {
+                    icon = {
                         ExposurePlusMinusIcon(
-                            tint = if (exposureActive) LumiColors.Ivory else LumiColors.TextPrimary,
-                            size = 17.dp,
+                            tint = if (exposureActive) LumiColors.Ivory else LumiColors.TextSecondary,
+                            size = 13.dp,
                         )
-                        val expBadge = when (exposureMode) {
-                            ExposureControlMode.AUTO -> null
-                            ExposureControlMode.AI_AUTO -> "AI"
-                            ExposureControlMode.MANUAL -> "M"
-                        }
-                        if (expBadge != null) {
+                    },
+                )
+            }
+
+            // Mutually exclusive bottom tray (Filter / Exposure+Telemetry / Pose / Preset Tabs)
+            when (activeTray) {
+                BottomTray.FILTER -> {
+                    FilterBar(
+                        state = filterState,
+                        liveThumbnails = filterReferenceThumbnails,
+                        onSelectAiSmart = {
+                            uiPrefs.edit().putString("filter_mode", FilterSelectionMode.AI_SMART.wire).apply()
+                            session.selectAiSmartFilter()
+                        },
+                        onSelectPreset = { preset ->
+                            uiPrefs.edit()
+                                .putString("filter_mode", FilterSelectionMode.MANUAL.wire)
+                                .putString("filter_preset", preset.id)
+                                .apply()
+                            session.selectFilterPreset(preset)
+                        },
+                        onIntensityChange = { value ->
+                            session.setFilterIntensity(value)
+                        },
+                        onToggleAiAdaptive = { enabled ->
+                            uiPrefs.edit().putBoolean("filter_ai_adaptive", enabled).apply()
+                            session.setFilterAiAdaptive(enabled)
+                        },
+                    )
+                }
+                BottomTray.EXPOSURE -> {
+                    ManualExposurePanel(
+                        state = exposureState,
+                        onSelectMode = { next ->
+                            exposureMode = next
+                            uiPrefs.edit().putString("exposure_mode", next.wire).apply()
+                            session.setExposureMode(next)
+                        },
+                        onUpdateManual = session::updateManualExposure,
+                        onApplyAiToManual = session::applyLatestAiToManual,
+                        onResetManual = session::resetManualExposure,
+                    )
+                }
+                BottomTray.POSE -> {
+                    PoseCoachTray(
+                        activeGroup = activePoseGroup,
+                        activeScene = activePoseScene,
+                        activeCue = effectivePoseCue,
+                        isCloudCustom = isCloudCustomPose,
+                        showSilhouette = showPoseSilhouette,
+                        onSelectGroup = { nextGroup ->
+                            manualPoseGroup = nextGroup
+                            if (nextGroup == PoseSubjectGroup.FEMALE || nextGroup == PoseSubjectGroup.MALE) {
+                                preferredSinglePoseGroup = nextGroup
+                                uiPrefs.edit().putString("pose_group", nextGroup.wireName).apply()
+                            }
+                            useCloudPoseCue = false
+                            poseIndex = 0
+                        },
+                        onSelectScene = { nextScene ->
+                            manualPoseScene = nextScene
+                            useCloudPoseCue = false
+                            poseIndex = 0
+                        },
+                        onNextPose = {
+                            useCloudPoseCue = false
+                            poseIndex += 1
+                        },
+                        onToggleSilhouette = {
+                            showPoseSilhouette = !showPoseSilhouette
+                            uiPrefs.edit().putBoolean("show_pose_silhouette", showPoseSilhouette).apply()
+                        },
+                    )
+                }
+                BottomTray.NONE -> {
+                    MinimalPresetTabRow(
+                        selection = presetSelection,
+                        onSelect = session::selectPreset,
+                        modifier = Modifier.onGloballyPositioned { coords ->
+                            onboardingAnchors[OnboardingTarget.COMPOSITION_MODES] = coords.boundsInRoot()
+                        },
+                    )
+                }
+            }
+
+            // Compact 60dp Shutter Row: 42dp Circular Thumb | 60dp Tactile Shutter | 38dp AI Compose Pill
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 28.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.width(86.dp), contentAlignment = Alignment.CenterStart) {
+                    Box(Modifier.graphicsLayer { rotationZ = uiIconRotation }) {
+                        val latestThumbUri = galleryPhotos.firstOrNull()?.uri ?: lastReview?.photoUri
+                        val thumbKey = galleryPhotos.firstOrNull()?.id ?: lastReview?.capturedAtMs ?: 0L
+                        LastPhotoThumbSlot(
+                            photoUri = latestThumbUri,
+                            cacheKey = thumbKey,
+                            processingCount = captureQueue.pendingCount,
+                            onClick = {
+                                reviewBannerVisible = false
+                                if (galleryPhotos.isNotEmpty()) {
+                                    galleryViewerOpen = true
+                                } else if (lastReview != null) {
+                                    activeReviewDialogTarget = lastReview
+                                }
+                            },
+                        )
+                    }
+                }
+
+                TactileShutterButton(
+                    enabled = bound && !zoom.changing,
+                    ready = frame.ready || countdownRemaining > 0,
+                    autoShootProgress = if (autoShoot) autoShootProgress else 0f,
+                    onClick = ::triggerShutter,
+                    modifier = Modifier.onGloballyPositioned { coords ->
+                        onboardingAnchors[OnboardingTarget.SHUTTER] = coords.boundsInRoot()
+                    },
+                )
+
+                Box(Modifier.width(86.dp), contentAlignment = Alignment.CenterEnd) {
+                    val aiEnabled = bound && !zoom.changing && proactivityMode != ProactivityMode.QUIET
+                    val statusText = recommendationStatus
+                    val aiBusy = statusText != null && !frame.hasTarget &&
+                        (statusText.contains("正在") || statusText.contains("精修中"))
+                    Surface(
+                        onClick = session::recommend,
+                        enabled = aiEnabled,
+                        shape = RoundedCornerShape(19.dp),
+                        color = when {
+                            !aiEnabled -> Color(0x16FFFFFF)
+                            aiBusy -> LumiColors.IvoryMuted
+                            else -> LumiColors.Ivory
+                        },
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = when {
+                                !aiEnabled -> LumiColors.Hairline
+                                aiBusy -> LumiColors.Ivory
+                                else -> LumiColors.Ivory
+                            },
+                        ),
+                        modifier = Modifier.height(38.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 14.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
                             Text(
-                                text = expBadge,
-                                color = LumiColors.Ivory,
-                                fontSize = 8.sp,
+                                text = when {
+                                    aiBusy -> "分析中…"
+                                    !configured -> "离线构图"
+                                    else -> "AI 构图"
+                                },
+                                color = when {
+                                    !aiEnabled -> LumiColors.TextMuted
+                                    aiBusy -> LumiColors.Ivory
+                                    else -> LumiColors.IvoryInk
+                                },
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                             )
@@ -1333,171 +1602,23 @@ private fun CameraScreen(
                 }
             }
         }
-    }
 
-    // 3. Bottom Control Deck (Obsidian black, mutually exclusive tray + symmetrical shutter row per 摆法 1)
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(LumiColors.Obsidian)
-            .padding(top = 6.dp, bottom = 14.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        when (activeTray) {
-            BottomTray.FILTER -> {
-                FilterBar(
-                    state = filterState,
-                    liveThumbnails = filterLiveThumbnails,
-                    onSelectAiSmart = {
-                        uiPrefs.edit().putString("filter_mode", FilterSelectionMode.AI_SMART.wire).apply()
-                        session.selectAiSmartFilter()
-                    },
-                    onSelectPreset = { preset ->
-                        uiPrefs.edit()
-                            .putString("filter_mode", FilterSelectionMode.MANUAL.wire)
-                            .putString("filter_preset", preset.id)
-                            .apply()
-                        session.selectFilterPreset(preset)
-                    },
-                    onIntensityChange = { value ->
-                        session.setFilterIntensity(value)
-                    },
-                    onToggleAiAdaptive = { enabled ->
-                        uiPrefs.edit().putBoolean("filter_ai_adaptive", enabled).apply()
-                        session.setFilterAiAdaptive(enabled)
-                    },
-                )
-            }
-            BottomTray.EXPOSURE -> {
-                ManualExposurePanel(
-                    state = exposureState,
-                    onSelectMode = { next ->
-                        exposureMode = next
-                        uiPrefs.edit().putString("exposure_mode", next.wire).apply()
-                        session.setExposureMode(next)
-                    },
-                    onUpdateManual = session::updateManualExposure,
-                    onApplyAiToManual = session::applyLatestAiToManual,
-                    onResetManual = session::resetManualExposure,
-                )
-            }
-            BottomTray.NONE -> {
-                MinimalPresetTabRow(
-                    selection = presetSelection,
-                    onSelect = session::selectPreset,
-                    modifier = Modifier.onGloballyPositioned { coords ->
-                        onboardingAnchors[OnboardingTarget.COMPOSITION_MODES] = coords.boundsInRoot()
-                    },
-                )
-                TelemetryStrip(telemetry = exposureState.telemetry)
-            }
-        }
-
-        // Main Shutter Row (摆法 1: Left Recent Photo Thumb | Center Tactile Shutter | Right "AI 构图")
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 28.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(Modifier.width(86.dp), contentAlignment = Alignment.CenterStart) {
-                Box(Modifier.graphicsLayer { rotationZ = uiIconRotation }) {
-                    val latestThumbUri = galleryPhotos.firstOrNull()?.uri ?: lastReview?.photoUri
-                    val thumbKey = galleryPhotos.firstOrNull()?.id ?: lastReview?.capturedAtMs ?: 0L
-                    LastPhotoThumbSlot(
-                        photoUri = latestThumbUri,
-                        cacheKey = thumbKey,
-                        processingCount = captureQueue.pendingCount,
-                        onClick = {
-                            reviewBannerVisible = false
-                            if (galleryPhotos.isNotEmpty()) {
-                                galleryViewerOpen = true
-                            } else if (lastReview != null) {
-                                activeReviewDialogTarget = lastReview
-                            }
-                        },
-                    )
-                }
-            }
-
-            TactileShutterButton(
-                enabled = bound && !zoom.changing,
-                ready = frame.ready || countdownRemaining > 0,
-                autoShootProgress = if (autoShoot) autoShootProgress else 0f,
-                onClick = ::triggerShutter,
-                modifier = Modifier.onGloballyPositioned { coords ->
-                    onboardingAnchors[OnboardingTarget.SHUTTER] = coords.boundsInRoot()
+        if (onboardingVisible) {
+            OnboardingOverlay(
+                flow = onboardingFlow,
+                anchorsInRoot = onboardingAnchors,
+                firstShotReview = lastReview,
+                onStartGuide = { updateOnboarding(onboardingFlow.startGuide()) },
+                onNext = { updateOnboarding(onboardingFlow.next()) },
+                onPrevious = { updateOnboarding(onboardingFlow.previous()) },
+                onSkip = { updateOnboarding(onboardingFlow.skip()) },
+                onOpenFirstShotReview = {
+                    updateOnboarding(onboardingFlow.dismissFirstShot())
+                    lastReview?.let { activeReviewDialogTarget = it }
                 },
+                onDismissFirstShot = { updateOnboarding(onboardingFlow.dismissFirstShot()) },
             )
-
-            Box(Modifier.width(86.dp), contentAlignment = Alignment.CenterEnd) {
-                val aiEnabled = bound && !zoom.changing && proactivityMode != ProactivityMode.QUIET
-                val statusText = recommendationStatus
-                val aiBusy = statusText != null && !frame.hasTarget &&
-                    (statusText.contains("正在") || statusText.contains("精修中"))
-                Surface(
-                    onClick = session::recommend,
-                    enabled = aiEnabled,
-                    shape = RoundedCornerShape(22.dp),
-                    color = when {
-                        !aiEnabled -> Color(0x16FFFFFF)
-                        aiBusy -> LumiColors.IvoryMuted
-                        else -> LumiColors.Ivory
-                    },
-                    border = BorderStroke(
-                        width = 1.dp,
-                        color = when {
-                            !aiEnabled -> LumiColors.Hairline
-                            aiBusy -> LumiColors.Ivory
-                            else -> LumiColors.Ivory
-                        },
-                    ),
-                    modifier = Modifier.height(42.dp),
-                ) {
-                    Box(
-                        modifier = Modifier.padding(horizontal = 15.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = when {
-                                aiBusy -> "分析中…"
-                                !configured -> "离线构图"
-                                else -> "AI 构图"
-                            },
-                            color = when {
-                                !aiEnabled -> LumiColors.TextMuted
-                                aiBusy -> LumiColors.Ivory
-                                else -> LumiColors.IvoryInk
-                            },
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                        )
-                    }
-                }
-            }
         }
-    }
-    } // end camera Column
-
-    if (onboardingVisible) {
-        OnboardingOverlay(
-            flow = onboardingFlow,
-            anchorsInRoot = onboardingAnchors,
-            firstShotReview = lastReview,
-            onStartGuide = { updateOnboarding(onboardingFlow.startGuide()) },
-            onNext = { updateOnboarding(onboardingFlow.next()) },
-            onPrevious = { updateOnboarding(onboardingFlow.previous()) },
-            onSkip = { updateOnboarding(onboardingFlow.skip()) },
-            onOpenFirstShotReview = {
-                updateOnboarding(onboardingFlow.dismissFirstShot())
-                lastReview?.let { activeReviewDialogTarget = it }
-            },
-            onDismissFirstShot = { updateOnboarding(onboardingFlow.dismissFirstShot()) },
-        )
-    }
     } // end root Box
 
     // Dialogs & Sheets
@@ -1511,6 +1632,7 @@ private fun CameraScreen(
             modelStatusColor = modelDotColor,
             preferenceSummary = session.preferenceSummary(),
             telemetrySummary = LumiTelemetry.snapshot().compactSummary(),
+            availableUpdateTag = availableUpdate?.tagName,
             canRememberComposition = bound && frame.canRemember,
             onSetNativeProcessing = { mode ->
                 nativeProcessingMode = mode
@@ -1522,6 +1644,7 @@ private fun CameraScreen(
                 uiPrefs.edit().putBoolean("show_grid", enabled).apply()
             },
             onOpenModelSettings = { modelSettingsOpen = true },
+            onOpenAppUpdate = { updateDialogOpen = true },
             onOpenPrivacyHealth = { privacyHealthOpen = true },
             onReplayOnboarding = {
                 activeTray = BottomTray.NONE
@@ -1570,6 +1693,14 @@ private fun CameraScreen(
             },
         )
     }
+    if (updateDialogOpen) {
+        AppUpdateDialog(
+            initialRelease = availableUpdate,
+            onReleaseDiscovered = { discovered -> availableUpdate = discovered },
+            onMessage = onMessage,
+            onDismiss = { updateDialogOpen = false },
+        )
+    }
     if (modelSettingsOpen) {
         ModelSettingsDialog(
             config,
@@ -1602,8 +1733,12 @@ private fun CameraScreen(
                         wasReady = false,
                         reason = null,
                         directorCue = null,
+                        isStaticEstimate = true,
                     )
                 }
+            },
+            onSharePhoto = { item ->
+                session.recordPhotoShared(item.uri)
             },
             onDeletePhoto = { item ->
                 if (item.id in deletingPhotoIds) return@LumiGalleryViewerDialog
@@ -1617,6 +1752,7 @@ private fun CameraScreen(
                         deletingPhotoIds = deletingPhotoIds - item.id
                     }
                     if (deleted) {
+                        session.recordPhotoDeleted(item.uri)
                         if (lastReview?.photoUri == item.uri) lastReview = null
                         galleryPhotos = galleryPhotos.filterNot { it.id == item.id }
                         if (galleryPhotos.isEmpty()) galleryViewerOpen = false
@@ -1637,12 +1773,15 @@ private fun CameraScreen(
             onDismiss = { activeReviewDialogTarget = null },
             onSavedCopy = { proposalId, msg ->
                 if (proposalId != null) {
-                    session.recordRecropPreference(proposalId)
+                    session.recordRecropPreference(proposalId, isPortrait = activeReview.faceBox != null)
                     refreshGallery()
                 }
                 onMessage(msg)
             },
             onResetPreferences = session::resetPreferences,
+            onRequestAiCritique = { bmp ->
+                withContext(Dispatchers.IO) { session.critiquePhoto(bmp) }
+            },
         )
     }
     if (referenceDialogOpen && referenceState.hasReference) {
@@ -1656,5 +1795,38 @@ private fun CameraScreen(
             onReplaceImage = ::launchReferencePicker,
             onClearReference = session::clearReferenceImage,
         )
+    }
+}
+
+@Composable
+private fun SlimToolChip(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+    icon: (@Composable () -> Unit)? = null,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        color = if (active) LumiColors.IvoryMuted else Color(0x2809090B),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (active) LumiColors.Ivory.copy(alpha = 0.65f) else LumiColors.Hairline,
+        ),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            icon?.invoke()
+            Text(
+                text = label,
+                color = if (active) LumiColors.Ivory else LumiColors.TextSecondary,
+                fontSize = 11.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
     }
 }

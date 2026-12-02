@@ -11,6 +11,7 @@ internal data class SessionShotRecord(
     val rollDeg: Double?,
     val lightTag: String?,
     val tipGiven: String?,
+    val poseCue: String? = null,
 )
 
 // Keeps short-term memory of recent shots within the active shooting session so the AI director
@@ -51,8 +52,21 @@ internal class SessionShotMemory(
             last.lightTag?.takeIf { it.isNotBlank() }?.let { add("光线:$it") }
         }.joinToString("，")
         val countHint = if (records.size >= 2) "（本组已连拍${records.size}张）" else ""
-        return "【连拍迭代记忆】${ageSec}秒前刚拍过「$subjectPart·$choicePart」（$zoomText，$statusPart）$countHint。" +
-            "如仍在拍同一场景，请避免机械重复，优先建议更进阶的景别/构图变化、表情神态或光影升级，帮助用户拍出比上一张更出片的一张。"
+
+        val recentTips = records.mapNotNull { it.tipGiven?.trim()?.takeIf(String::isNotEmpty) }.distinct().takeLast(2)
+        val recentPoses = records.mapNotNull { it.poseCue?.trim()?.takeIf(String::isNotEmpty) }.distinct().takeLast(2)
+        val dedupPart = buildString {
+            if (recentTips.isNotEmpty() || recentPoses.isNotEmpty()) {
+                append("上次已给")
+                if (recentTips.isNotEmpty()) append("建议「${recentTips.joinToString(" / ")}」")
+                if (recentTips.isNotEmpty() && recentPoses.isNotEmpty()) append("与")
+                if (recentPoses.isNotEmpty()) append("动作「${recentPoses.joinToString(" / ")}」")
+                append("，本次请勿重复，优先建议进阶变化（如切换 2× 半身特写、换侧逆光角度或换下一组动作）。")
+            } else {
+                append("如仍在拍同一场景，请避免机械重复，优先建议更进阶的景别/构图变化、表情神态或光影升级，帮助用户拍出比上一张更出片的一张。")
+            }
+        }
+        return "【连拍迭代记忆】${ageSec}秒前刚拍过「$subjectPart·$choicePart」（$zoomText，$statusPart）$countHint。$dedupPart"
     }
 
     private fun prune(nowMs: Long) {

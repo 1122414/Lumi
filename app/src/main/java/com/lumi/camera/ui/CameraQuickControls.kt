@@ -278,31 +278,18 @@ internal fun CountdownOverlay(
 }
 
 internal fun DrawScope.drawAspectRatioMask(aspectRatio: CaptureAspectRatio) {
-    if (aspectRatio == CaptureAspectRatio.RATIO_3_4) return
+    // FULL, 3:4, and 9:16 size PreviewView directly to the capture aspect via CameraX ViewPort.
+    // Only 1:1 masks top/bottom inside the 3:4 container.
+    if (aspectRatio != CaptureAspectRatio.RATIO_1_1) return
     val maskColor = Color(0xBD09090B)
     val lineColor = Color(0x45F2E6C9)
     val stroke = 1.dp.toPx()
-    when (aspectRatio) {
-        CaptureAspectRatio.RATIO_1_1 -> {
-            val side = minOf(size.width, size.height)
-            val topBar = ((size.height - side) / 2f).coerceAtLeast(0f)
-            if (topBar > 0f) {
-                drawRect(maskColor, Offset.Zero, Size(size.width, topBar))
-                drawRect(maskColor, Offset(0f, size.height - topBar), Size(size.width, topBar))
-                drawLine(lineColor, Offset(0f, topBar), Offset(size.width, topBar), stroke)
-                drawLine(lineColor, Offset(0f, size.height - topBar), Offset(size.width, size.height - topBar), stroke)
-            }
-        }
-        CaptureAspectRatio.RATIO_9_16 -> {
-            val targetW = (size.height * (9f / 16f)).coerceAtMost(size.width)
-            val sideBar = ((size.width - targetW) / 2f).coerceAtLeast(0f)
-            if (sideBar > 0f) {
-                drawRect(maskColor, Offset.Zero, Size(sideBar, size.height))
-                drawRect(maskColor, Offset(size.width - sideBar, 0f), Size(sideBar, size.height))
-                drawLine(lineColor, Offset(sideBar, 0f), Offset(sideBar, size.height), stroke)
-                drawLine(lineColor, Offset(size.width - sideBar, 0f), Offset(size.width - sideBar, size.height), stroke)
-            }
-        }
-        CaptureAspectRatio.RATIO_3_4 -> Unit
+    val side = minOf(size.width, size.height)
+    val topBar = ((size.height - side) / 2f).coerceAtLeast(0f)
+    if (topBar > 0f) {
+        drawRect(maskColor, Offset.Zero, Size(size.width, topBar))
+        drawRect(maskColor, Offset(0f, size.height - topBar), Size(size.width, topBar))
+        drawLine(lineColor, Offset(0f, topBar), Offset(size.width, topBar), stroke)
+        drawLine(lineColor, Offset(0f, size.height - topBar), Offset(size.width, size.height - topBar), stroke)
     }
 }

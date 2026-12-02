@@ -137,10 +137,11 @@ internal fun ManualExposurePanel(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(LumiColors.Obsidian)
-            .padding(horizontal = 14.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .background(Color.Transparent)
+            .padding(horizontal = 14.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        TelemetryStrip(telemetry = state.telemetry)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,

@@ -7,9 +7,11 @@ import kotlin.math.hypot
 internal enum class CompositionPreset(val label: String, val promptHint: String?) {
     AUTO("智能", null),
     RULE_OF_THIRDS("三分", "用户偏好三分线构图：请结合主体视线/朝向与背景留白，优先从 left_third 或 right_third 中选择更合适的一侧。"),
-    SYMMETRY("对称", "用户偏好居中对称构图：请优先选择 center（若主体已稳定居中可选 keep）。"),
-    TIGHT("紧凑", "用户偏好紧凑特写构图：请优先选择 tight_top 收紧上方多余留白（若顶部已很紧凑可选 keep）。"),
-    HEADROOM("留白", "用户偏好留白呼吸感构图：请优先选择 more_headroom 增加上方环境留白（若上方留白已充足可选 keep）。");
+    SYMMETRY("对称", "用户偏好居中对称构图：请优先选择 center 或 leading_frame（若主体已稳定居中可选 keep）。"),
+    SCENIC_SPACE("人景", "用户偏好人小景大与高天空留白：请优先选择 scenic_portrait 或 lower_third，让人物落低三分线并留出大片风景与天空。"),
+    LOW_ANGLE("显高", "用户偏好贴底显高仰拍：请优先选择 low_angle_tall，让人物双脚贴近画面底部约 92% 位置、上方留足呼吸空间。"),
+    DIAGONAL("对角", "用户偏好对角线动感构图：请优先选择 diagonal，将主体与腿部/走廊/楼梯延伸线落到主副对角线上。"),
+    CLOSEUP("特写", "用户偏好半身/神态特写构图：请优先选择 tight_top 收紧上方留白，若当前在 1x 且设备支持 2x/3x 优先推荐切换中长焦。");
 
     fun resolveChoice(
         box: FaceBox,
@@ -22,8 +24,10 @@ internal enum class CompositionPreset(val label: String, val promptHint: String?
             else -> if ((box.left + box.right) / 2.0 > 0.5) CompositionChoice.RIGHT_THIRD else CompositionChoice.LEFT_THIRD
         }
         SYMMETRY -> CompositionChoice.CENTER
-        TIGHT -> CompositionChoice.TIGHT_TOP
-        HEADROOM -> CompositionChoice.MORE_HEADROOM
+        SCENIC_SPACE -> CompositionChoice.SCENIC_PORTRAIT
+        LOW_ANGLE -> CompositionChoice.LOW_ANGLE_TALL
+        DIAGONAL -> CompositionChoice.DIAGONAL
+        CLOSEUP -> CompositionChoice.TIGHT_TOP
     }
 }
 
@@ -46,7 +50,9 @@ internal enum class CompositionChoice(val wireName: String, val label: String) {
     LOWER_THIRD("lower_third", "低三分显天空"),
     GROUP_BALANCE("group_balance", "合影重心平衡"),
     SCENIC_PORTRAIT("scenic_portrait", "人小景大留白"),
-    LEADING_FRAME("leading_frame", "对称线条聚焦");
+    LEADING_FRAME("leading_frame", "对称线条聚焦"),
+    DIAGONAL("diagonal", "对角线延展"),
+    LOW_ANGLE_TALL("low_angle_tall", "贴底显高仰拍");
 
     companion object {
         fun parse(raw: Any?): CompositionChoice? {
@@ -136,6 +142,18 @@ internal enum class CompositionChoice(val wireName: String, val label: String) {
                     desiredX = clampX(0.50)
                     desiredY = clampY(cy.coerceIn(0.42, 0.58))
                 }
+                DIAGONAL -> {
+                    // Place subject on a golden diagonal anchor so limbs/lines sweep across the opposite corner.
+                    val anchorLeft = cx <= 0.50
+                    desiredX = clampX(if (anchorLeft) 0.35 else 0.65)
+                    desiredY = clampY(if (cy <= 0.50) 0.38 else 0.62)
+                }
+                LOW_ANGLE_TALL -> {
+                    // Anchor subject feet near lower 92% safety line with airy headroom above for tall proportions.
+                    val targetBottom = 0.92
+                    desiredX = clampX(cx.coerceIn(0.38, 0.62))
+                    desiredY = clampY((targetBottom - h / 2.0).coerceAtLeast(0.46))
+                }
             }
 
             // To move subject from (cx, cy) to (desiredX, desiredY), aim camera at 0.5 + (current - desired).
@@ -163,6 +181,14 @@ internal enum class CompositionChoice(val wireName: String, val label: String) {
                 LOWER_THIRD -> Uv(clampX(desired0.x.coerceIn(0.36, 0.64)), clampY(0.66))
                 GROUP_BALANCE -> Uv(clampX(0.50), clampY(desired0.y))
                 SCENIC_PORTRAIT -> Uv(clampX(if (desired0.x <= 0.50) 0.36 else 0.64), clampY(0.64))
+                DIAGONAL -> Uv(
+                    clampX(if (desired0.x <= 0.50) 0.35 else 0.65),
+                    clampY(if (desired0.y <= 0.50) 0.38 else 0.62),
+                )
+                LOW_ANGLE_TALL -> Uv(
+                    clampX(desired0.x.coerceIn(0.38, 0.62)),
+                    clampY((0.92 - h / 2.0).coerceAtLeast(0.46)),
+                )
                 TIGHT_TOP, MORE_HEADROOM -> {
                     val targetTop = desired0.y - captureHeight.coerceIn(0.01, 1.0) / 2.0
                     Uv(clampX(desired0.x.coerceIn(0.34, 0.66)), clampY(targetTop + h / 2.0))

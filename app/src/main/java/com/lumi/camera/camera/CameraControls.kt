@@ -43,16 +43,18 @@ internal enum class CaptureAspectRatio(
     val label: String,
     val portraitRatio: Float,
 ) {
+    FULL("full", "全屏", 9f / 20f),
     RATIO_3_4("3_4", "3:4", 3f / 4f),
     RATIO_1_1("1_1", "1:1", 1f),
     RATIO_9_16("9_16", "9:16", 9f / 16f);
 
     fun cropRectFor(imageWidth: Int, imageHeight: Int): PixelCropRect {
-        if (imageWidth <= 0 || imageHeight <= 0 || this == RATIO_3_4) {
+        if (imageWidth <= 0 || imageHeight <= 0 || this == RATIO_3_4 || this == FULL) {
             return PixelCropRect(0, 0, imageWidth.coerceAtLeast(0), imageHeight.coerceAtLeast(0))
         }
         val landscape = imageWidth > imageHeight
         val targetRatio = when (this) {
+            FULL -> imageWidth.toFloat() / imageHeight.toFloat()
             RATIO_3_4 -> if (landscape) 4f / 3f else 3f / 4f
             RATIO_1_1 -> 1f
             RATIO_9_16 -> if (landscape) 16f / 9f else 9f / 16f
@@ -71,7 +73,7 @@ internal enum class CaptureAspectRatio(
 
     companion object {
         fun fromWire(raw: String?): CaptureAspectRatio =
-            entries.firstOrNull { it.wire == raw } ?: RATIO_3_4
+            entries.firstOrNull { it.wire == raw } ?: FULL
     }
 }
 

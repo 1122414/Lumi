@@ -144,6 +144,16 @@ internal class VisionChat(private val config: ModelConfig, private val deadlineN
             ?: throw ModelFailure(ConnectionResult.FORMAT, "参考图未能解析出拍摄处方，可直接用半透明叠图参考。", rawReply = body.take(1500))
     }
 
+    fun critiquePhoto(photoJpeg: ByteArray): PhotoCritique {
+        remainingMs()
+        val payload = PhotoCritiqueProtocol.request(config.model, photoJpeg, includeReasoningControl = true)
+        val body = postJsonWithReasoningFallback(payload) {
+            PhotoCritiqueProtocol.request(config.model, photoJpeg, includeReasoningControl = false)
+        }
+        return try { PhotoCritiqueProtocol.response(body) } catch (_: Exception) { null }
+            ?: throw ModelFailure(ConnectionResult.FORMAT, "未能解析 AI 点评内容，请稍后重试。", rawReply = body.take(1500))
+    }
+
     private fun postJsonWithReasoningFallback(
         initialPayload: ByteArray,
         retryWithoutReasoning: () -> ByteArray,

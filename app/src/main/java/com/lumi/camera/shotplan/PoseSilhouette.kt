@@ -11,7 +11,7 @@ internal enum class PoseSilhouette(
 ) {
     HALF_BODY_LEFT(
         wireName = "half_left",
-        label = "左三分半身姿态",
+        label = "左三分半身",
         anchorX = 0.36f,
         headTopY = 0.17f,
         heightFraction = 0.68f,
@@ -19,7 +19,7 @@ internal enum class PoseSilhouette(
     ),
     HALF_BODY_RIGHT(
         wireName = "half_right",
-        label = "右三分半身姿态",
+        label = "右三分半身",
         anchorX = 0.64f,
         headTopY = 0.17f,
         heightFraction = 0.68f,
@@ -27,7 +27,7 @@ internal enum class PoseSilhouette(
     ),
     CENTER_PORTRAIT(
         wireName = "center_portrait",
-        label = "居中人像姿态",
+        label = "居中人像",
         anchorX = 0.50f,
         headTopY = 0.16f,
         heightFraction = 0.70f,
@@ -35,7 +35,7 @@ internal enum class PoseSilhouette(
     ),
     FULL_BODY_SCENIC(
         wireName = "full_scenic",
-        label = "人景全身比例",
+        label = "人景全身",
         anchorX = 0.38f,
         headTopY = 0.44f,
         heightFraction = 0.48f,
@@ -43,12 +43,68 @@ internal enum class PoseSilhouette(
     ),
     COUPLE_GROUP(
         wireName = "group",
-        label = "合影肩线平衡",
+        label = "双人/合影",
         anchorX = 0.50f,
         headTopY = 0.22f,
         heightFraction = 0.62f,
         facingRight = true,
         isGroup = true,
+    ),
+    SIDE_GLANCE_LEFT(
+        wireName = "side_left",
+        label = "侧身撩发/看右",
+        anchorX = 0.36f,
+        headTopY = 0.18f,
+        heightFraction = 0.68f,
+        facingRight = true,
+    ),
+    SIDE_GLANCE_RIGHT(
+        wireName = "side_right",
+        label = "侧身迎光/看左",
+        anchorX = 0.64f,
+        headTopY = 0.18f,
+        heightFraction = 0.68f,
+        facingRight = false,
+    ),
+    LEAN_WALL(
+        wireName = "lean_wall",
+        label = "斜靠墙/栏杆",
+        anchorX = 0.42f,
+        headTopY = 0.22f,
+        heightFraction = 0.66f,
+        facingRight = true,
+    ),
+    CASUAL_STAND(
+        wireName = "casual_stand",
+        label = "松弛插兜站姿",
+        anchorX = 0.52f,
+        headTopY = 0.20f,
+        heightFraction = 0.72f,
+        facingRight = true,
+    ),
+    WALK_STRIDE(
+        wireName = "walk_stride",
+        label = "自然走姿抓拍",
+        anchorX = 0.44f,
+        headTopY = 0.22f,
+        heightFraction = 0.70f,
+        facingRight = true,
+    ),
+    SEATED_DIAGONAL(
+        wireName = "seated_diagonal",
+        label = "坐姿对角延伸",
+        anchorX = 0.46f,
+        headTopY = 0.22f,
+        heightFraction = 0.68f,
+        facingRight = true,
+    ),
+    SELFIE_ANGLE(
+        wireName = "selfie_angle",
+        label = "微倾自拍角度",
+        anchorX = 0.50f,
+        headTopY = 0.20f,
+        heightFraction = 0.66f,
+        facingRight = true,
     );
 
     companion object {
@@ -69,7 +125,8 @@ internal enum class PoseSilhouette(
                 CompositionChoice.GROUP_BALANCE -> COUPLE_GROUP
                 CompositionChoice.LEFT_THIRD -> HALF_BODY_LEFT
                 CompositionChoice.RIGHT_THIRD -> HALF_BODY_RIGHT
-                CompositionChoice.SCENIC_PORTRAIT, CompositionChoice.LOWER_THIRD -> FULL_BODY_SCENIC
+                CompositionChoice.SCENIC_PORTRAIT, CompositionChoice.LOWER_THIRD, CompositionChoice.LOW_ANGLE_TALL -> FULL_BODY_SCENIC
+                CompositionChoice.DIAGONAL -> SEATED_DIAGONAL
                 CompositionChoice.CENTER, CompositionChoice.LEADING_FRAME,
                 CompositionChoice.TIGHT_TOP, CompositionChoice.MORE_HEADROOM,
                 CompositionChoice.PULL_IN, CompositionChoice.KEEP, null -> CENTER_PORTRAIT

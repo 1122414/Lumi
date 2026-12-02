@@ -387,7 +387,7 @@ internal class PoseGuidance(private val target: Observation) {
         val smoothDt = lastDisplayNs?.let { nowNs - it } ?: 0L
         val display = when {
             ready -> Uv.CENTER
-            prevRing == null || offscreen || smoothDt !in 1..MAX_SAMPLE_GAP_NS || prevRing.distance(raw) > 0.15 -> raw
+            prevRing == null || offscreen || smoothDt !in 1..MAX_SAMPLE_GAP_NS || prevRing.distance(raw) > 0.45 -> raw
             else -> {
                 val weight = 1.0 - exp(-smoothDt / SMOOTH_TIME_CONSTANT_NS)
                 Uv(prevRing.x + weight * (raw.x - prevRing.x), prevRing.y + weight * (raw.y - prevRing.y))

@@ -83,7 +83,7 @@ class SubjectCandidatesTest {
         // Out-of-bounds candidate id, unknown choice, and unexpected fields must be rejected.
         for (bad in listOf(
             mapOf("candidate" to 9, "choice" to "center", "reason" to "居中"),
-            mapOf("candidate" to 1, "choice" to "diagonal", "reason" to "对角"),
+            mapOf("candidate" to 1, "choice" to "spiral_unknown", "reason" to "未知"),
             mapOf("candidate" to 1, "choice" to "center", "reason" to ""),
             mapOf("candidate" to 1, "choice" to "center", "reason" to "居中", "extra" to 1),
         )) {
