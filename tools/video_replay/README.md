@@ -33,6 +33,7 @@ python3 tools/video_replay/replay.py --case exit --case back --case replace
 | `empty` | 没有人的停车场片段 | 不识别人、不触发快门，记录是否选中了普通物体 |
 | `replace` | 原人离开、新人进入、再次点离线构图 | 旧框不自动跟到新人，重选后出现新框 |
 | `edge`、`dress`、`dark`、`jacket`、`coat` | 边缘人像、不同衣着和离场姿势 | 检查其他片段中是否仍有残框、过期提示或离场误拍 |
+| `right`、`left` | 将 `jacket` 的人物放在右侧，再对同一裁切水平镜像 | 人物自行走出边缘时，不能因为跟踪中心越过画面边缘的 5% 区域就一直保留引导 |
 
 除 `approach` 外，脚本只开启「到位自动快门」并点按构图，不按快门。未达到就绪条件时允许零张，固定的背影正例必须拍到。成片需要新出现在 Pictures/Lumi、已由 MediaStore 发布且能够解码为竖幅 3:4。检测截图与成片分别计数。
 
@@ -42,7 +43,7 @@ python3 tools/video_replay/replay.py --case exit --case back --case replace
 
 每轮目录位于 `app/build/video-replay/results/`。查看 `report.json` 的实例错误、首建议耗时、每张截图的时间、蓝色像素、空景差值、照片名和输入哈希。每个场景保留截图、`detected.json`、`detected.jpg` 和实际成片。比较两个版本时，先核对同名场景 `videoSha256` 一致。任一场景失败会返回非零退出码。构建清理会移除这些本地证据。
 
-片源为 Intel 的 [sample-videos 固定版本](https://github.com/intel-iot-devkit/sample-videos/tree/57978890822836f2b4743852f04f62fc511757e4)，按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 使用。具体文件名及 SHA-256 见 [scenes.py](scenes.py)。视频经截取、静音、裁切或加边、适配相机和转为 24 fps，尾帧延长以免下一位人物闯入。模拟器截图含 Lumi 界面。原视频与成片都不入库。新增场景时要先人工确认入场、离场和空景时刻。
+片源为 Intel 的 [sample-videos 固定版本](https://github.com/intel-iot-devkit/sample-videos/tree/57978890822836f2b4743852f04f62fc511757e4)，按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 使用。具体文件名及 SHA-256 见 [scenes.py](scenes.py)。视频经截取、静音、裁切或加边、适配相机和转为 24 fps，`left` 另做了水平镜像。尾帧延长以免下一位人物闯入。模拟器截图含 Lumi 界面。原视频与成片都不入库。新增场景时要先人工确认入场、离场和空景时刻。
 
 ```sh
 python3 -m unittest discover -s tools/video_replay -v

@@ -36,6 +36,7 @@ class Scene:
 HALL = "face-demographics-walking-and-pause"
 TABLE = "one-by-one-person-detection"
 TABLE_CROP = "crop=324:432:288:0,scale=540:720"
+MARGIN_CROP = "crop=324:432:236:0,scale=540:720"
 SCENES = {
     "exit": Scene(HALL, 7, 17, leaves=True),
     "side": Scene(HALL, 7, 17, "crop=324:432:262:0,scale=540:720", trigger=4.5, leaves=True),
@@ -51,6 +52,8 @@ SCENES = {
     "dark": Scene(TABLE, 30, 16, TABLE_CROP, leaves=True),
     "jacket": Scene(TABLE, 55, 16, TABLE_CROP, leaves=True),
     "coat": Scene(TABLE, 104, 16, TABLE_CROP, leaves=True),
+    "right": Scene(TABLE, 55, 16, MARGIN_CROP, leaves=True),
+    "left": Scene(TABLE, 55, 16, MARGIN_CROP + ",hflip", leaves=True),
 }
 
 

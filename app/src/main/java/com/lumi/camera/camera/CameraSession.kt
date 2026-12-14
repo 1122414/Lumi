@@ -181,6 +181,12 @@ internal fun TrackedShift.supportsPortrait(
     }
 }
 
+// A person can walk past the tracking margin without the camera turning away.
+// The original location projected by camera motion alone can still be in view.
+internal fun subjectExpectedInView(tracked: Uv?, portraitAnchor: Uv?): Boolean =
+    (tracked != null && tracked.x in 0.05..0.95 && tracked.y in 0.05..0.95) ||
+        (portraitAnchor != null && portraitAnchor.x in 0.0..1.0 && portraitAnchor.y in 0.0..1.0)
+
 internal data class Viewfinder(
     val canRemember: Boolean = false,
     val hasTarget: Boolean = false,
@@ -933,8 +939,9 @@ internal class CameraSession(
         val expectedCenter = if (active != null && pose != null && lens != null) {
             active.target.predictedSubjectCenter(pose, lens, latestShift)
         } else null
-        val expectedInView = expectedCenter != null &&
-            expectedCenter.x in 0.05..0.95 && expectedCenter.y in 0.05..0.95
+        val portraitAnchor = if (trackerLostSinceNs != null && active?.target?.outline?.person == true &&
+            pose != null && lens != null) active.target.predictedSubjectCenter(pose, lens, null) else null
+        val expectedInView = subjectExpectedInView(expectedCenter, portraitAnchor)
         val subjectLost = active?.target?.outline != null && expectedInView &&
             trackerLostSinceNs?.let { now - it >= SUBJECT_LOST_NS } == true
         if (subjectLost) {

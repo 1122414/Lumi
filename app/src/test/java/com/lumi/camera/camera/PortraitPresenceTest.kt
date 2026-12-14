@@ -67,6 +67,22 @@ class PortraitPresenceTest {
         assertTrue(shift.supportsPortrait(10, false, false, emptyList(), null))
     }
 
+    @Test fun personWalkingPastEitherMarginCannotDisableLossInAStationaryView() {
+        val anchor = Uv(.617, .449)
+        for (pastEdge in listOf(Uv(.996, .46), Uv(-.01, .46), Uv(.43, .02), Uv(.43, 1.01))) {
+            assertTrue(subjectExpectedInView(pastEdge, anchor))
+        }
+    }
+
+    @Test fun panningAwayStillAllowsDirectionGuidanceAndKeepsTheOriginalObjectMargin() {
+        val offscreen = Uv(1.13, .5)
+        assertFalse(subjectExpectedInView(offscreen, Uv(1.1, .5)))
+        assertFalse(subjectExpectedInView(null, null))
+        assertFalse(subjectExpectedInView(Uv(.96, .5), null))
+        assertTrue(subjectExpectedInView(Uv(.95, .05), null))
+        assertTrue(subjectExpectedInView(Uv.CENTER, offscreen))
+    }
+
     @Test fun staleFutureAndUnmatchedEvidenceCannotResetTheLossTimer() {
         val boundary = shift.timeNs + RotationGuidance.FRESH_NS
         assertTrue(shift.supportsPortrait(boundary, false, false, emptyList(), null))
