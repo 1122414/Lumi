@@ -1359,7 +1359,7 @@ private fun CameraScreen(
                             }
                         }
                     }
-                    hasPortraitContext -> {
+                    hasPortraitContext && !frame.subjectLost -> {
                         PoseCoachPill(
                             group = activePoseGroup,
                             cue = effectivePoseCue,

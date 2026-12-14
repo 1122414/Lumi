@@ -163,9 +163,28 @@ internal fun buildSubjectChoiceChips(
     }
 }
 
+// A nearby face can bridge a turn while the lock is continuous. Only the original
+// identity may resume a lost face lock; a bystander must not revive it.
+internal fun TrackedShift.supportsPortrait(
+    capturedNs: Long,
+    hadFaceLock: Boolean,
+    lost: Boolean,
+    faces: List<FaceBox>,
+    bounds: FaceBox?,
+): Boolean {
+    if (!matched || capturedNs - timeNs !in 0..RotationGuidance.FRESH_NS) return false
+    // A large portrait box can contain more static background than clothing.
+    if (!hadFaceLock) return templateConsistent
+    return !lost && bounds != null && faces.any {
+        (it.left + it.right) / 2 in bounds.left..bounds.right &&
+            (it.top + it.bottom) / 2 in bounds.top..bounds.bottom
+    }
+}
+
 internal data class Viewfinder(
     val canRemember: Boolean = false,
     val hasTarget: Boolean = false,
+    val subjectLost: Boolean = false,
     val ring: Point? = null,
     val ready: Boolean = false,
     val merged: Boolean = false,
@@ -272,6 +291,9 @@ internal class CameraSession(
         var reason: String? = originalReason
         var onFirstRing: (() -> Unit)? = null
         val guidance = PoseGuidance(target.observation)
+        var hadFaceLock = target.backgroundSource.subject?.let {
+            it.id >= 0 || it.id == RememberedComposition.SINGLE_FACE_NO_ID
+        } == true
         private var lastReady = false
         private var lastOffscreen = false
         private var lastOutline = false
@@ -816,7 +838,15 @@ internal class CameraSession(
                 }
             }
         }
+        if (faceTracked) active?.hadFaceLock = true
         val shift = frame.shift
+            ?.let { estimate ->
+                if (faceTracked || activeOutline?.person != true || !estimate.matched) return@let estimate
+                val bounds = if (active.hadFaceLock && obs != null && frame.faces.isNotEmpty())
+                    active.target.liveSubjectBounds(obs.pose, obs.lens, estimate) else null
+                if (estimate.supportsPortrait(frame.capturedNs, active.hadFaceLock, subjectLostNotified, frame.faces, bounds))
+                    estimate else estimate.copy(matched = false)
+            }
         val holdRecentFace = active?.target?.outline?.person == true &&
             latestShift?.faceConfirmed == true &&
             (now - lastFaceTrackedNs) in 0L..450_000_000L
@@ -1045,7 +1075,7 @@ internal class CameraSession(
             LumiTelemetry.recordGuidanceReady()
         }
         lastReadyState = guide.ready
-        val subjectChoices = if (active != null && lastCandidates.size >= 2) {
+        val subjectChoices = if (active != null && !subjectLost && lastCandidates.size >= 2) {
             buildSubjectChoiceChips(lastCandidates, activeCandidateId)
         } else {
             emptyList()
@@ -1053,6 +1083,7 @@ internal class CameraSession(
         onFrame(Viewfinder(
             canRemember = current != null,
             hasTarget = active != null,
+            subjectLost = subjectLost,
             ring = guide.ring?.let(::preview),
             ready = guide.ready,
             merged = guide.ready,

@@ -16,6 +16,7 @@ internal data class TrackedShift(
     val scale: Double = 1.0,
     val faceConfirmed: Boolean = false,
     val directSubjectCenter: Uv? = null,
+    val templateConsistent: Boolean = true,
 )
 
 // Lightweight IMU-assisted 2D translation + apparent-scale tracker (~1-2ms/frame, zero TFLite).
@@ -280,7 +281,37 @@ internal class SubjectTracker private constructor(
         lastLensFy = current.lens.fy
         lastTimeNs = current.timeNs
         wasMatched = true
-        return TrackedShift(lastDx, lastDy, current.lens, current.timeNs, matched = true, scale = lastScale)
+        val consistent = templateConsistent(projected, image, projectedCenter.x + bestDx, projectedCenter.y + bestDy, bestScale)
+        return TrackedShift(lastDx, lastDy, current.lens, current.timeNs, matched = true, scale = lastScale,
+            templateConsistent = consistent)
+    }
+
+    // A wall can match the average colour of clothing. Check spatial contrast once at the
+    // winning location, removing the mean of each channel to tolerate exposure changes.
+    private fun templateConsistent(samples: List<ProjectedSample>, image: SubjectPixels,
+        x: Double, y: Double, scale: Double): Boolean {
+        var covariance = 0.0
+        var energy = 0.0
+        for (channel in 0..16 step 8) {
+            var n = 0
+            var sumA = 0.0
+            var sumB = 0.0
+            for (s in samples) {
+                if (!s.interior) continue
+                val live = image.at(x + s.ox * scale, y + s.oy * scale) ?: continue
+                val a = (s.color shr channel) and 255
+                val b = (live shr channel) and 255
+                n++
+                sumA += a
+                sumB += b
+                covariance += a * b
+                energy += a * a + b * b
+            }
+            if (n < 4) return false
+            covariance -= sumA * sumB / n
+            energy -= (sumA * sumA + sumB * sumB) / n
+        }
+        return energy > 0 && 2 * covariance >= 0.70 * energy
     }
 
     companion object {
