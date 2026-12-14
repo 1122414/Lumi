@@ -49,4 +49,16 @@ python3 tools/video_replay/replay.py --case exit --case back --case replace
 python3 -m unittest discover -s tools/video_replay -v
 ```
 
+## 对照快门和成片时刻
+
+如果成片只剩离场者的一角，用带帧号的 `jacket` 做独立的手动点按对照。默认 15 组回放保持原画面。下面的命令在单独的模拟器中用脚本按三次快门，结果不计入正式回放的相册张数。
+
+```sh
+python3 tools/video_replay/timing.py
+```
+
+可用 `--apk /本地路径/旧离线调试包.apk` 对比旧版本。输出在 `app/build/video-replay/results/timing-*/`。每次保留点按前的 3 张取景截图和对应 JPEG。`report.json` 记录预览帧号、发起点按及返回的时间、成片帧号和相对预览的秒数 `lagFromPreview`。同一输入的两次测试应核对 `videoSha256`。
+
+视频左侧黑白条编码 24 fps 下的帧号，首尾是亮暗参照，中间 9 位从低位到高位排列。对点按前 3 张截图，取「帧号 ÷ 24 减去截图请求时间」的中位数，估计点按时正在显示的画面。正值表示照片里的动作比点按时更晚。该估计包括模拟相机、ADB 和应用链路的影响，不能解释为 JPEG 保存耗时或真机快门延迟。
+
 这套回放覆盖从 CameraX 取帧、端侧分析、取景提示到自动或手动快门和相册发布。它不验证手机镜头对焦、真实曝光、防抖、手持姿态、厂商相机延迟或云端建议。

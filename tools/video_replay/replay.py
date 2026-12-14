@@ -166,6 +166,11 @@ def start_camera(adb) -> float:
     raise TimeoutError("Lumi 没有收到首个可分析的相机帧")
 
 
+def gallery_photos(adb):
+    names = adb("shell", "ls", "-1", GALLERY).decode().splitlines()
+    return {p for p in names if re.fullmatch(r"Lumi_\d+\.jpg", p)}
+
+
 def run_scene(adb, name, video, folder):
     scene = SCENES[name]
     folder.mkdir()
@@ -176,15 +181,11 @@ def run_scene(adb, name, video, folder):
     prepared.replace(video)
     reference = empty_reference(video, scene) if scene.leaves else None
 
-    def photos():
-        names = adb("shell", "ls", "-1", GALLERY).decode().splitlines()
-        return {p for p in names if re.fullmatch(r"Lumi_\d+\.jpg", p)}
-
     def samples():
         names = adb("shell", *RUN_AS, "ls", "-1", SAMPLES).decode().splitlines()
         return {p for p in names if re.fullmatch(r"[0-9a-f_-]+auto_[0-9a-f-]+\.json", p)}
 
-    initial, previous = photos(), samples()
+    initial, previous = gallery_photos(adb), samples()
     start = start_camera(adb)
 
     def at(t):
@@ -212,7 +213,7 @@ def run_scene(adb, name, video, folder):
     for t in (scene.trigger + 1, 9, 10.5):
         screenshot(t)
     at(11.2)
-    early = photos()
+    early = gallery_photos(adb)
     if scene.manual:
         if early != initial:
             raise ValueError("脚本按快门前已有新增照片")
@@ -234,14 +235,14 @@ def run_scene(adb, name, video, folder):
     if name == "replace":
         screenshot(25)
         screenshot(28)
-    late = photos() - early if scene.leaves else set()
+    late = gallery_photos(adb) - early if scene.leaves else set()
     if name == "replace":
         tap(29, 585, 1260)
         screenshot(31)
         screenshot(33)
         new = collect_sample(adb, folder, samples() - current, "reselected")
         reselected = (new.get("selected") or {}).get("person", False)
-    saved = photos() - initial
+    saved = gallery_photos(adb) - initial
     published = adb("shell", "content", "query", "--uri", "content://media/external/images/media",
                     "--projection", "_display_name:is_pending:relative_path").decode().splitlines()
     for filename in saved:
