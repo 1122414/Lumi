@@ -1,0 +1,297 @@
+"""Feed fixed videos through the real Lumi debug APK, CameraX and MediaStore."""
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import tempfile
+import time
+import uuid
+from xml.etree import ElementTree
+
+import cv2
+
+from scenes import SCENES, empty_reference, failures, measure, prepare, sha256
+
+
+ROOT = Path(__file__).resolve().parents[2]
+BUILD = ROOT / "app/build/video-replay"
+SDK = Path(os.getenv("ANDROID_HOME") or os.getenv("ANDROID_SDK_ROOT") or Path.home() / "Library/Android/sdk")
+ABI = "arm64-v8a" if platform.machine() in ("arm64", "aarch64") else "x86_64"
+PACKAGE = "com.lumi.camera"
+GALLERY = "/sdcard/Pictures/Lumi"
+SAMPLES = "files/debug_samples"
+RUN_AS = ("run-as", PACKAGE)
+
+
+def build():
+    env = os.environ.copy()
+    for key in ("LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "GATEWAY_URL", "GATEWAY_MODEL", "GATEWAY_TOKEN"):
+        env[f"LUMI_{key}"] = "offline"
+    jbr = Path("/Applications/Android Studio.app/Contents/jbr/Contents/Home")
+    if jbr.exists():
+        env.setdefault("JAVA_HOME", str(jbr))
+    subprocess.run(["./gradlew", "--offline", "--console=plain", ":app:assembleDebug"], cwd=ROOT, env=env, check=True)
+    return ROOT / f"app/build/outputs/apk/debug/app-{ABI}-debug.apk"
+
+
+@contextmanager
+def emulator(home: Path, video: Path, log: Path, port: int):
+    name = "LumiReplay_" + uuid.uuid4().hex[:12]
+    image = f"system-images/android-36/default/{ABI}/"
+    if not (SDK / image / "system.img").is_file():
+        raise FileNotFoundError(f'缺少系统镜像，请先运行 sdkmanager "system-images;android-36;default;{ABI}"')
+    avd = home / f"{name}.avd"
+    avd.mkdir()
+    (home / f"{name}.ini").write_text(f"avd.ini.encoding=UTF-8\npath={avd}\ntarget=android-36\n")
+    arch = "arm64" if ABI == "arm64-v8a" else ABI
+    (avd / "config.ini").write_text(f"""AvdId={name}
+abi.type={ABI}
+hw.cpu.arch={arch}
+hw.cpu.ncore=4
+hw.ramSize=4096
+hw.gpu.enabled=yes
+hw.lcd.width=720
+hw.lcd.height=1440
+hw.lcd.density=320
+hw.accelerometer=yes
+hw.gyroscope=yes
+hw.sensors.orientation=yes
+hw.sensors.magnetic_field=yes
+hw.camera.back=emulated
+hw.camera.front=emulated
+hw.mainKeys=no
+hw.keyboard=yes
+disk.dataPartition.size=6G
+image.sysdir.1={image}
+tag.id=default
+vm.heapSize=256
+""")
+    adb_path = SDK / "platform-tools/adb"
+    serial = f"emulator-{port}"
+    if re.search(rf"^{serial}\s", subprocess.check_output([adb_path, "devices"], text=True), re.M):
+        raise RuntimeError(f"{serial} 已占用，请用 --port 换一个端口")
+    cmd = [SDK / "emulator/emulator", "@" + name, "-port", str(port), "-no-snapshot",
+           "-no-window", "-no-audio", "-no-boot-anim", "-gpu", "swiftshader",
+           "-camera-back", f"videofile:{video}", "-camera-front", "emulated"]
+    env = dict(os.environ, ANDROID_AVD_HOME=str(home), ANDROID_HOME=str(SDK), ANDROID_SDK_ROOT=str(SDK))
+    with log.open("wb") as output:
+        process = subprocess.Popen(cmd, env=env, stdout=output, stderr=subprocess.STDOUT)
+
+    def adb(*args, data=None):
+        if process.poll() is not None:
+            raise RuntimeError(f"回放模拟器已退出，详见 {log}")
+        return subprocess.check_output([adb_path, "-s", serial, *args], input=data, timeout=45,
+                                       stderr=subprocess.PIPE)
+
+    try:
+        deadline = time.monotonic() + 150
+        while time.monotonic() < deadline:
+            try:
+                if adb("shell", "getprop", "sys.boot_completed").strip() == b"1":
+                    break
+            except subprocess.CalledProcessError:
+                pass
+            time.sleep(1)
+        else:
+            raise TimeoutError(f"模拟器启动超时，详见 {log}")
+        if (adb("shell", "getprop", "ro.boot.qemu").strip() != b"1" or
+                adb("shell", "getprop", "ro.boot.qemu.avd_name").strip() != name.encode()):
+            raise RuntimeError("设备身份不符，未安装或更改应用")
+        yield adb
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+def install(adb, apk: Path):
+    adb("shell", "cmd", "connectivity", "airplane-mode", "enable")
+    adb("shell", "svc", "wifi", "disable")
+    adb("shell", "svc", "data", "disable")
+    if adb("shell", "settings", "get", "global", "airplane_mode_on").strip() != b"1":
+        raise RuntimeError("无法确认飞行模式，停止回放")
+    adb("shell", "input", "keyevent", "KEYCODE_WAKEUP")
+    adb("shell", "wm", "dismiss-keyguard")
+    adb("install", "-g", apk)
+    adb("shell", "mkdir", "-p", GALLERY)
+    adb("shell", *RUN_AS, "mkdir", "-p", "shared_prefs", SAMPLES)
+    # Only this newly created, offline AVD receives synthetic test preferences.
+    prefs = {
+        "privacy": '<int name="accepted_policy_version" value="2"/>',
+        "onboarding": '<boolean name="completed_or_skipped" value="true"/>'
+                      '<boolean name="explicitly_skipped" value="true"/>',
+        "ui": '<boolean name="scheme2_full_default_v1" value="true"/><string name="aspect_ratio">3_4</string>',
+    }
+    for key, xml in prefs.items():
+        adb("shell", "-T", f'run-as {PACKAGE} sh -c "cat > shared_prefs/lumi_{key}_prefs.xml"',
+            data=f"<map>{xml}</map>".encode())
+
+
+def collect_sample(adb, folder, names, stem):
+    if len(names) != 1:
+        raise ValueError(f"需要一条新的实际检测记录，发现 {len(names)} 条")
+    filename = next(iter(names))
+    raw = adb("exec-out", *RUN_AS, "cat", f"{SAMPLES}/{filename}")
+    (folder / f"{stem}.json").write_bytes(raw)
+    sample = json.loads(raw)
+    jpg = filename.removesuffix(".json") + ".jpg"
+    if sample.get("imageFile") != jpg or sample.get("cloudReply"):
+        raise ValueError("没有对应的离线检测截图")
+    path = folder / f"{stem}.jpg"
+    path.write_bytes(adb("exec-out", *RUN_AS, "cat", f"{SAMPLES}/{jpg}"))
+    if cv2.imread(str(path)) is None:
+        raise ValueError("检测截图无法解码")
+    return sample
+
+
+def start_camera(adb) -> float:
+    # Activity startup and the opening of the video camera can differ by seconds on a cold AVD.
+    adb("shell", "am", "start", "-W", "-n", PACKAGE + "/.ui.MainActivity")
+    pid = adb("shell", "pidof", PACKAGE).decode().strip()
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if b"ratio=" in adb("logcat", "-d", "--pid=" + pid, "-s", "LumiZoom:D"):
+            return time.monotonic()
+        time.sleep(.1)
+    raise TimeoutError("Lumi 没有收到首个可分析的相机帧")
+
+
+def run_scene(adb, name, video, folder):
+    scene = SCENES[name]
+    folder.mkdir()
+    adb("shell", "am", "force-stop", PACKAGE)
+    # The camera opens the file again on each camera session. Replace it atomically.
+    prepared = video.with_name("next.mp4")
+    prepare(scene, BUILD / "sources", prepared)
+    prepared.replace(video)
+    reference = empty_reference(video, scene) if scene.leaves else None
+
+    def photos():
+        names = adb("shell", "ls", "-1", GALLERY).decode().splitlines()
+        return {p for p in names if re.fullmatch(r"Lumi_\d+\.jpg", p)}
+
+    def samples():
+        names = adb("shell", *RUN_AS, "ls", "-1", SAMPLES).decode().splitlines()
+        return {p for p in names if re.fullmatch(r"[0-9a-f_-]+auto_[0-9a-f-]+\.json", p)}
+
+    initial, previous = photos(), samples()
+    start = start_camera(adb)
+
+    def at(t):
+        time.sleep(max(0, start + t - time.monotonic()))
+
+    def tap(t, x, y):
+        at(t)
+        adb("shell", "input", "tap", str(x), str(y))
+
+    if not scene.manual:
+        tap(2, 565, 94)
+        tap(2.5, 205, 484)
+    if scene.symmetry:
+        tap(3.5, 265, 1145)
+    tap(scene.trigger, 585, 1260)
+    frames = []
+
+    def screenshot(t):
+        at(t)
+        path = folder / f"{t:04.1f}.png"
+        elapsed = round(time.monotonic() - start, 3)
+        path.write_bytes(adb("exec-out", "screencap", "-p"))
+        frames.append(dict(at=t, elapsed=elapsed, **measure(cv2.imread(str(path)), reference)))
+
+    for t in (scene.trigger + 1, 9, 10.5):
+        screenshot(t)
+    at(11.2)
+    early = photos()
+    if scene.manual:
+        if early != initial:
+            raise ValueError("脚本按快门前已有新增照片")
+        tap(12, 360, 1260)
+    end_text = ""
+    if scene.leaves:
+        for t in (12, 12.5, 13, 13.5, 14, 14.5, 15, 16, 18):
+            screenshot(t)
+        adb("shell", "uiautomator", "dump", "/sdcard/end.xml")
+        xml = adb("exec-out", "cat", "/sdcard/end.xml")
+        end_text = " ".join(node.get("text", "") for node in ElementTree.fromstring(xml).iter("node")
+                            if node.get("text"))
+    else:
+        screenshot(14)
+    adb("shell", "pidof", PACKAGE)
+    current = samples()
+    sample = collect_sample(adb, folder, current - previous, "detected")
+    reselected = None
+    if name == "replace":
+        screenshot(25)
+        screenshot(28)
+    late = photos() - early if scene.leaves else set()
+    if name == "replace":
+        tap(29, 585, 1260)
+        screenshot(31)
+        screenshot(33)
+        new = collect_sample(adb, folder, samples() - current, "reselected")
+        reselected = (new.get("selected") or {}).get("person", False)
+    saved = photos() - initial
+    published = adb("shell", "content", "query", "--uri", "content://media/external/images/media",
+                    "--projection", "_display_name:is_pending:relative_path").decode().splitlines()
+    for filename in saved:
+        if not any(filename in row and "is_pending=0" in row and "Pictures/Lumi" in row for row in published):
+            raise ValueError(f"相册没有发布成片 {filename}")
+        path = folder / filename
+        path.write_bytes(adb("exec-out", "cat", GALLERY + "/" + filename))
+        photo = cv2.imread(str(path))
+        if photo is None or photo.shape[1] * 4 != photo.shape[0] * 3:
+            raise ValueError("相册成片无法解码或不符合竖幅 3:4")
+    adb("shell", "am", "force-stop", PACKAGE)
+    result = dict(videoSha256=sha256(video), subject=(sample.get("selected") or {}).get("name"),
+                  candidates=[c["label"] for c in sample["candidates"]],
+                  personCount=sum(c["person"] for c in sample["candidates"]), firstAdviceMs=sample.get("firstAdviceMs"),
+                  frames=frames, photos=sorted(saved), latePhotos=sorted(late), endText=end_text, reselected=reselected)
+    result["errors"] = failures(name, result)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", choices=SCENES, action="append", help="可重复，默认运行全部场景")
+    parser.add_argument("--port", type=int, default=5584)
+    parser.add_argument("--apk", type=Path, help="已在本地构建的离线 Lumi 调试包，默认重新构建")
+    args = parser.parse_args()
+    if args.port not in range(5554, 5683, 2):
+        parser.error("模拟器端口必须为 5554 到 5682 之间的偶数")
+    cases = list(dict.fromkeys(args.case or SCENES))
+    apk = args.apk.resolve() if args.apk else build()
+    output = BUILD / "results" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    output.mkdir(parents=True)
+    print(f"回放证据 {output}", flush=True)
+    report = {"apkSha256": sha256(apk), "abi": ABI, "scenes": {}}
+    with tempfile.TemporaryDirectory(dir=BUILD) as tmp:
+        video = Path(tmp) / "camera.mp4"
+        prepare(SCENES[cases[0]], BUILD / "sources", video)
+        with emulator(Path(tmp), video, output / "emulator.log", args.port) as adb:
+            install(adb, apk)
+            for name in cases:
+                try:
+                    result = run_scene(adb, name, video, output / name)
+                except (OSError, subprocess.SubprocessError, ValueError, ElementTree.ParseError) as error:
+                    result = {"errors": [str(error)]}
+                report["scenes"][name] = result
+                (output / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
+                status = " / ".join(result["errors"]) or "通过"
+                print(f"{name}  {status}  {result.get('subject')}  {result.get('firstAdviceMs')} ms  "
+                      f"{len(result.get('photos', []))} 张", flush=True)
+    return int(any(item["errors"] for item in report["scenes"].values()))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
