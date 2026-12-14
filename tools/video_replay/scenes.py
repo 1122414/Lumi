@@ -37,6 +37,8 @@ HALL = "face-demographics-walking-and-pause"
 TABLE = "one-by-one-person-detection"
 TABLE_CROP = "crop=324:432:288:0,scale=540:720"
 MARGIN_CROP = "crop=324:432:236:0,scale=540:720"
+WALK_CROP = "crop=324:432:326:0,scale=540:720"
+QUICK_EXIT = ("walk-out", "back-out", "manual-out")
 SCENES = {
     "exit": Scene(HALL, 7, 17, leaves=True),
     "side": Scene(HALL, 7, 17, "crop=324:432:262:0,scale=540:720", trigger=4.5, leaves=True),
@@ -54,6 +56,9 @@ SCENES = {
     "coat": Scene(TABLE, 104, 16, TABLE_CROP, leaves=True),
     "right": Scene(TABLE, 55, 16, MARGIN_CROP, leaves=True),
     "left": Scene(TABLE, 55, 16, MARGIN_CROP + ",hflip", leaves=True),
+    "walk-out": Scene(TABLE, 60.9, 10, WALK_CROP, leaves=True, symmetry=True),
+    "back-out": Scene(TABLE, 10.85, 10, TABLE_CROP, leaves=True, symmetry=True),
+    "manual-out": Scene(TABLE, 60.9, 10, WALK_CROP, leaves=True, symmetry=True, manual=True),
 }
 
 
@@ -100,16 +105,22 @@ def middle(image):
     return cv2.resize(gray, (108, 144), interpolation=cv2.INTER_AREA)[26:104, 9:99]
 
 
-def empty_reference(video: Path, scene: Scene):
+def reference_at(video: Path, seconds: float):
     stream = cv2.VideoCapture(str(video))
     try:
-        stream.set(cv2.CAP_PROP_POS_MSEC, min(scene.duration, 17) * 1000)
+        stream.set(cv2.CAP_PROP_POS_MSEC, seconds * 1000)
         ok, image = stream.read()
         if not ok:
-            raise ValueError("无法读取离场参照帧")
+            raise ValueError("无法读取视频参照帧")
         return middle(image[:, 160:700])
     finally:
         stream.release()
+
+
+def compare_photo(image, standing, empty) -> dict:
+    photo = middle(image)
+    return {"standingError": round(float(np.mean(cv2.absdiff(photo, standing))), 2),
+            "emptyError": round(float(np.mean(cv2.absdiff(photo, empty))), 2)}
 
 
 def center_pose_strokes(preview) -> int:
@@ -187,6 +198,18 @@ def failures(name: str, result: dict) -> list[str]:
                 f["at"] >= 30 and f["outlinePixels"] >= 100 for f in frames):
             errors.append("主动重新构图后未锁定新人")
     shots = len(result["photos"])
-    if shots > 1 or (name in ("approach", "back") and shots != 1) or (name == "empty" and shots):
+    if shots > 1 or ((scene.manual or name == "back") and shots != 1) or (name == "empty" and shots):
         errors.append(f"快门次数异常，实际 {shots} 张")
+    if name in QUICK_EXIT and shots and not scene.manual and not result.get("photoChecks"):
+        errors.append("缺少自动成片对照")
+    if not scene.manual and any(check["standingError"] >= check["emptyError"]
+                                for check in result.get("photoChecks", [])):
+        errors.append("自动成片更接近离场空景")
+    if result.get("captureFailure") or result.get("stagedPhotos"):
+        errors.append("快门保存失败或遗留临时照片")
+    checks = result.get("portraitChecks", [])
+    if scene.manual and checks:
+        errors.append("手动快门误入自动人像检查")
+    if checks and sum(checks) != shots:
+        errors.append("自动人像检查与相册发布张数不符")
     return errors

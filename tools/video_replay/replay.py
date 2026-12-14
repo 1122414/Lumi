@@ -16,7 +16,7 @@ from xml.etree import ElementTree
 
 import cv2
 
-from scenes import SCENES, empty_reference, failures, measure, prepare, sha256
+from scenes import QUICK_EXIT, SCENES, compare_photo, failures, measure, prepare, reference_at, sha256
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -179,7 +179,8 @@ def run_scene(adb, name, video, folder, *, viewfinder_only=False):
     prepared = video.with_name("next.mp4")
     prepare(scene, BUILD / "sources", prepared)
     prepared.replace(video)
-    reference = empty_reference(video, scene) if scene.leaves else None
+    reference = reference_at(video, min(scene.duration, 17)) if scene.leaves else None
+    standing = reference_at(video, scene.trigger) if name in (*QUICK_EXIT, "back", "jacket") else None
 
     def samples():
         names = adb("shell", *RUN_AS, "ls", "-1", SAMPLES).decode().splitlines()
@@ -211,11 +212,21 @@ def run_scene(adb, name, video, folder, *, viewfinder_only=False):
         path.write_bytes(adb("exec-out", "screencap", "-p"))
         frames.append(dict(at=t, elapsed=elapsed, **measure(cv2.imread(str(path)), reference)))
 
-    for t in (scene.trigger + 1, 9, 10.5):
-        screenshot(t)
+    if name in QUICK_EXIT:
+        screenshot(5.9)
+        screenshot(6.4)
+        if scene.manual:
+            if gallery_photos(adb) != initial:
+                raise ValueError("脚本按快门前已有新增照片")
+            tap(6.65, 360, 1260)
+        for t in (6.85, 7.4, 8.1, 8.8, 10.5):
+            screenshot(t)
+    else:
+        for t in (scene.trigger + 1, 9, 10.5):
+            screenshot(t)
     at(11.2)
     early = gallery_photos(adb)
-    if scene.manual:
+    if scene.manual and name not in QUICK_EXIT:
         if early != initial:
             raise ValueError("脚本按快门前已有新增照片")
         tap(12, 360, 1260)
@@ -229,7 +240,7 @@ def run_scene(adb, name, video, folder, *, viewfinder_only=False):
                             if node.get("text"))
     else:
         screenshot(14)
-    adb("shell", "pidof", PACKAGE)
+    pid = adb("shell", "pidof", PACKAGE).decode().strip()
     current = sample = None
     if previous is not None:
         current = samples()
@@ -249,7 +260,8 @@ def run_scene(adb, name, video, folder, *, viewfinder_only=False):
     saved = gallery_photos(adb) - initial
     published = adb("shell", "content", "query", "--uri", "content://media/external/images/media",
                     "--projection", "_display_name:is_pending:relative_path").decode().splitlines()
-    for filename in saved:
+    photo_checks = []
+    for filename in sorted(saved):
         if not any(filename in row and "is_pending=0" in row and "Pictures/Lumi" in row for row in published):
             raise ValueError(f"相册没有发布成片 {filename}")
         path = folder / filename
@@ -257,8 +269,17 @@ def run_scene(adb, name, video, folder, *, viewfinder_only=False):
         photo = cv2.imread(str(path))
         if photo is None or photo.shape[1] * 4 != photo.shape[0] * 3:
             raise ValueError("相册成片无法解码或不符合竖幅 3:4")
+        if standing is not None:
+            photo_checks.append(compare_photo(photo, standing, reference))
+    logs = adb("logcat", "-d", "--pid=" + pid, "-s", "LumiAuto:D", "LumiCamera:W").decode()
+    checks = [v == "true" for v in re.findall(r"portrait accepted=(true|false)", logs)]
+    staged = adb("shell", *RUN_AS, "ls", "-1", "cache").decode().splitlines()
     adb("shell", "am", "force-stop", PACKAGE)
     result = dict(videoSha256=sha256(video), viewfinderOnly=viewfinder_only,
+                  photoChecks=photo_checks, portraitChecks=checks,
+                  stagedPhotos=sum(f.startswith("lumi_auto_") for f in staged),
+                  captureFailure=any(msg in logs for msg in ("Portrait capture failed", "Save failed",
+                                                            "Filtered capture failed", "Unable to start capture")),
                   frames=frames, photos=sorted(saved), latePhotos=sorted(late), endText=end_text, reselected=reselected)
     if sample is not None:
         result.update(subject=(sample.get("selected") or {}).get("name"),

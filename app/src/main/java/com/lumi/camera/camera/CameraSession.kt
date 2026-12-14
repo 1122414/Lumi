@@ -195,6 +195,7 @@ internal fun canResumeFaceLock(anchorId: Int?, visibleIds: List<Int?>, groupIds:
 internal data class Viewfinder(
     val canRemember: Boolean = false,
     val hasTarget: Boolean = false,
+    val portraitGuideId: Long? = null,
     val subjectLost: Boolean = false,
     val ring: Point? = null,
     val ready: Boolean = false,
@@ -302,6 +303,7 @@ internal class CameraSession(
         var reason: String? = originalReason
         var onFirstRing: (() -> Unit)? = null
         val guidance = PoseGuidance(target.observation)
+        val portrait = if (target.outline?.person == true) PortraitStillness() else null
         var hadFaceLock = target.backgroundSource.subject?.let {
             it.id >= 0 || it.id == RememberedComposition.SINGLE_FACE_NO_ID
         } == true
@@ -329,6 +331,7 @@ internal class CameraSession(
     private var lastReadyState = false
     private var selection: Selection? = null
     private var run: Run? = null
+    private var guideSerial = 0L
     private var pendingCandidates: List<SubjectCandidate> = emptyList()
     private var pendingCandidateGeometry: FrameGeometry? = null
     private var lastCandidateFrame: SceneFrame? = null
@@ -876,6 +879,18 @@ internal class CameraSession(
                 trackerLostSinceNs = now
             }
         }
+        active?.portrait?.let { motion ->
+            // A template can still measure movement between identity confirmations.
+            // Only the confirmed lock below can authorize an automatic exposure.
+            val estimate = if (faceTracked) latestShift else frame.shift
+            if (obs != null && frame.pixels != null && estimate?.matched == true &&
+                frame.capturedNs - estimate.timeNs in 0..RotationGuidance.FRESH_NS) {
+                motion.observe(estimate.timeNs,
+                    active.target.liveSubjectBounds(obs.pose, obs.lens, estimate))
+            } else if (subjectLostNotified) {
+                motion.observe(frame.capturedNs, null)
+            }
+        }
         if (active?.target?.stepDirection != null && frame.stepProgress != null) {
             latestStepProgress = frame.stepProgress
         }
@@ -1098,6 +1113,7 @@ internal class CameraSession(
         onFrame(Viewfinder(
             canRemember = current != null,
             hasTarget = active != null,
+            portraitGuideId = if (active?.portrait != null) guideSerial else null,
             subjectLost = subjectLost,
             ring = guide.ring?.let(::preview),
             ready = guide.ready,
@@ -1128,7 +1144,8 @@ internal class CameraSession(
     }
 
     private fun startGuide(target: RememberedComposition, reason: String? = null, subjectName: String? = null,
-        firstRing: (() -> Unit)? = null) {
+        refining: Boolean = false, firstRing: (() -> Unit)? = null) {
+        if (!refining) guideSerial++
         observer?.watchPerson = target.outline?.person == true
         run = Run(target, reason, subjectName).also { it.onFirstRing = firstRing }
         view.removeCallbacks(drawDirection)
@@ -1892,7 +1909,9 @@ internal class CameraSession(
         val safeName = token.config.safeText(reply.name)
         val caption = if (effectiveTarget === baseTarget) token.config.safeText(plan.caption)
             else effectiveTarget.choice?.let { "$safeName·${it.label}" } ?: token.config.safeText(plan.caption)
-        startGuide(effectiveTarget, caption, safeName) { recordDecision("ACCEPTED", times, decided, SystemClock.elapsedRealtimeNanos()) }
+        startGuide(effectiveTarget, caption, safeName, refining = hadOfflineBaseline) {
+            recordDecision("ACCEPTED", times, decided, SystemClock.elapsedRealtimeNanos())
+        }
     }
 
     private fun saveDiagnostic(outcome: String, times: RequestTimes, decided: Long, jpeg: ByteArray?,
@@ -1992,7 +2011,21 @@ internal class CameraSession(
         }, main)
     }
 
-    fun save() {
+    fun automaticShot(portraitGuideId: Long?, feedback: () -> Unit, submitted: () -> Unit): (() -> Unit)? {
+        val guide = run ?: return null
+        if (portraitGuideId != (if (guide.portrait != null) guideSerial else null)) return null
+        fun ready() = !disposed && guide === run && lastReadyState &&
+            (guide.portrait == null || (trackerLostSinceNs == null && guide.portrait.ready(SystemClock.elapsedRealtimeNanos())))
+        if (!ready()) return null
+        return {
+            render()
+            if (ready()) save(feedback, submitted)
+        }
+    }
+
+    fun save() = save(null)
+
+    private fun save(autoFeedback: (() -> Unit)?, submitted: (() -> Unit)? = null) {
         if (zoom.changing) return
         val photo = capture ?: return
         val now = SystemClock.elapsedRealtimeNanos()
@@ -2025,12 +2058,17 @@ internal class CameraSession(
         val activeAspect = aspectRatio
         val frontMirror = lensFacing == CameraSelector.LENS_FACING_FRONT
         val captureRotation = deviceSurfaceRotation
+        val portrait = run?.portrait?.takeIf { autoFeedback != null }?.let {
+            val relativeRotation = (captureRotation - (binding?.rotation ?: 0) + 4) % 4
+            it.reference(now, latest?.pixels, relativeRotation) ?: return
+        }
         photo.targetRotation = captureRotation
         photo.flashMode = if (hasFlashUnit) flashOption.toImageCaptureFlashMode() else ImageCapture.FLASH_MODE_OFF
 
         val shutterStartedMs = SystemClock.elapsedRealtime()
         fun finishSaved(uri: Uri?, filterSaveMs: Long? = null) {
             if (disposed) return
+            autoFeedback?.invoke()
             val shutterElapsedMs = (SystemClock.elapsedRealtime() - shutterStartedMs).coerceAtLeast(0L)
             LumiTelemetry.recordCapture(
                 wasReady = captureReady,
@@ -2089,6 +2127,7 @@ internal class CameraSession(
                 return
             }
             inFlightFilteredCaptures++
+            submitted?.invoke()
             photo.takePicture(main, object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
                     inFlightFilteredCaptures = (inFlightFilteredCaptures - 1).coerceAtLeast(0)
@@ -2099,6 +2138,7 @@ internal class CameraSession(
                     } finally {
                         image.close()
                     }
+                    var rejected = false
                     val accepted = capturePipeline.submit(
                         work = {
                             val filterStartMs = SystemClock.elapsedRealtime()
@@ -2109,6 +2149,9 @@ internal class CameraSession(
                                 mirrorHorizontal = frontMirror,
                                 fallbackRotationDegrees = rotationDeg,
                                 aspectRatio = activeAspect,
+                                acceptFrame = portrait?.let { check ->
+                                    { bitmap -> check.accepts(bitmap).also { rejected = !it } }
+                                },
                             )
                             saved to (SystemClock.elapsedRealtime() - filterStartMs).coerceAtLeast(0L)
                         },
@@ -2117,7 +2160,7 @@ internal class CameraSession(
                             val filterMs = outcome?.second
                             if (savedUri != null) {
                                 finishSaved(savedUri, filterSaveMs = filterMs)
-                            } else if (!disposed) {
+                            } else if (!disposed && !rejected) {
                                 onMessage("保存失败，请检查相册权限和存储空间。")
                             }
                         },
@@ -2152,6 +2195,17 @@ internal class CameraSession(
         }
         val metadata = ImageCapture.Metadata().apply {
             isReversedHorizontal = frontMirror
+        }
+        submitted?.invoke()
+        if (portrait != null) {
+            portrait.captureJpeg(context.applicationContext, photo, metadata, values, main, capturePipeline) { outcome ->
+                outcome.getOrNull()?.let { finishSaved(it) }
+                outcome.exceptionOrNull()?.let {
+                    Log.w("LumiCamera", "Portrait capture failed", it)
+                    if (!disposed) onMessage("保存失败，请检查相册权限和存储空间。")
+                }
+            }
+            return
         }
         val output = ImageCapture.OutputFileOptions.Builder(context.contentResolver,
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)

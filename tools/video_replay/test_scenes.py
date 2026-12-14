@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from replay import collect_sample, gallery_photos
-from scenes import HALL, center_pose_strokes, failures, measure, source
+from scenes import HALL, SCENES, center_pose_strokes, compare_photo, failures, measure, source
 from timing import frame_number, preview_lag
 
 
@@ -122,6 +122,11 @@ class ReplayTest(unittest.TestCase):
         self.assertTrue(failures("pair", pair))
         pair["candidates"] = ["合照", "人物", "人物"]
         self.assertFalse(failures("pair", pair))
+        for viewfinder_only in (False, True):
+            saved = dict(pair, viewfinderOnly=viewfinder_only, photos=["one.jpg"], portraitChecks=[True])
+            self.assertFalse(failures("pair", saved))
+            duplicate = dict(saved, photos=["one.jpg", "two.jpg"], portraitChecks=[True, True])
+            self.assertIn("快门次数异常，实际 2 张", failures("pair", duplicate))
         self.assertTrue(failures("approach", back))
         for frame in back["frames"]:
             frame["auto"] = False
@@ -134,6 +139,44 @@ class ReplayTest(unittest.TestCase):
         self.assertFalse(failures("empty", dict(result, subject=None, candidates=[])))
         self.assertTrue(failures("empty", dict(result, personCount=1)))
         self.assertTrue(failures("empty", dict(result, photos=["unexpected.jpg"])))
+
+    def test_early_auto_photo_must_be_closer_to_standing_than_to_empty(self):
+        standing = np.full((78, 90), 70, np.uint8)
+        empty = np.full_like(standing, 200)
+        def sample(value):
+            image = np.full((960, 720, 3), value, np.uint8)
+            return compare_photo(image, standing, empty)
+
+        for name in ("walk-out", "back-out"):
+            result = clear_exit()
+            self.assertFalse(failures(name, result))
+            result["photos"] = ["early.jpg"]
+            self.assertTrue(failures(name, result))
+            self.assertFalse(failures(name, dict(result, photoChecks=[sample(85)])))
+            self.assertTrue(failures(name, dict(result, photoChecks=[sample(190)])))
+            self.assertTrue(failures(name, dict(result, photoChecks=[sample(135)])))
+
+    def test_deliberate_manual_departure_is_saved_on_same_input_and_skips_auto_check(self):
+        manual = SCENES["manual-out"]
+        auto = SCENES["walk-out"]
+        self.assertEqual((manual.clip, manual.start, manual.duration, manual.crop, manual.symmetry),
+                         (auto.clip, auto.start, auto.duration, auto.crop, auto.symmetry))
+        result = clear_exit()
+        for frame in result["frames"]:
+            frame["auto"] = False
+        self.assertTrue(failures("manual-out", result))
+        result.update(photos=["requested.jpg"], photoChecks=[dict(standingError=60, emptyError=3)])
+        self.assertFalse(failures("manual-out", result))
+        self.assertTrue(failures("manual-out", dict(result, portraitChecks=[True])))
+
+    def test_storage_error_or_leftover_jpeg_is_not_safe_abstention(self):
+        self.assertTrue(failures("walk-out", dict(clear_exit(), captureFailure=True)))
+        self.assertTrue(failures("walk-out", dict(clear_exit(), stagedPhotos=1)))
+        self.assertFalse(failures("walk-out", dict(clear_exit(), portraitChecks=[False])))
+        self.assertTrue(failures("walk-out", dict(clear_exit(), portraitChecks=[True])))
+        saved = dict(clear_exit(), photos=["early.jpg"], photoChecks=[dict(standingError=8, emptyError=50)])
+        self.assertTrue(failures("walk-out", dict(saved, portraitChecks=[False])))
+        self.assertFalse(failures("walk-out", dict(saved, portraitChecks=[False, True])))
 
     def test_rejects_damaged_cache_before_decoding_or_downloading(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch("scenes.subprocess.run") as run:

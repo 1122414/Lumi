@@ -236,7 +236,7 @@ internal class CompositionAnalyzer(
                         observation = observation,
                         box = primaryBox,
                         background = null,
-                        pixels = if (request != null) pixels else null,
+                        pixels = if (request != null || watchPerson) pixels else null,
                         shift = shift,
                         faces = faceBoxes,
                         meanLuma = meanLuma,

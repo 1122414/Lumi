@@ -177,12 +177,15 @@ class MainActivity : ComponentActivity() {
     private var allowed by mutableStateOf(false)
     private var requested by mutableStateOf(false)
     private var session: CameraSession? = null
+    private var albumAction: (() -> Unit)? = null
     internal var hardwareShutterHandler: (() -> Boolean)? = null
     private val permissions = CameraPermissions(this, { granted ->
         allowed = granted
         requested = true
     }, { granted ->
-        if (granted) session?.save() else notifyUser("未获准写入系统相册。请在系统设置中允许存储权限后重试。")
+        val action = albumAction
+        albumAction = null
+        if (granted) action?.invoke() else notifyUser("未获准写入系统相册。请在系统设置中允许存储权限后重试。")
     })
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -233,7 +236,13 @@ class MainActivity : ComponentActivity() {
                                 store,
                                 it,
                                 { session = it },
-                                permissions::requestAlbum,
+                                { action ->
+                                    if (albumAction == null) {
+                                        val owner = session
+                                        albumAction = { if (session === owner) action() }
+                                        permissions.requestAlbum()
+                                    }
+                                },
                                 ::notifyUser,
                             )
                         }
@@ -270,7 +279,7 @@ private fun CameraScreen(
     store: ModelConfigStore,
     initial: ModelConfig,
     onSession: (CameraSession?) -> Unit,
-    onShoot: () -> Unit,
+    onShoot: (() -> Unit) -> Unit,
     onMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -410,7 +419,8 @@ private fun CameraScreen(
     }
     var autoShoot by remember { mutableStateOf(false) }
     var autoShootProgress by remember { mutableFloatStateOf(0f) }
-    var autoShotFired by remember { mutableStateOf(false) }
+    // Two people may take turns moving. Brief readiness drops are still the same portrait.
+    var autoShotFired by remember(frame.portraitGuideId) { mutableStateOf(false) }
     var wasReady by remember { mutableStateOf(false) }
     var wasHorizonLevel by remember { mutableStateOf(false) }
     var shutterFlashJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
@@ -525,7 +535,7 @@ private fun CameraScreen(
             reviewBannerVisible = false
         }
     }
-    fun fireImmediateShutter() {
+    fun shutterFeedback() {
         hostView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         shutterFlashJob?.cancel()
         shutterFlashJob = scope.launch {
@@ -533,7 +543,11 @@ private fun CameraScreen(
             delay(75L)
             shutterFlashAlpha = 0f
         }
-        onShoot()
+    }
+
+    fun fireImmediateShutter() {
+        shutterFeedback()
+        onShoot(session::save)
     }
 
     fun triggerShutter() {
@@ -636,7 +650,7 @@ private fun CameraScreen(
             hostView.performHapticFeedback(code)
         }
         wasReady = frame.ready
-        if (!frame.ready) autoShotFired = false
+        if (!frame.ready && frame.portraitGuideId == null) autoShotFired = false
     }
 
     LaunchedEffect(frame.rollDeg) {
@@ -651,6 +665,7 @@ private fun CameraScreen(
     }
 
     LaunchedEffect(
+        frame.portraitGuideId,
         frame.ready,
         autoShoot,
         autoShotFired,
@@ -667,6 +682,7 @@ private fun CameraScreen(
             autoShootProgress = 0f
             return@LaunchedEffect
         }
+        val portraitGuideId = frame.portraitGuideId
         val totalMs = 450L
         val stepMs = 30L
         var elapsed = 0L
@@ -675,9 +691,14 @@ private fun CameraScreen(
             delay(stepMs)
             elapsed += stepMs
         }
+        fun request() = session.automaticShot(portraitGuideId, ::shutterFeedback) { autoShotFired = true }
+        var shot = request()
+        while (shot == null) {
+            delay(stepMs)
+            shot = request()
+        }
         autoShootProgress = 1f
-        autoShotFired = true
-        fireImmediateShutter()
+        onShoot(shot)
     }
 
     var settled by remember { mutableStateOf(false) }

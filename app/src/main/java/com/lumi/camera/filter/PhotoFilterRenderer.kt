@@ -55,6 +55,7 @@ internal object PhotoFilterRenderer {
         fallbackRotationDegrees: Int = 0,
         aspectRatio: CaptureAspectRatio = CaptureAspectRatio.RATIO_3_4,
         filePrefix: String = "Lumi",
+        acceptFrame: ((Bitmap) -> Boolean)? = null,
     ): Uri? {
         val exifMap = readExifTags(jpegBytes)
         val rawOrientation = exifMap[ExifInterface.TAG_ORIENTATION]?.toIntOrNull()
@@ -113,6 +114,7 @@ internal object PhotoFilterRenderer {
             }
 
             val base = cropped!!
+            if (acceptFrame?.invoke(base) == false) return null
             outputBitmap = try {
                 if (grade.isIdentity) base else renderWithOffscreenGl(base, grade) ?: base
             } catch (t: Throwable) {
