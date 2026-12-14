@@ -3,10 +3,11 @@ import tempfile
 import unittest
 from unittest import mock
 
+import cv2
 import numpy as np
 
-from replay import gallery_photos
-from scenes import HALL, failures, measure, source
+from replay import collect_sample, gallery_photos
+from scenes import HALL, center_pose_strokes, failures, measure, source
 from timing import frame_number, preview_lag
 
 
@@ -18,6 +19,30 @@ def clear_exit():
 
 
 class ReplayTest(unittest.TestCase):
+    def test_center_pose_guide_can_remain_without_blue_or_text(self):
+        preview = np.full((960, 720, 3), 80, np.uint8)
+        self.assertEqual(0, center_pose_strokes(preview))
+        for start in range(0, 360, 18):
+            cv2.ellipse(preview, (360, 258), (66, 85), 0, start, start + 10, (135, 145, 156), 3)
+        result = clear_exit()
+        strokes = center_pose_strokes(preview)
+        self.assertGreater(strokes, 100)
+        result["frames"][-1]["poseStrokes"] = strokes
+        self.assertIn("离场后仍有居中摆姿线稿", failures("exit", result))
+        self.assertTrue(failures("exit", dict(result, viewfinderOnly=True)))
+
+    def test_viewfinder_mode_checks_photos_and_frame_even_without_detector_records(self):
+        result = dict(clear_exit(), viewfinderOnly=True)
+        del result["subject"], result["candidates"]
+        self.assertFalse(failures("exit", result))
+        self.assertTrue(failures("exit", dict(result, latePhotos=["late.jpg"])))
+        self.assertTrue(failures("replace", result))
+        self.assertTrue(failures("back", result))
+        result["frames"][-1]["outlinePixels"] = 1200
+        self.assertTrue(failures("exit", result))
+        with self.assertRaises(ValueError):
+            collect_sample(mock.Mock(), Path("."), set(), "detected")
+
     def test_gallery_comparison_uses_only_lumi_jpegs(self):
         adb = mock.Mock(return_value=b"Lumi_24.jpg\nLumi_24.jpg.tmp\nother.jpg\n../Lumi_9.jpg\n")
         self.assertEqual({"Lumi_24.jpg"}, gallery_photos(adb))

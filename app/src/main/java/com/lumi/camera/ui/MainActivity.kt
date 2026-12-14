@@ -737,7 +737,7 @@ private fun CameraScreen(
         frame.poseSilhouette != null ||
         !frame.referenceGuidance?.poseCue.isNullOrBlank() ||
         activeTray == BottomTray.POSE
-    val displayedPoseSilhouette = if (!showPoseSilhouette) {
+    val displayedPoseSilhouette = if (!showPoseSilhouette || frame.subjectLost) {
         null
     } else if (activeTray == BottomTray.POSE || poseIndex > 0 || manualPoseScene != null) {
         activeCatalogPose.silhouette

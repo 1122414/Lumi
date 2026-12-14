@@ -187,6 +187,11 @@ internal fun subjectExpectedInView(tracked: Uv?, portraitAnchor: Uv?): Boolean =
     (tracked != null && tracked.x in 0.05..0.95 && tracked.y in 0.05..0.95) ||
         (portraitAnchor != null && portraitAnchor.x in 0.0..1.0 && portraitAnchor.y in 0.0..1.0)
 
+// Once lost, a face near the old position is insufficient. Anonymous faces require reselection.
+internal fun canResumeFaceLock(anchorId: Int?, visibleIds: List<Int?>, groupIds: Set<Int> = emptySet()): Boolean =
+    if (anchorId == RememberedComposition.GROUP_FACE_ID) groupIds.size >= 2 && visibleIds.containsAll(groupIds)
+    else anchorId != null && anchorId >= 0 && anchorId in visibleIds
+
 internal data class Viewfinder(
     val canRemember: Boolean = false,
     val hasTarget: Boolean = false,
@@ -792,7 +797,10 @@ internal class CameraSession(
         val obs = frame.observation
         var faceTracked = false
         val activeOutline = active?.target?.outline
-        if (activeOutline?.person == true && obs != null) {
+        val canFollowFace = !subjectLostNotified || canResumeFaceLock(
+            active?.target?.backgroundSource?.subject?.id, frame.trackedFaces.map { it.id },
+        )
+        if (activeOutline?.person == true && obs != null && canFollowFace) {
             val anchorFace = active.target.backgroundSource.subject
             if (anchorFace != null) {
                 val predicted = RotationProjection(active.target.backgroundSource, obs).project(anchorFace.center)

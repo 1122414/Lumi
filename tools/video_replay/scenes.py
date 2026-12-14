@@ -112,6 +112,22 @@ def empty_reference(video: Path, scene: Scene):
         stream.release()
 
 
+def center_pose_strokes(preview) -> int:
+    # The original CENTER_PORTRAIT guide is a pale dashed oval, absent from the UI text.
+    # Count points brighter than both neighbours, not the absolute brightness of the wall.
+    gray = cv2.cvtColor(preview, cv2.COLOR_BGR2GRAY)
+    angle = np.deg2rad(np.arange(360))
+    radius = 720 * .105
+    rx, ry = radius * 1.75 / 2, radius * 2.25 / 2
+
+    def sample(distance):
+        x = (360 + (rx + distance) * np.cos(angle)).astype(int)
+        y = (960 * .18 + ry + (ry + distance) * np.sin(angle)).astype(int)
+        return gray[y, x].astype(np.int16)
+
+    return int(np.count_nonzero(sample(0) - np.maximum(sample(-5), sample(5)) > 16))
+
+
 def measure(image, reference=None) -> dict:
     if image is None or image.shape[:2] != (1440, 720):
         raise ValueError("回放需要 720 × 1440 的模拟器截图")
@@ -122,22 +138,24 @@ def measure(image, reference=None) -> dict:
     result = {"outlinePixels": cv2.countNonZero(blue), "auto": cv2.countNonZero(green) > 150}
     if reference is not None:
         result["emptyError"] = round(float(np.mean(cv2.absdiff(middle(preview), reference))), 2)
+        result["poseStrokes"] = center_pose_strokes(preview)
     return result
 
 
 def failures(name: str, result: dict) -> list[str]:
     scene = SCENES[name]
+    has_sample = not result.get("viewfinderOnly", False)
     errors = []
     frames = result["frames"]
     if not frames or sum(f["auto"] == (not scene.manual) for f in frames) <= len(frames) / 2:
         errors.append("快门模式未生效")
     if any(f["elapsed"] - f["at"] > 0.5 for f in frames):
         errors.append("截图晚于预约时间超过 0.5 秒，需重新回放")
-    if name != "empty" and result["subject"] != scene.label:
+    if has_sample and name != "empty" and result["subject"] != scene.label:
         errors.append(f"主体预期为{scene.label}，实测为{result['subject']}")
-    if name == "pair" and result["candidates"].count("人物") < 2:
+    if has_sample and name == "pair" and result["candidates"].count("人物") < 2:
         errors.append("未同时识别两位合照成员")
-    if name == "empty" and (result["personCount"] or result["subject"] in ("人物", "合照")):
+    if has_sample and name == "empty" and (result["personCount"] or result["subject"] in ("人物", "合照")):
         errors.append("空停车场误检人物")
     visible = [f for f in frames if f["at"] <= 11 and f["outlinePixels"] >= 100]
     if name != "empty":
@@ -152,6 +170,8 @@ def failures(name: str, result: dict) -> list[str]:
             errors.append("无法确认画面从有人变为空景，请检查视频时序和裁切")
         if any(f["outlinePixels"] >= 100 for f in late):
             errors.append("离场后仍有蓝框")
+        if any(f.get("poseStrokes", 0) >= 100 for f in late):
+            errors.append("离场后仍有居中摆姿线稿")
         if "未检测到主体" not in result["endText"] or any(
                 cue in result["endText"] for cue in ("主角", "换↻")):
             errors.append("离场后未提示丢失或仍有旧的主体提示")
@@ -163,7 +183,8 @@ def failures(name: str, result: dict) -> list[str]:
             errors.append("未确认新人入场")
         if any(f["outlinePixels"] >= 100 for f in newcomer):
             errors.append("旧人物框自动转移到新人")
-        if not result["reselected"] or not any(f["at"] >= 30 and f["outlinePixels"] >= 100 for f in frames):
+        if (has_sample and not result["reselected"]) or not any(
+                f["at"] >= 30 and f["outlinePixels"] >= 100 for f in frames):
             errors.append("主动重新构图后未锁定新人")
     shots = len(result["photos"])
     if shots > 1 or (name in ("approach", "back") and shots != 1) or (name == "empty" and shots):

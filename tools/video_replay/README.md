@@ -12,9 +12,17 @@ python3 tools/video_replay/replay.py
 python3 tools/video_replay/replay.py --case exit --case back --case replace
 ```
 
+没有调试采样器的版本（如 0.2.0）可显式选择只读取景和相册。用同一段走廊视频检查在场有框、离场清框和相册变化。
+
+```sh
+python3 tools/video_replay/replay.py --viewfinder-only --case exit
+```
+
+这种模式在结果中标注 `viewfinderOnly`，不验证内部候选类型、合照人数、重选身份和首条建议时间。仍会核对自动快门开关、取景截图、离场提示及相册。画面中出现框不能单独证明已经选中人物。旧版本有时将背影选作物体，不能当作人像通过。默认模式不会在缺少记录时自行降级。
+
 ## 运行条件和隔离
 
-- 使用具备 `DebugSampleStore`、`LumiZoom` 首帧日志和离线构图按钮的 Lumi 调试包。当前工作区为 0.3.0。旧版缺少采样时会报错，不能把无记录当成没拍照。
+- 使用具备 `LumiZoom` 首帧日志和离线构图按钮的 Lumi 调试包。默认模式还需要 `DebugSampleStore`，在当前 0.3.0 工作区验证。
 - 使用 Python 3.11+、项目四边比对工具已有的 OpenCV 和 NumPy、带 libx264 的 FFmpeg、curl。Android SDK 需要 platform-tools、Emulator 和 API 36 default 镜像。Gradle 使用本机离线缓存。
 - 在 Apple Silicon 上验证了 Android Emulator 37.1.11、`system-images;android-36;default;arm64-v8a`。缺少镜像时使用 `sdkmanager "system-images;android-36;default;arm64-v8a"`。SDK 路径按 `ANDROID_HOME`、`ANDROID_SDK_ROOT`、macOS 默认位置查找。其他架构及模拟器版本需重新核对可见画幅和控件位置。
 - 默认选 5584 端口。端口占用时会退出，可用 `--port 5582` 另选空闲端口。建议一次只跑一个模拟器，避免抢占图形资源或共用的模拟网络服务随另一台设备退出。
@@ -38,6 +46,8 @@ python3 tools/video_replay/replay.py --case exit --case back --case replace
 除 `approach` 外，脚本只开启「到位自动快门」并点按构图，不按快门。未达到就绪条件时允许零张，固定的背影正例必须拍到。成片需要新出现在 Pictures/Lumi、已由 MediaStore 发布且能够解码为竖幅 3:4。检测截图与成片分别计数。
 
 时间以应用收到首个可分析帧为起点。脚本先用有人的画面检查蓝框，再对照同一视频中已知的空景帧。离场用例要求第 16、18 秒的中央区域灰度平均绝对差不大于 8，且在场帧的差值曾大于 12。取景区内接近蓝框色 `#46A9FF` 的像素达到 100 即视为仍有框，同时检查 UI 文本和第 11.2 秒以后的新增成片。换人场景在再次主动选人前结束误拍观察。这些阈值仅用于这组已标注片段。脚本检查的是离散采样点，不能据此断言每个视频帧的行为。
+
+居中摆姿线稿是浅色虚线，UI 文本和蓝色像素都看不到。脚本按 720 × 960 预览里原版 `CENTER_PORTRAIT` 的头部椭圆取样 360 次，比较线上与内外各 5 像素处的灰度。比两侧均亮超过 16 的点数记作 `poseStrokes`，两个空景时刻中任一次达到 100 即报错。此检查只针对固定居中模板，不能覆盖所有随脸移动的线稿。
 
 ## 证据和素材
 

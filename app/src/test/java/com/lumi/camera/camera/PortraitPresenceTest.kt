@@ -5,6 +5,7 @@ import com.lumi.camera.guidance.Observation
 import com.lumi.camera.guidance.Pose
 import com.lumi.camera.guidance.RotationGuidance
 import com.lumi.camera.guidance.Uv
+import com.lumi.camera.shotplan.RememberedComposition
 import com.lumi.camera.shotplan.SelectedSubject
 import com.lumi.camera.vision.FaceBox
 import com.lumi.camera.vision.SubjectOutline
@@ -65,6 +66,17 @@ class PortraitPresenceTest {
         assertFalse(shift.supportsPortrait(10, true, false, emptyList(), null))
         assertFalse(shift.supportsPortrait(10, true, false, listOf(FaceBox(.0, .3, .1, .4)), edge))
         assertTrue(shift.supportsPortrait(10, false, false, emptyList(), null))
+    }
+
+    @Test fun aLostFaceCannotBeResumedByAnAnonymousOrDifferentPerson() {
+        assertFalse(canResumeFaceLock(null, listOf(9)))
+        assertFalse(canResumeFaceLock(RememberedComposition.SINGLE_FACE_NO_ID, listOf(null)))
+        assertFalse(canResumeFaceLock(7, listOf(9)))
+        assertTrue(canResumeFaceLock(7, listOf(9, 7)))
+        val group = RememberedComposition.GROUP_FACE_ID
+        assertFalse(canResumeFaceLock(group, listOf(7, 9)))
+        assertFalse(canResumeFaceLock(group, listOf(7, 9), setOf(7, 8)))
+        assertTrue(canResumeFaceLock(group, listOf(8, 7, 9), setOf(7, 8)))
     }
 
     @Test fun personWalkingPastEitherMarginCannotDisableLossInAStationaryView() {

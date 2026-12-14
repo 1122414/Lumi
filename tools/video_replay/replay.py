@@ -171,7 +171,7 @@ def gallery_photos(adb):
     return {p for p in names if re.fullmatch(r"Lumi_\d+\.jpg", p)}
 
 
-def run_scene(adb, name, video, folder):
+def run_scene(adb, name, video, folder, *, viewfinder_only=False):
     scene = SCENES[name]
     folder.mkdir()
     adb("shell", "am", "force-stop", PACKAGE)
@@ -185,7 +185,8 @@ def run_scene(adb, name, video, folder):
         names = adb("shell", *RUN_AS, "ls", "-1", SAMPLES).decode().splitlines()
         return {p for p in names if re.fullmatch(r"[0-9a-f_-]+auto_[0-9a-f-]+\.json", p)}
 
-    initial, previous = gallery_photos(adb), samples()
+    initial = gallery_photos(adb)
+    previous = None if viewfinder_only else samples()
     start = start_camera(adb)
 
     def at(t):
@@ -229,8 +230,10 @@ def run_scene(adb, name, video, folder):
     else:
         screenshot(14)
     adb("shell", "pidof", PACKAGE)
-    current = samples()
-    sample = collect_sample(adb, folder, current - previous, "detected")
+    current = sample = None
+    if previous is not None:
+        current = samples()
+        sample = collect_sample(adb, folder, current - previous, "detected")
     reselected = None
     if name == "replace":
         screenshot(25)
@@ -240,8 +243,9 @@ def run_scene(adb, name, video, folder):
         tap(29, 585, 1260)
         screenshot(31)
         screenshot(33)
-        new = collect_sample(adb, folder, samples() - current, "reselected")
-        reselected = (new.get("selected") or {}).get("person", False)
+        if current is not None:
+            new = collect_sample(adb, folder, samples() - current, "reselected")
+            reselected = (new.get("selected") or {}).get("person", False)
     saved = gallery_photos(adb) - initial
     published = adb("shell", "content", "query", "--uri", "content://media/external/images/media",
                     "--projection", "_display_name:is_pending:relative_path").decode().splitlines()
@@ -254,10 +258,13 @@ def run_scene(adb, name, video, folder):
         if photo is None or photo.shape[1] * 4 != photo.shape[0] * 3:
             raise ValueError("相册成片无法解码或不符合竖幅 3:4")
     adb("shell", "am", "force-stop", PACKAGE)
-    result = dict(videoSha256=sha256(video), subject=(sample.get("selected") or {}).get("name"),
-                  candidates=[c["label"] for c in sample["candidates"]],
-                  personCount=sum(c["person"] for c in sample["candidates"]), firstAdviceMs=sample.get("firstAdviceMs"),
+    result = dict(videoSha256=sha256(video), viewfinderOnly=viewfinder_only,
                   frames=frames, photos=sorted(saved), latePhotos=sorted(late), endText=end_text, reselected=reselected)
+    if sample is not None:
+        result.update(subject=(sample.get("selected") or {}).get("name"),
+                      candidates=[c["label"] for c in sample["candidates"]],
+                      personCount=sum(c["person"] for c in sample["candidates"]),
+                      firstAdviceMs=sample.get("firstAdviceMs"))
     result["errors"] = failures(name, result)
     return result
 
@@ -267,6 +274,7 @@ def main():
     parser.add_argument("--case", choices=SCENES, action="append", help="可重复，默认运行全部场景")
     parser.add_argument("--port", type=int, default=5584)
     parser.add_argument("--apk", type=Path, help="已在本地构建的离线 Lumi 调试包，默认重新构建")
+    parser.add_argument("--viewfinder-only", action="store_true", help="仅核对取景和相册，跳过内部检测记录")
     args = parser.parse_args()
     if args.port not in range(5554, 5683, 2):
         parser.error("模拟器端口必须为 5554 到 5682 之间的偶数")
@@ -283,14 +291,15 @@ def main():
             install(adb, apk)
             for name in cases:
                 try:
-                    result = run_scene(adb, name, video, output / name)
+                    result = run_scene(adb, name, video, output / name, viewfinder_only=args.viewfinder_only)
                 except (OSError, subprocess.SubprocessError, ValueError, ElementTree.ParseError) as error:
                     result = {"errors": [str(error)]}
                 report["scenes"][name] = result
                 (output / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False))
                 status = " / ".join(result["errors"]) or "通过"
-                print(f"{name}  {status}  {result.get('subject')}  {result.get('firstAdviceMs')} ms  "
-                      f"{len(result.get('photos', []))} 张", flush=True)
+                detail = "仅取景与相册" if args.viewfinder_only else (
+                    f"{result.get('subject')}  {result.get('firstAdviceMs')} ms")
+                print(f"{name}  {status}  {detail}  {len(result.get('photos', []))} 张", flush=True)
     return int(any(item["errors"] for item in report["scenes"].values()))
 
 
