@@ -51,6 +51,18 @@ class PhotoshootTest(unittest.TestCase):
             self.assertTrue(failures(dict(scene, **changes)))
         self.assertEqual([], failures(dict(scene, auto=False, mode="manual", photos=[{}])))
 
+    def test_slow_screen_capture_or_missed_slot_requires_a_repeat(self):
+        scene = dict(mode="smart", auto=True, photos=[], sampleCount=1, fail=False, staged=0)
+
+        def check(start, done):
+            return failures(dict(scene, screens=[dict(scheduled=6.6, at=start, done=done)]))
+
+        self.assertEqual([], check(6.61, 7.02))
+        self.assertTrue(check(6.61, 14.32))
+        self.assertTrue(check(14.32, 14.5))
+        self.assertEqual([], failures(dict(scene, screens=[dict(at=6.6, done=7.0)])))
+        self.assertEqual([], check(7.3, 7.5))  # a deliberate long press can straddle a slot
+
     def test_jpeg_must_be_decodable_and_published_outside_pending_storage(self):
         name = "Lumi_123456.jpg"
         jpeg = cv2.imencode(".jpg", np.full((160, 120, 3), 100, np.uint8))[1].tobytes()

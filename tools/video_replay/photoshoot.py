@@ -161,7 +161,7 @@ def play(adb, port, movie, folder, case, entry):
             image = cv2.imdecode(np.frombuffer(png, dtype=np.uint8), cv2.IMREAD_COLOR)
             file = f"{at:05.2f}.png"
             (folder / file).write_bytes(png)
-            screens.append(dict(file=file, at=begin, done=stamp(), **measure(image)))
+            screens.append(dict(file=file, scheduled=at, at=begin, done=stamp(), **measure(image)))
             if manual and at == 6.6:
                 if replay.gallery_photos(adb) != gallery:
                     raise ValueError("手动点按前已有新照片")
@@ -199,6 +199,11 @@ def play(adb, port, movie, folder, case, entry):
 def failures(result):
     errors = []
     manual = result["mode"].startswith("manual")
+    # Leave room for an intentional 680 ms long press, but don't compare
+    # a stalled capture with a different pose or with the gray tail.
+    if any(s["at"] - s.get("scheduled", s["at"]) > 1 or s["done"] - s["at"] > 1.5
+           for s in result.get("screens", [])):
+        errors.append("取景截图错过采样时段，请单独重跑该场景")
     if result["auto"] == manual:
         errors.append("自动快门开关与操作不符")
     if result["fail"] or result["staged"]:
