@@ -102,6 +102,13 @@ def published_photos(adb, names, clock, folder):
     return photos
 
 
+def capture_checks(logs):
+    return {
+        "checks": [v == "true" for v in re.findall(r"portrait accepted=(true|false)\b", logs)],
+        "colorChecks": [v == "true" for v in re.findall(r"color variation=(true|false)\b", logs)],
+    }
+
+
 def play(adb, port, movie, folder, case, entry, *, release=False):
     path, key, mode, end = case
     folder.mkdir()
@@ -202,15 +209,15 @@ def play(adb, port, movie, folder, case, entry, *, release=False):
             for l in events if "LumiGuidance" in l]
     result = dict(key=key, mode=mode, sourceSha256=entry.get("sourceSha256"), videoSha256=sha256(movie),
                 action=actions, lead=LEAD, end=round(end, 3), clock=clock, screens=screens, guide=hits,
-                ready=any(h["ready"] for h in hits), checks=[v == "true" for v in re.findall(
-                    r"portrait accepted=(true|false)", logs)], staged=sum(s.startswith("lumi_auto_") for s in staged),
+                ready=any(h["ready"] for h in hits), **capture_checks(logs),
+                staged=sum(s.startswith("lumi_auto_") for s in staged),
                 fail="failed" in logs.lower(), sampleCount=len(after - before),
                 subject=((sample or {}).get("selected") or {}).get("name"), advice=(sample or {}).get("firstAdviceMs"),
                 photos=photos, endText=end_text, auto=sum(x["auto"] for x in screens) > len(screens) / 2)
     if release:
         warnings = release_replay.vision_warnings(logs)
         result.update(release=True, similarity=similarity, sampleCount=None, staged=None,
-                      ready=None, checks=None, guide=None, visionWarnings=warnings,
+                      ready=None, checks=None, colorChecks=None, guide=None, visionWarnings=warnings,
                       fail=any("failed" in line.lower() and not any(w in line for w in warnings)
                                for line in logs.splitlines()))
     return result
@@ -234,6 +241,9 @@ def failures(result):
         errors.append("自动快门保存了整张纯色的照片，请检查成片")
     if True in (result.get("checks") or []) and not result["photos"]:
         errors.append("人像校验通过但相册中没有对应照片")
+    color_checks = result.get("colorChecks")
+    if color_checks and (manual or any(color_checks) != bool(result["photos"])):
+        errors.append("自动物体成片校验与快门操作或相册结果不符")
     if result.get("visionWarnings"):
         errors.append("视觉组件异常，请复核 events.log")
     if not result.get("release") and not result["sampleCount"]:

@@ -6,7 +6,7 @@ from unittest import mock
 import cv2
 import numpy as np
 
-from photoshoot import failures, published_photos, read_case, timeline
+from photoshoot import capture_checks, failures, published_photos, read_case, timeline
 import release_replay
 import replay
 from scenes import sha256
@@ -74,6 +74,19 @@ class PhotoshootTest(unittest.TestCase):
         self.assertTrue(failures(dict(report, photos=[])))
         self.assertEqual([], failures(dict(report, photos=[], checks=[False])))
         self.assertEqual([], failures(dict(report, photos=[dict(uniform=False)], checks=[False, True])))
+
+    def test_object_checks_stay_separate_from_portraits_and_manual_shots(self):
+        logs = "D LumiAuto: color variation=false\nD LumiAuto: color variation=true\n"
+        self.assertEqual(dict(checks=[], colorChecks=[False, True]), capture_checks(logs))
+        self.assertEqual(dict(checks=[True], colorChecks=[]), capture_checks("portrait accepted=true"))
+        result = dict(mode="smart", auto=True, sampleCount=1, fail=False, staged=0,
+                      photos=[dict(uniform=False)], **capture_checks(logs))
+        self.assertEqual([], failures(result))
+        self.assertTrue(failures(dict(result, photos=[])))
+        self.assertTrue(failures(dict(result, colorChecks=[False])))
+        self.assertEqual([], failures(dict(result, colorChecks=[False], photos=[])))
+        self.assertTrue(failures(dict(result, mode="manual", auto=False)))
+        self.assertEqual([], failures(dict(result, mode="manual", auto=False, colorChecks=[])))
 
     def test_release_flags_visual_fallback_even_when_a_photo_was_saved(self):
         scene = dict(mode="smart", auto=True, photos=[dict(uniform=False)], release=True, sampleCount=None,
