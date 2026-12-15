@@ -96,7 +96,8 @@ def published_photos(adb, names, clock, folder):
             raise ValueError(f"相册没有已发布的成片 {name}")
         # Filename time is submission, not the exposure time of the saved image.
         photos.append(dict(file=name, at=round(int(name[5:-4]) / 1000 - clock, 3),
-                           shape=list(image.shape[:2]), sha256=sha256(path)))
+                           shape=list(image.shape[:2]), sha256=sha256(path),
+                           uniform=bool(np.all(image == image[0, 0]))))
     return photos
 
 
@@ -210,6 +211,10 @@ def failures(result):
         errors.append("拍摄报错或存在未清理的成片")
     if len(result["photos"]) > 1 or (manual and not result["photos"]):
         errors.append("请复核相册照片数")
+    if not manual and any(p.get("uniform") for p in result["photos"]):
+        errors.append("自动快门保存了整张纯色的照片，请检查成片")
+    if True in result.get("checks", []) and not result["photos"]:
+        errors.append("人像校验通过但相册中没有对应照片")
     if not result["sampleCount"]:
         errors.append("未取得检测记录，请复核录屏和调试包")
     return errors

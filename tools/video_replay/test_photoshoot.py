@@ -63,6 +63,15 @@ class PhotoshootTest(unittest.TestCase):
         self.assertEqual([], failures(dict(scene, screens=[dict(at=6.6, done=7.0)])))
         self.assertEqual([], check(7.3, 7.5))  # a deliberate long press can straddle a slot
 
+    def test_an_empty_exposure_cannot_pass_by_being_published_and_accepted(self):
+        report = dict(mode="smart", auto=True, sampleCount=1, fail=False, staged=0,
+                      photos=[dict(uniform=True)], checks=[True])
+        self.assertTrue(failures(report))
+        self.assertEqual([], failures(dict(report, mode="manual", auto=False, checks=[])))
+        self.assertTrue(failures(dict(report, photos=[])))
+        self.assertEqual([], failures(dict(report, photos=[], checks=[False])))
+        self.assertEqual([], failures(dict(report, photos=[dict(uniform=False)], checks=[False, True])))
+
     def test_jpeg_must_be_decodable_and_published_outside_pending_storage(self):
         name = "Lumi_123456.jpg"
         jpeg = cv2.imencode(".jpg", np.full((160, 120, 3), 100, np.uint8))[1].tobytes()
@@ -76,7 +85,13 @@ class PhotoshootTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 published_photos(adb, [name], 120, self.folder)
         row = f"{name}, is_pending=0, relative_path=Pictures/Lumi/"
-        self.assertEqual(3.456, published_photos(adb, [name], 120, self.folder)[0]["at"])
+        photo = published_photos(adb, [name], 120, self.folder)[0]
+        self.assertEqual(3.456, photo["at"])
+        self.assertTrue(photo["uniform"])
+        image = np.full((160, 120, 3), 100, np.uint8)
+        image[35:95, 52:84] = (40, 120, 85)
+        jpeg = cv2.imencode(".jpg", image)[1].tobytes()
+        self.assertFalse(published_photos(adb, [name], 120, self.folder)[0]["uniform"])
         jpeg = b"not a photo"
         with self.assertRaises(ValueError):
             published_photos(adb, [name], 120, self.folder)
