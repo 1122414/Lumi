@@ -29,6 +29,28 @@ python3 tools/video_replay/replay.py --viewfinder-only --case exit
 - 每次生成不同的 AVD 名称，核对模拟器属性和名称后才安装、操作。仅在这台空白设备中预设已完成引导、3:4 画幅和测试权限。后摄使用 [Emulator 的 videofile 参数](https://developer.android.com/studio/run/emulator-commandline)，前摄为模拟图案。不会调用电脑摄像头、连接实体手机或读取原有相册。
 - 默认构建临时覆盖模型和网关环境变量，不修改本地配置。应用启动前开启飞行模式并关闭 Wi-Fi 和移动网络。可用 `--apk /本地路径/旧离线调试包.apk` 对同一批素材作版本对照，只使用可信的离线调试包。
 
+## 跟踪本地实拍片
+
+[photoshoot.py](photoshoot.py) 复用上面的隔离设备和离线调试包。它记录从打开相机到相册发布的全程录屏、点按时间、首选与重选样本、分时截图、快门日志和成片。支持任意有权使用的本地片段，脚本不请求视频站点。以下示例把 10 秒原片适配到这台模拟器的 3:4 可见区，首帧停 4 秒以打开控件，末尾追加灰画面，二者均不算实拍。
+
+```sh
+mkdir -p app/build/shoots/inputs
+ffmpeg -n -i /本地路径/原片.mp4 -an -vf 'trim=duration=10,setpts=PTS-STARTPTS,scale=540:720:force_original_aspect_ratio=decrease,pad=540:720:(ow-iw)/2:(oh-ih)/2:color=gray,setsar=1,pad=1280:720:160:0,fps=24,tpad=start_duration=4:start_mode=clone:stop_duration=16:stop_mode=add:color=gray' -c:v libx264 -crf 17 -pix_fmt yuv420p app/build/shoots/inputs/portrait.mp4
+python3 - <<'PY'
+import hashlib, json
+from pathlib import Path
+root = Path("app/build/shoots")
+digest = hashlib.sha256((root / "inputs/portrait.mp4").read_bytes()).hexdigest()
+entry = dict(videoSha256=digest, seconds=10, point=[.5, .38], again=[9, .56, .42])
+(root / "manifest.json").write_text(json.dumps({"portrait"+mode:entry for mode in ("", "+select", "+manual", "+refocus", "+retarget")}))
+PY
+python3 tools/video_replay/photoshoot.py app/build/shoots/manifest.json
+```
+
+清单的 `seconds` 为原速内容秒数（5 至 120），`point` 是首选人物在可见取景器内的归一化坐标。`again` 依次为再次操作的时刻和坐标，计时起点为首次可分析的相机帧。默认点击离线构图，`+select` 长按指定主角，`+refocus`、`+retarget` 分别在指定时刻短按对焦、长按重选。`+manual`、`+manualselect` 关闭自动拍摄，在第 7 秒点快门。可用 `--case portrait --case portrait+manual` 限定场景，`--apk` 指定另一个离线调试包，`--output` 指定尚不存在的目录。
+
+对比版本时复用同一份清单和输入，另查每次检测截图里主体的实际位置。报告中 `ready` 只汇总限频日志，`photos[].at` 由文件名估算提交时间，均不能证明曝光时刻。未出片可能是未对齐、没有同时确认所有人、已成像后被拦截等，需结合 `events.log`、`screen.mp4` 和相册原图复核。空景尾段只检查清框，不代替人物自然离场。脚本校验的是操作与证据完整性，自动快门零张本身不判错。
+
 ## 场景与判据
 
 | 场景 | 画面和操作 | 关键检查 |

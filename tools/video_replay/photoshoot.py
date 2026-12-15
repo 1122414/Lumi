@@ -1,0 +1,252 @@
+"""Replay local, calibrated portrait clips through Lumi and keep each full camera session."""
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime
+import json
+import math
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from xml.etree import ElementTree
+
+import cv2
+import numpy as np
+
+import replay
+from scenes import measure, sha256
+
+
+LEAD = 4
+MODES = ("smart", "select", "manual", "manualselect", "refocus", "retarget")
+
+
+def read_case(folder, name, entry):
+    """Only local, hash-checked camera inputs; no URLs, paths or shell fragments from the manifest."""
+    key, _, mode = name.partition("+")
+    mode = mode or "smart"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", key) or mode not in MODES:
+        raise ValueError(f"无效场景或操作 {name}")
+    path = folder / f"{key}.mp4"
+    if path.is_symlink() or sha256(path) != entry["videoSha256"]:
+        raise ValueError(f"输入视频校验失败 {name}")
+    seconds = float(entry["seconds"])
+    if not 5 <= seconds <= 120:
+        raise ValueError(f"片长须在 5 到 120 秒内 {name}")
+    if mode in ("refocus", "retarget"):
+        at, x, y = entry["again"]
+        if not 7.5 <= at <= LEAD + seconds - 1:
+            raise ValueError(f"重选时刻超出画面范围 {name}")
+    elif mode.endswith("select"):
+        x, y = entry["point"]
+    else:
+        x, y = .5, .5
+    if not (0 < x < 1 and 0 < y < 1):
+        raise ValueError(f"选人坐标须落在取景器内 {name}")
+    return path, key, mode, LEAD + seconds
+
+
+def timeline(end):
+    return [5.7, 6.6] + [i / 2 for i in range(16, int((end - .15) * 2), 3)] + [
+        round(end + .5, 3), round(end + 2.35, 3),
+    ]
+
+
+@contextmanager
+def recording(port, adb, end, folder):
+    remote = "/sdcard/lumi-shoot.mp4"
+    cmd = [replay.SDK / "platform-tools/adb", "-s", f"emulator-{port}", "shell", "screenrecord",
+           "--time-limit", str(math.ceil(end + 5)), "--bit-rate", "3500000", "--size", "720x1440", remote]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            yield
+            out, err = proc.communicate(timeout=15)
+            if proc.returncode:
+                raise RuntimeError((out + err).decode(errors="replace")[:300])
+            video = folder / "screen.mp4"
+            video.write_bytes(adb("exec-out", "cat", remote))
+            cap = cv2.VideoCapture(str(video))
+            try:
+                duration = cap.get(cv2.CAP_PROP_FRAME_COUNT) / max(.01, cap.get(cv2.CAP_PROP_FPS))
+                if not cap.read()[0] or duration < end:
+                    raise ValueError(f"录屏不完整 {video}")
+            finally:
+                cap.release()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def published_photos(adb, names, clock, folder):
+    if not names:
+        return []
+    rows = adb("shell", "content", "query", "--uri", "content://media/external/images/media",
+               "--projection", "_display_name:is_pending:relative_path").decode().splitlines()
+    photos = []
+    for name in sorted(names):
+        path = folder / name
+        path.write_bytes(adb("exec-out", "cat", replay.GALLERY + "/" + name))
+        image = cv2.imread(str(path))
+        if image is None or image.shape[1] * 4 != image.shape[0] * 3:
+            raise ValueError(f"无效的 3:4 成片 {name}")
+        if not any(name in row and "is_pending=0" in row and "Pictures/Lumi" in row for row in rows):
+            raise ValueError(f"相册没有已发布的成片 {name}")
+        # Filename time is submission, not the exposure time of the saved image.
+        photos.append(dict(file=name, at=round(int(name[5:-4]) / 1000 - clock, 3),
+                           shape=list(image.shape[:2]), sha256=sha256(path)))
+    return photos
+
+
+def play(adb, port, movie, folder, case, entry):
+    path, key, mode, end = case
+    folder.mkdir()
+    adb("shell", "am", "force-stop", replay.PACKAGE)
+    # Always copy to a separate inode, also for consecutive controls on the same clip.
+    incoming = movie.with_name("next.mp4")
+    shutil.copyfile(path, incoming)
+    incoming.replace(movie)
+    if sha256(movie) != entry["videoSha256"]:
+        raise ValueError(f"输入视频在准备期间发生变化 {key}")
+
+    def samples():
+        names = adb("shell", *replay.RUN_AS, "ls", "-1", replay.SAMPLES).decode().splitlines()
+        return {n for n in names if re.fullmatch(r"[\w-]+_auto_[\w-]+\.json", n)}
+
+    before, gallery = samples(), replay.gallery_photos(adb)
+    actions, screens = [], []
+    manual = mode.startswith("manual")
+
+    def stamp():
+        return round(time.monotonic() - start, 3)
+
+    def wait(at):
+        time.sleep(max(0, start + at - time.monotonic()))
+
+    def action(at, event, x, y, hold=False):
+        wait(at)
+        x, y = str(round(x)), str(round(y))
+        begin = stamp()
+        if hold:
+            adb("shell", "input", "swipe", x, y, x, y, "680")
+        else:
+            adb("shell", "input", "tap", x, y)
+        actions.append(dict(event=event, at=begin, done=stamp(), x=int(x), y=int(y)))
+
+    with recording(port, adb, end, folder):
+        start = replay.start_camera(adb)
+        pid = adb("shell", "pidof", replay.PACKAGE).decode().strip()
+        clock = int(adb("shell", "date", "+%s%3N").strip()) / 1000 - stamp()
+        if not manual:
+            action(2, "menu", 565, 94)
+            action(2.5, "auto", 205, 484)
+        if mode.endswith("select"):
+            x, y = entry["point"]
+            action(4.35, "select", 720 * x, 144 + 960 * y, True)
+        else:
+            action(4.85, "compose", 585, 1260)
+        second = entry["again"] if mode in ("retarget", "refocus") else None
+        initial = None
+        for at in timeline(end):
+            if second and second[0] <= at:
+                initial = samples()
+                when, x, y = second
+                action(when, mode, 720 * x, 144 + 960 * y, mode == "retarget")
+                second = None
+            wait(at)
+            begin = stamp()
+            png = adb("exec-out", "screencap", "-p")
+            image = cv2.imdecode(np.frombuffer(png, dtype=np.uint8), cv2.IMREAD_COLOR)
+            file = f"{at:05.2f}.png"
+            (folder / file).write_bytes(png)
+            screens.append(dict(file=file, at=begin, done=stamp(), **measure(image)))
+            if manual and at == 6.6:
+                if replay.gallery_photos(adb) != gallery:
+                    raise ValueError("手动点按前已有新照片")
+                action(7, "manual", 360, 1260)
+        after = samples()
+        first = initial if initial is not None else after
+        sample = None
+        for names, stem in ((first - before, "detected"), (after - first, "reselected")):
+            if names:
+                data = replay.collect_sample(adb, folder, names, stem)
+                if stem == "detected":
+                    sample = data
+        logs = adb("logcat", "-d", "--pid=" + pid, "-v", "epoch", "-s",
+                   "LumiZoom:D", "LumiAuto:D", "LumiGuidance:D", "LumiCamera:W").decode()
+        events = [l for l in logs.splitlines() if re.search(r"\sLumi(Zoom|Auto|Camera|Guidance)\s*:", l)]
+        (folder / "events.log").write_text("\n".join(events))
+        adb("shell", "uiautomator", "dump", "/sdcard/shoot-end.xml")
+        tree = ElementTree.fromstring(adb("exec-out", "cat", "/sdcard/shoot-end.xml"))
+        end_text = " ".join(n.get("text") for n in tree.iter("node") if n.get("text"))
+    photos = published_photos(adb, replay.gallery_photos(adb) - gallery, clock, folder)
+    staged = adb("shell", *replay.RUN_AS, "ls", "-1", "cache").decode().splitlines()
+    adb("shell", "am", "force-stop", replay.PACKAGE)
+    # Guidance transitions are throttled in the app. Missing log entries do not prove absence.
+    hits = [dict(at=round(float(l.split()[0]) - clock, 3), ready="ready=true" in l, outline="outline=true" in l)
+            for l in events if "LumiGuidance" in l]
+    return dict(key=key, mode=mode, sourceSha256=entry.get("sourceSha256"), videoSha256=sha256(movie),
+                action=actions, lead=LEAD, end=round(end, 3), clock=clock, screens=screens, guide=hits,
+                ready=any(h["ready"] for h in hits), checks=[v == "true" for v in re.findall(
+                    r"portrait accepted=(true|false)", logs)], staged=sum(s.startswith("lumi_auto_") for s in staged),
+                fail="failed" in logs.lower(), sampleCount=len(after - before),
+                subject=((sample or {}).get("selected") or {}).get("name"), advice=(sample or {}).get("firstAdviceMs"),
+                photos=photos, endText=end_text, auto=sum(x["auto"] for x in screens) > len(screens) / 2)
+
+
+def failures(result):
+    errors = []
+    manual = result["mode"].startswith("manual")
+    if result["auto"] == manual:
+        errors.append("自动快门开关与操作不符")
+    if result["fail"] or result["staged"]:
+        errors.append("拍摄报错或存在未清理的成片")
+    if len(result["photos"]) > 1 or (manual and not result["photos"]):
+        errors.append("请复核相册照片数")
+    if not result["sampleCount"]:
+        errors.append("未取得检测记录，请复核录屏和调试包")
+    return errors
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path, help="本地输入清单，视频位于同目录的 inputs 下")
+    parser.add_argument("--case", action="append", help="清单中的场景，可重复")
+    parser.add_argument("--port", type=int, default=5584)
+    parser.add_argument("--apk", type=Path, help="离线调试包，默认重新编译")
+    parser.add_argument("--output", type=Path, help="新建的证据目录，不覆盖旧结果")
+    args = parser.parse_args()
+    if args.port not in range(5554, 5683, 2):
+        parser.error("模拟器端口必须为 5554 到 5682 之间的偶数")
+    manifest = json.loads(args.manifest.read_text())
+    names = list(dict.fromkeys(args.case or manifest))
+    if not names or any(n not in manifest for n in names):
+        parser.error("请指定清单中存在的场景")
+    cases = {n: read_case(args.manifest.parent / "inputs", n, manifest[n]) for n in names}
+    apk = args.apk.resolve() if args.apk else replay.build()
+    output = args.output or replay.BUILD / "shoots" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    output.mkdir(parents=True, exist_ok=False)
+    print(f"回放证据 {output}", flush=True)
+    report = dict(apkSha256=sha256(apk), manifestSha256=sha256(args.manifest), abi=replay.ABI, scenes={})
+    with tempfile.TemporaryDirectory(dir=output.resolve()) as tmp:
+        movie = Path(tmp) / "camera.mp4"
+        shutil.copyfile(cases[names[0]][0], movie)
+        with replay.emulator(Path(tmp), movie, output / "emulator.log", args.port) as adb:
+            replay.install(adb, apk)
+            for name in names:
+                try:
+                    item = play(adb, args.port, movie, output / name, cases[name], manifest[name])
+                    item["errors"] = failures(item)
+                except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, ElementTree.ParseError) as err:
+                    item = dict(errors=[str(err)])
+                report["scenes"][name] = item
+                (output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
+                print(name, item.get("subject"), item.get("advice"), len(item.get("photos", [])),
+                      item.get("checks"), item["errors"], flush=True)
+    return int(any(item["errors"] for item in report["scenes"].values()))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
