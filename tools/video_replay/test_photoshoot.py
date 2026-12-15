@@ -1,11 +1,14 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import cv2
 import numpy as np
 
 from photoshoot import failures, published_photos, read_case, timeline
+import release_replay
+import replay
 from scenes import sha256
 
 
@@ -71,6 +74,45 @@ class PhotoshootTest(unittest.TestCase):
         self.assertTrue(failures(dict(report, photos=[])))
         self.assertEqual([], failures(dict(report, photos=[], checks=[False])))
         self.assertEqual([], failures(dict(report, photos=[dict(uniform=False)], checks=[False, True])))
+
+    def test_release_flags_visual_fallback_even_when_a_photo_was_saved(self):
+        scene = dict(mode="smart", auto=True, photos=[dict(uniform=False)], release=True, sampleCount=None,
+                     staged=None, checks=None, fail=False)
+        for warning in ("MediaPipe ObjectDetector unavailable; falling back to ML Kit",
+                        "MediaPipe PoseLandmarker unavailable", "Subject segmenter unavailable",
+                        "Subject segmentation failed; falling back gracefully",
+                        "IllegalStateException: no caller found on the stack for: B2.d"):
+            self.assertTrue(failures(dict(scene, visionWarnings=release_replay.vision_warnings(warning))))
+        self.assertEqual([], failures(dict(scene, visionWarnings=[])))
+        self.assertTrue(failures(dict(scene, release=False)))
+        self.assertTrue(failures(dict(scene, photos=[dict(uniform=True)])))
+
+    def test_release_install_keeps_offline_check_without_run_as(self):
+        adb = mock.Mock(return_value=b"0")
+        with self.assertRaises(RuntimeError):
+            replay.install(adb, self.path, debug=False)
+        self.assertFalse(any(call.args[0] == "install" for call in adb.call_args_list))
+        adb.return_value = b"1"
+        replay.install(adb, self.path, debug=False)
+        adb.assert_any_call("install", "-g", self.path)
+        self.assertFalse(any("run-as" in str(call) for call in adb.call_args_list))
+
+    def test_release_preview_skips_blank_and_wrong_frames(self):
+        rng = np.random.default_rng(7)
+        frame = np.zeros((720, 1280, 3), np.uint8)
+        frame[:, 160:700] = cv2.resize(rng.integers(0, 255, (96, 72, 3), dtype=np.uint8), (540, 720))
+        screen = np.zeros((1440, 720, 3), np.uint8)
+        blank = cv2.imencode(".png", screen)[1].tobytes()
+        screen[144:1104] = cv2.resize(frame[:, 160:700], (720, 960))
+        match = cv2.imencode(".png", screen)[1].tobytes()
+        wrong = cv2.imencode(".png", 255 - screen)[1].tobytes()
+        adb = mock.Mock(side_effect=[b"Status: ok", blank, wrong, match])
+        with mock.patch("release_replay.cv2.VideoCapture") as capture:
+            capture.return_value.read.return_value = True, frame
+            _, similarity = release_replay.start_camera(adb, self.path, self.folder)
+        self.assertGreater(similarity, .98)
+        self.assertEqual(match, (self.folder / "first.png").read_bytes())
+        capture.return_value.release.assert_called_once()
 
     def test_jpeg_must_be_decodable_and_published_outside_pending_storage(self):
         name = "Lumi_123456.jpg"

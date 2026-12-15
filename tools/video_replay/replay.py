@@ -114,7 +114,7 @@ vm.heapSize=256
                 process.wait()
 
 
-def install(adb, apk: Path):
+def install(adb, apk: Path, *, debug=True):
     adb("shell", "cmd", "connectivity", "airplane-mode", "enable")
     adb("shell", "svc", "wifi", "disable")
     adb("shell", "svc", "data", "disable")
@@ -124,6 +124,8 @@ def install(adb, apk: Path):
     adb("shell", "wm", "dismiss-keyguard")
     adb("install", "-g", apk)
     adb("shell", "mkdir", "-p", GALLERY)
+    if not debug:
+        return
     adb("shell", *RUN_AS, "mkdir", "-p", "shared_prefs", SAMPLES)
     # Only this newly created, offline AVD receives synthetic test preferences.
     prefs = {

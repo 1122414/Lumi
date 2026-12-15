@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 
 import replay
+import release_replay
 from scenes import measure, sha256
 
 
@@ -101,7 +102,7 @@ def published_photos(adb, names, clock, folder):
     return photos
 
 
-def play(adb, port, movie, folder, case, entry):
+def play(adb, port, movie, folder, case, entry, *, release=False):
     path, key, mode, end = case
     folder.mkdir()
     adb("shell", "am", "force-stop", replay.PACKAGE)
@@ -113,6 +114,8 @@ def play(adb, port, movie, folder, case, entry):
         raise ValueError(f"输入视频在准备期间发生变化 {key}")
 
     def samples():
+        if release:
+            return set()
         names = adb("shell", *replay.RUN_AS, "ls", "-1", replay.SAMPLES).decode().splitlines()
         return {n for n in names if re.fullmatch(r"[\w-]+_auto_[\w-]+\.json", n)}
 
@@ -136,8 +139,11 @@ def play(adb, port, movie, folder, case, entry):
             adb("shell", "input", "tap", x, y)
         actions.append(dict(event=event, at=begin, done=stamp(), x=int(x), y=int(y)))
 
-    with recording(port, adb, end, folder):
-        start = replay.start_camera(adb)
+    with recording(port, adb, end + (2 if release else 0), folder):
+        if release:
+            start, similarity = release_replay.start_camera(adb, movie, folder)
+        else:
+            start = replay.start_camera(adb)
         pid = adb("shell", "pidof", replay.PACKAGE).decode().strip()
         clock = int(adb("shell", "date", "+%s%3N").strip()) / 1000 - stamp()
         if not manual:
@@ -181,20 +187,33 @@ def play(adb, port, movie, folder, case, entry):
         (folder / "events.log").write_text("\n".join(events))
         adb("shell", "uiautomator", "dump", "/sdcard/shoot-end.xml")
         tree = ElementTree.fromstring(adb("exec-out", "cat", "/sdcard/shoot-end.xml"))
+        if release and not any(n.get("package") == replay.PACKAGE and "3:4" in
+                               (n.get("text"), n.get("content-desc")) for n in tree.iter("node")):
+            raise ValueError("回放结束时未确认 3:4 取景器")
         end_text = " ".join(n.get("text") for n in tree.iter("node") if n.get("text"))
-    photos = published_photos(adb, replay.gallery_photos(adb) - gallery, clock, folder)
-    staged = adb("shell", *replay.RUN_AS, "ls", "-1", "cache").decode().splitlines()
+    latest = replay.gallery_photos(adb)
+    if not gallery <= latest:
+        raise ValueError("回放期间已有相册照片丢失")
+    photos = published_photos(adb, latest - gallery, clock, folder)
+    staged = [] if release else adb("shell", *replay.RUN_AS, "ls", "-1", "cache").decode().splitlines()
     adb("shell", "am", "force-stop", replay.PACKAGE)
     # Guidance transitions are throttled in the app. Missing log entries do not prove absence.
     hits = [dict(at=round(float(l.split()[0]) - clock, 3), ready="ready=true" in l, outline="outline=true" in l)
             for l in events if "LumiGuidance" in l]
-    return dict(key=key, mode=mode, sourceSha256=entry.get("sourceSha256"), videoSha256=sha256(movie),
+    result = dict(key=key, mode=mode, sourceSha256=entry.get("sourceSha256"), videoSha256=sha256(movie),
                 action=actions, lead=LEAD, end=round(end, 3), clock=clock, screens=screens, guide=hits,
                 ready=any(h["ready"] for h in hits), checks=[v == "true" for v in re.findall(
                     r"portrait accepted=(true|false)", logs)], staged=sum(s.startswith("lumi_auto_") for s in staged),
                 fail="failed" in logs.lower(), sampleCount=len(after - before),
                 subject=((sample or {}).get("selected") or {}).get("name"), advice=(sample or {}).get("firstAdviceMs"),
                 photos=photos, endText=end_text, auto=sum(x["auto"] for x in screens) > len(screens) / 2)
+    if release:
+        warnings = release_replay.vision_warnings(logs)
+        result.update(release=True, similarity=similarity, sampleCount=None, staged=None,
+                      ready=None, checks=None, guide=None, visionWarnings=warnings,
+                      fail=any("failed" in line.lower() and not any(w in line for w in warnings)
+                               for line in logs.splitlines()))
+    return result
 
 
 def failures(result):
@@ -213,9 +232,11 @@ def failures(result):
         errors.append("请复核相册照片数")
     if not manual and any(p.get("uniform") for p in result["photos"]):
         errors.append("自动快门保存了整张纯色的照片，请检查成片")
-    if True in result.get("checks", []) and not result["photos"]:
+    if True in (result.get("checks") or []) and not result["photos"]:
         errors.append("人像校验通过但相册中没有对应照片")
-    if not result["sampleCount"]:
+    if result.get("visionWarnings"):
+        errors.append("视觉组件异常，请复核 events.log")
+    if not result.get("release") and not result["sampleCount"]:
         errors.append("未取得检测记录，请复核录屏和调试包")
     return errors
 
@@ -225,9 +246,12 @@ def main():
     parser.add_argument("manifest", type=Path, help="本地输入清单，视频位于同目录的 inputs 下")
     parser.add_argument("--case", action="append", help="清单中的场景，可重复")
     parser.add_argument("--port", type=int, default=5584)
-    parser.add_argument("--apk", type=Path, help="离线调试包，默认重新编译")
+    parser.add_argument("--apk", type=Path, help="本地安装包，默认重新编译离线调试包")
+    parser.add_argument("--release", action="store_true", help="通过正式包界面操作，须指定 --apk")
     parser.add_argument("--output", type=Path, help="新建的证据目录，不覆盖旧结果")
     args = parser.parse_args()
+    if args.release and not args.apk:
+        parser.error("--release 需要本地 --apk")
     if args.port not in range(5554, 5683, 2):
         parser.error("模拟器端口必须为 5554 到 5682 之间的偶数")
     manifest = json.loads(args.manifest.read_text())
@@ -244,10 +268,13 @@ def main():
         movie = Path(tmp) / "camera.mp4"
         shutil.copyfile(cases[names[0]][0], movie)
         with replay.emulator(Path(tmp), movie, output / "emulator.log", args.port) as adb:
-            replay.install(adb, apk)
+            replay.install(adb, apk, debug=not args.release)
+            if args.release:
+                release_replay.prepare(adb)
+            options = {"release": True} if args.release else {}
             for name in names:
                 try:
-                    item = play(adb, args.port, movie, output / name, cases[name], manifest[name])
+                    item = play(adb, args.port, movie, output / name, cases[name], manifest[name], **options)
                     item["errors"] = failures(item)
                 except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, ElementTree.ParseError) as err:
                     item = dict(errors=[str(err)])

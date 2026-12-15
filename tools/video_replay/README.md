@@ -55,6 +55,19 @@ python3 tools/video_replay/photoshoot.py app/build/shoots/manifest.json
 
 每张截图记录预约时刻 `scheduled`、实际请求时刻 `at` 和返回时刻 `done`。脚本给长按操作预留时间，请求比预约晚超过 1 秒，或单次截屏耗时超过 1.5 秒时，保留原始证据并报错。用同一输入和 `--case` 在新目录补跑，避免把卡顿时的错位画面计成离场或漏拍。连续启动隔离设备时，可用 `--port 5586` 等空闲偶数端口避开上一台设备的退出过程。
 
+### 复核压缩后的正式包
+
+对支持 0.3 取景界面的本地正式包，使用同一份清单和对应 ABI 的 APK。
+
+```sh
+python3 tools/video_replay/photoshoot.py app/build/shoots/manifest.json \
+  --release --apk app/build/outputs/apk/release/app-arm64-v8a-release.apk
+```
+
+脚本仍然只在新建的离线模拟器上运行。它通过可见的首次使用界面进入 3:4 取景，在中部画面与输入首帧的灰度相关系数超过 0.8 时开始计时，并保存 `first.png`。请用有细节的画面开头。纯色或错位首帧会停止该次比较。正式包与调试包的起点判据不同，不能用两者的时间差推算快门延迟。
+
+正式包无须 `run-as`。私有检测样本、临时照片、就绪状态和人像校验不可见，相应字段记为 `null`。通过录屏、截图、系统相册和限于当前进程的 `events.log` 交叉检查。`visionWarnings` 命中 MediaPipe 初始化或日志调用栈故障会保留报告并返回非零状态。即使程序仍能拍照也要排查。没有告警时仍须核对实际选人和照片。
+
 ## 场景与判据
 
 | 场景 | 画面和操作 | 关键检查 |
