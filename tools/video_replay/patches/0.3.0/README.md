@@ -70,3 +70,15 @@ git apply --reverse --check "$patches/director.patch"
 验收时区分拍摄者操作、模特动作和相册结果。用 `KeepPortraitTest` 检查正脸居中和转脸留白，用 `CompatibilityAndGuidanceTest` 检查转镜头、挪步、调焦段、稳住的互斥提示及按所选人数摆姿，用 `CaptureReadinessTest` 检查倒计时和真正允许拍照的时刻。切换方向的文字保留时间上限为 240 毫秒，进入稳定区时立即停止提示转动。原身份、新鲜度和成片复核仍执行。
 
 2026-12-17 签名测试包为 0.3.0（92）arm64-v8a，SHA-256 为 `97c578c687f07e8eb165d75e8a2a780bfb66fa43612e0bf9f92ce1db279a0b16`。与 F 同签名，六项模型配置留空。独立模拟器离线回放 `street` 在 6.60 秒截图已提示自动拍，得到 1 张人物 JPEG，15.03 秒空景无人框，无第二张。关闭自动快门的 `park+manual` 按键得到 1 张人物 JPEG。两段均无视觉组件警告。截图和文件名不能提供曝光时间。PKX110 上通过覆盖安装后读回的包与上述哈希一致，保留了首次安装时间，未在该手机上采集人像。
+
+## H 版第一步 · 判断边缘干扰是否真的能移出画面
+
+从 G 版副本继续，应用 `edge-trim.patch`。增量仅涉及 4 个文件，应用后 182 个文件的汇总为 `4b5ec2f2ef36d44007e9d562a165daa9d334147db188fbd01d7b981e3fef2654`。
+
+```sh
+git apply --check --whitespace=error "$patches/edge-trim.patch" &&
+git apply --whitespace=error "$patches/edge-trim.patch" &&
+git apply --reverse --check "$patches/edge-trim.patch"
+```
+
+`PhaseBCompositionTest` 的新对照在 G 版测到右侧亮斑仍选 KEEP，合影仅因纹理多就提示侧移。H 版在人像中不再凭整幅纹理要求换机位。它仅为中间区域的正脸单人预测左右三分的可见范围，保护主体、头脚和明确的视线，避免只裁掉边缘人脸的一部分。较大亮斑需能移出至少 80% 的亮点样本。两边都有干扰或旋转后出现未知区域时，不能声称新背景一定干净。已用四个方向的受控像素、手选三分、合影及人景样本验证。
