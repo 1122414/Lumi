@@ -18,6 +18,15 @@
 -dontwarn org.tensorflow.**
 -dontwarn com.google.auto.value.**
 
+# MediaPipe Graph initializes a Flogger logger by inspecting the caller's stack.
+# Inlining the finder into the logger skips the required stack frame on Android.
+-keepclassmembers,allowobfuscation class com.google.common.flogger.FluentLogger {
+    public static com.google.common.flogger.FluentLogger forEnclosingClass();
+}
+-keepclassmembers,allowobfuscation class com.google.common.flogger.backend.system.StackBasedCallerFinder {
+    public java.lang.String findLoggingClass(java.lang.Class);
+}
+
 # Keep ML Kit Face Detection, Object Detection, VisionKit JNI, ODML & Dynamite reflection
 -keep class com.google.mlkit.** { *; }
 -keep class com.google.android.gms.vision.** { *; }
