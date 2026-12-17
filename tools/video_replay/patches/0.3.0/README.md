@@ -40,3 +40,17 @@ git apply --check --reverse "$bundle" &&
 ```
 
 2026-12-17 在独立副本上正向应用并通过反向检查。核对了 189 个构建输入，均与实测工作区一致。458 项单测全部通过，调试版与正式版构建成功，lint 共 0 个错误和 47 个警告。
+
+## G 版第一步 · 前景主角与合照
+
+在上述 F 版副本上按顺序应用增量。已经包含这些修改的工作区不要重复应用。先在仓库根目录设置 `patches="$PWD/tools/video_replay/patches/0.3.0"`，然后进入 F 版副本执行。
+
+```sh
+git apply --check --whitespace=error "$patches/foreground.patch" &&
+git apply --whitespace=error "$patches/foreground.patch" &&
+git apply --reverse --check "$patches/foreground.patch"
+```
+
+这一步涉及 7 个文件。按上文方法计算源码与混淆配置汇总应为 `a85aa28dfdebfa1ed1eee60a64e492627f8d92424a4e1bf82447c162682d3c2b`。本地已核对 182 个文件并通过 461 项单测。
+
+只在可比较的人脸或人体面积有明显断层时优先取前景。近处多人共用一个取景范围，仍保留整组合照选项。手动改选优先于推断，模型不能用另一编号或自由画框覆盖已确定的主角。见 `RecognitionAccuracyTest` 新增的背影、前排两人、远处行人和重选用例。面积差无法判断相近距离的陌生人，也可能分开前后站位差异很大的合影，需保留用户选择。

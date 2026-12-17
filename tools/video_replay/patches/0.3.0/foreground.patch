@@ -1,0 +1,280 @@
+diff --git a/app/src/main/java/com/lumi/camera/camera/CameraSession.kt b/app/src/main/java/com/lumi/camera/camera/CameraSession.kt
+--- a/app/src/main/java/com/lumi/camera/camera/CameraSession.kt
++++ b/app/src/main/java/com/lumi/camera/camera/CameraSession.kt
+@@ -172,7 +172,9 @@
+     if (candidates.size < 2) return emptyList()
+     val counts = candidates.groupingBy { it.displayLabel }.eachCount()
+     return candidates.map { c ->
+-        val display = if ((counts[c.displayLabel] ?: 0) > 1) {
++        val display = if (c.isGroup && (counts[c.displayLabel] ?: 0) > 1) {
++            "${c.members.size}人合照"
++        } else if ((counts[c.displayLabel] ?: 0) > 1) {
+             val side = when {
+                 c.seed.x < 0.38 -> "左"
+                 c.seed.x > 0.62 -> "右"
+@@ -2322,7 +2324,8 @@
+         val plan = when (val decision = reply.decision) {
+             is PlanResult.Accepted -> if (outline != null && source.observation != null) {
+                 decision.value.withAnchors(source, outline).withMeasuredBounds(outline.bounds,
+-                    autoPortrait = presetSelection.preset == CompositionPreset.AUTO && source.faces.size <= 1,
++                    autoPortrait = presetSelection.preset == CompositionPreset.AUTO &&
++                        (decision.value.candidate?.isGroup == false || source.faces.size <= 1),
+                     currentZoom = capturedZoom, zoomStops = if (capturedFront) emptyList() else zoom.keyRatios,
+                     source = source.observation, preferredChoice = presetSelection.activeThirdSide)
+             } else decision.value
+diff --git a/app/src/main/java/com/lumi/camera/shotplan/ChatProtocol.kt b/app/src/main/java/com/lumi/camera/shotplan/ChatProtocol.kt
+--- a/app/src/main/java/com/lumi/camera/shotplan/ChatProtocol.kt
++++ b/app/src/main/java/com/lumi/camera/shotplan/ChatProtocol.kt
+@@ -28,8 +28,8 @@
+         separatePoseChannel: Boolean = false,
+         feasibleChoices: Set<CompositionChoice> = CompositionChoice.entries.toSet(),
+     ): String = buildString {
+-        val picked = candidates.firstOrNull { it.userPicked }
+-        val eligible = picked?.let(::listOf) ?: candidates
++        val target = SubjectCandidates.framingSubject(candidates)
++        val eligible = target?.let(::listOf) ?: candidates
+         val choices = CompositionChoice.entries.filter { choice ->
+             choice in feasibleChoices && when (choice) {
+                 CompositionChoice.LOW_ANGLE_TALL -> eligible.any { it.legs?.supportsFullBody == true }
+@@ -51,11 +51,13 @@
+         if (candidates.isEmpty()) append("找出主角，返回置信度confidence(0到1)和$free") else {
+             append(candidates.joinToString("，") { "${it.id}号(${it.displayLabel}${if (it.userPicked) "·用户已点选★" else ""})" })
+             append("。类型仅供参考，按实景命名")
+-            if (picked != null) append("。请务必选 candidate=${picked.id}，返回\"candidate\":${picked.id}。")
+-            else {
++            if (target != null) {
++                if (!target.userPicked) append("。前景主角已确定，远处路人不加入构图")
++                append("。请务必选 candidate=${target.id}，返回\"candidate\":${target.id}。")
++            } else {
+                 append("。优先选已有编号并填简称name。只有主角确实漏检才填candidate=0及$free")
+                 if (candidates.size > 1 && eligible.any { it.person }) {
+-                    append("有人举机拍摄时优先选被拍者，共同摆姿才选合照。")
++                    append("拍摄者在镜头后。优先选一位被拍者，忽略路人、倒影和屏幕中的人。只有多人明显一起合影才选合照。")
+                 }
+             }
+         }
+diff --git a/app/src/main/java/com/lumi/camera/shotplan/FramingGeometry.kt b/app/src/main/java/com/lumi/camera/shotplan/FramingGeometry.kt
+--- a/app/src/main/java/com/lumi/camera/shotplan/FramingGeometry.kt
++++ b/app/src/main/java/com/lumi/camera/shotplan/FramingGeometry.kt
+@@ -85,7 +85,7 @@
+     companion object {
+         fun feasibleChoices(frame: com.lumi.camera.vision.SceneFrame, candidates: List<SubjectCandidate>): Set<CompositionChoice> {
+             val source = frame.observation ?: return CompositionChoice.entries.toSet()
+-            val eligible = candidates.singleOrNull { it.userPicked }?.let(::listOf) ?: candidates
++            val eligible = SubjectCandidates.framingSubject(candidates)?.let(::listOf) ?: candidates
+             if (eligible.isEmpty()) return CompositionChoice.entries.toSet()
+             return eligible.flatMap { c ->
+                 val geometry = FramingGeometry(frame.axes, FramingAnchors.from(c,frame.axes))
+diff --git a/app/src/main/java/com/lumi/camera/shotplan/OnDeviceCompositionAdvisor.kt b/app/src/main/java/com/lumi/camera/shotplan/OnDeviceCompositionAdvisor.kt
+--- a/app/src/main/java/com/lumi/camera/shotplan/OnDeviceCompositionAdvisor.kt
++++ b/app/src/main/java/com/lumi/camera/shotplan/OnDeviceCompositionAdvisor.kt
+@@ -32,7 +32,7 @@
+                 it.person -> it.hasPersonEvidence(frame)
+                 else -> it.confidence >= 0.35f
+             }
+-        } ?: candidates.firstOrNull { it.person && !it.isGroup }
++        } ?: candidates.firstOrNull { it.person && !it.isGroup }?.takeUnless { frame.faces.size >= 2 }
+         val picked = candidate?.toSelectedSubject() ?: fallbackSubject(frame) ?: return null
+         val box = frame.axes.box(picked.bounds)
+         val framing = FramingGeometry(frame.axes, FramingAnchors.from(candidate, frame.axes) ?:
+@@ -44,8 +44,8 @@
+         val h = (box.bottom - box.top).coerceIn(0.02, 1.0)
+         val faceCount = when {
+             candidate?.isGroup == true -> maxOf(2, candidate.members.size)
+-            candidate?.associatedFace != null -> 1
+-            candidate?.userPicked == true -> minOf(1, frame.faces.size)
++            candidate?.person == true -> 1
++            candidate != null -> 0
+             else -> frame.faces.size
+         }
+         val lightPos = frame.lumaStats?.lightGuidance?.position
+diff --git a/app/src/main/java/com/lumi/camera/shotplan/Recommendation.kt b/app/src/main/java/com/lumi/camera/shotplan/Recommendation.kt
+--- a/app/src/main/java/com/lumi/camera/shotplan/Recommendation.kt
++++ b/app/src/main/java/com/lumi/camera/shotplan/Recommendation.kt
+@@ -225,8 +225,8 @@
+             val confidence = if ("confidence" in fields && fields["confidence"] != null) {
+                 (fields["confidence"] as? Number)?.toDouble()?.takeIf { it in 0.0..1.0 } ?: return malformed
+             } else 1.0
+-            val explicit = candidates.firstOrNull { it.userPicked }
+-            if (explicit?.syntheticTap == true || confidence < 0.40 || (explicit != null && id != explicit.id)) {
++            val target = SubjectCandidates.framingSubject(candidates)
++            if (target?.syntheticTap == true || confidence < 0.40 || (target != null && id != target.id)) {
+                 return PlanResult.Rejected(PlanProblem.LOW_CONFIDENCE)
+             }
+             val subject: SelectedSubject
+@@ -427,7 +427,7 @@
+
+             val name = SelectedSubject.nameOf(fields["subject"]) ?: return null
+             val subject = SelectedSubject.parse(fields["subject"])
+-            val decision = if (candidates.any { it.userPicked }) {
++            val decision = if (SubjectCandidates.framingSubject(candidates) != null) {
+                 PlanResult.Rejected(PlanProblem.UNCONFIRMED_OUTLINE)
+             } else if (complete) {
+                 Recommendation.evaluate(fields, subject, zoomStops, currentZoom)
+diff --git a/app/src/main/java/com/lumi/camera/shotplan/SubjectCandidates.kt b/app/src/main/java/com/lumi/camera/shotplan/SubjectCandidates.kt
+--- a/app/src/main/java/com/lumi/camera/shotplan/SubjectCandidates.kt
++++ b/app/src/main/java/com/lumi/camera/shotplan/SubjectCandidates.kt
+@@ -33,6 +33,7 @@
+     val headEulerAngleY: Float? = null,
+     val associatedTrackingId: Int? = null,
+     val members: List<SubjectCandidate> = emptyList(),
++    val foregroundPortrait: Boolean = false,
+ ) {
+     val trustedBody get() = person && detectedBody && !syntheticTap && confidence >= SubjectCandidates.MIN_BODY_CONFIDENCE
+
+@@ -133,11 +134,32 @@
+     const val MAX_CANDIDATES = 4
+     private val BACKGROUND_LABELS = setOf("屏幕", "电脑", "餐桌", "床", "沙发")
+
++    // A tap always wins. An inferred foreground must never acquire a user-pick badge.
++    fun framingSubject(candidates: List<SubjectCandidate>): SubjectCandidate? =
++        candidates.firstOrNull { it.userPicked } ?: candidates.singleOrNull { it.foregroundPortrait }
++
++    // Compare like with like in the upright image. An expanded face box isn't a measured body.
++    private fun foregroundPeople(people: List<SubjectCandidate>): List<SubjectCandidate> {
++        if (people.size < 2) return people
++        val faces = people.all { it.associatedFace != null }
++        if (!faces && !people.all { it.trustedBody }) return people
++        fun size(person: SubjectCandidate) = areaOf(if (faces) person.associatedFace!! else person.box)
++        val sorted = people.sortedByDescending(::size)
++        // Require a distinct gap between neighbours. A gradual change of scale across several
++        // rows of a group is not evidence that the back row should be discarded.
++        val split = (1 until sorted.size).firstOrNull { size(sorted[it - 1]) >= 3.0 * size(sorted[it]) }
++            ?: return people
++        val near = sorted.take(split)
++        if (size(near.first()) < (if (faces) 0.008 else 0.08) ||
++            near.none { it.seed.x in 0.12..0.88 && it.seed.y in 0.06..0.94 }) return people
++        return near
++    }
++
+     // A hand can look like a profile next to one well-supported face. Keep
+     // the group selectable and only change its default rank on a second read.
+     fun verifyPortraitGroup(candidates: List<SubjectCandidate>, verify: () -> List<FaceBox>?): List<SubjectCandidate> {
+         val group = candidates.firstOrNull()?.takeIf { it.isGroup && it.members.size == 2 } ?: return candidates
+-        if (candidates.any { it.userPicked }) return candidates
++        if (framingSubject(candidates) != null) return candidates
+         val primary = group.members.singleOrNull {
+             it.trustedBody && it.associatedFace != null && it.associatedTrackingId != null
+         } ?: return candidates
+@@ -222,15 +244,23 @@
+             }
+         }
+
+-        val raw = people.toMutableList()
+-        val union = unionOf(people.map { it.box })
+-        if (people.size >= 2 && union != null && areaOf(union) <= 0.95 &&
+-            people.all { it.associatedFace != null || it.trustedBody }) {
+-            val seed = people.minBy { it.seed.distance(centerOf(union)) }.seed
++        val supported = people.filter { it.associatedFace != null || it.trustedBody }
++        val near = foregroundPeople(supported)
++        val separated = near.size < supported.size
++        val raw = people.map { person ->
++            if (separated && person == near.singleOrNull()) person.copy(foregroundPortrait = true) else person
++        }.toMutableList()
++        fun addGroup(members: List<SubjectCandidate>, foreground: Boolean) {
++            if (members.size < 2) return
++            val union = unionOf(members.map { it.box }) ?: return
++            if (areaOf(union) > 0.95) return
++            val seed = members.minBy { it.seed.distance(centerOf(union)) }.seed
+             raw += SubjectCandidate(0, "合照", true, union, seed, isGroup = true,
+-                confidence = people.map { it.confidence }.average().toFloat(),
+-                detectedBody = people.all { it.trustedBody }, members = people.toList())
+-        }
++                confidence = members.map { it.confidence }.average().toFloat(),
++                detectedBody = members.all { it.trustedBody }, members = members, foregroundPortrait = foreground)
++        }
++        if (separated) addGroup(near, foreground = true)
++        addGroup(supported, foreground = false)
+
+         val suppressed = mutableListOf<DetectedObject>()
+         for (det in detectedObjects) {
+@@ -292,10 +322,12 @@
+         }
+
+         val ranked = mutableListOf<SubjectCandidate>()
+-        for (c in listOfNotNull(picked) + raw.sortedByDescending(::score)) {
++        val order = compareByDescending<SubjectCandidate> { it.foregroundPortrait }.thenByDescending(::score)
++        for (c in listOfNotNull(picked) + raw.sortedWith(order)) {
+             val duplicate = ranked.any { other ->
+                 when {
+                     c.isGroup != other.isGroup || c.person != other.person || c.label != other.label -> false
++                    c.isGroup -> c.members == other.members
+                     c.person -> c.box == other.box && c.associatedFace == other.associatedFace &&
+                         c.associatedTrackingId == other.associatedTrackingId
+                     else -> !forReconfirmation && iou(c.box, other.box) > 0.55
+diff --git a/app/src/test/java/com/lumi/camera/shotplan/RecognitionAccuracyTest.kt b/app/src/test/java/com/lumi/camera/shotplan/RecognitionAccuracyTest.kt
+--- a/app/src/test/java/com/lumi/camera/shotplan/RecognitionAccuracyTest.kt
++++ b/app/src/test/java/com/lumi/camera/shotplan/RecognitionAccuracyTest.kt
+@@ -73,6 +73,72 @@
+             assertEquals(expected.box, chosen.box)
+             assertEquals(1, count)
+         }
++    }
++
++    @Test fun distantBystanderDoesNotChangeThePortraitOrTakeOverOnRefinement() {
++        val lead = TrackedFace(5, FaceBox(.38,.20,.56,.40))
++        val distant = TrackedFace(9, FaceBox(.79,.30,.85,.37))
++        val faces = listOf(lead, distant)
++        val scene = frame.copy(faces = faces.map { it.box }, trackedFaces = faces)
++        val items = SubjectCandidates.build(scene.faces, emptyList(), trackedFaces = faces)
++        val main = items.first()
++        assertEquals(5, main.associatedTrackingId)
++        assertFalse(main.userPicked)
++        assertEquals(main, advice(items, scene)!!.candidate)
++        assertEquals(advice(items, scene)!!.choice, advice(listOf(main), scene.copy(
++            faces = listOf(lead.box), trackedFaces = listOf(lead)))!!.choice)
++        val group = items.single { it.isGroup }
++        for (turn in 0..3) {
++            val axes = CaptureAxes(turn)
++            val sent = items.map(axes::candidate)
++            val prompt = ChatProtocol.promptFor(CompositionPreset.AUTO, sent)
++            assertTrue("前景主角" in prompt && "group_balance" !in prompt && "★" !in prompt)
++            fun reply(id: Int) = Recommendation.evaluateCandidate(
++                mapOf("candidate" to id, "choice" to "keep", "reason" to "保留视线空间"), sent)
++            assertTrue(reply(main.id) is PlanResult.Accepted)
++            assertTrue(reply(group.id) is PlanResult.Rejected)
++            assertTrue(reply(0) is PlanResult.Rejected)
++        }
++        val tapped = SubjectCandidates.build(scene.faces, emptyList(), tapUv = distant.box.center, trackedFaces = faces)
++        val picked = SubjectCandidates.framingSubject(tapped)!!
++        assertTrue(picked.userPicked)
++        assertEquals(9, advice(tapped, scene)!!.candidate!!.associatedTrackingId)
++        assertEquals(picked, SubjectCandidates.framingSubject(tapped.reversed()))
++    }
++
++    @Test fun confirmedBackViewNeverInheritsFacesWalkingBehindIt() {
++        val hero = body(FaceBox(.27,.10,.65,.87))
++        val other = body(FaceBox(.75,.30,.87,.58))
++        val passers = listOf(FaceBox(.76,.31,.81,.37), FaceBox(.03,.4,.09,.46))
++        val items = SubjectCandidates.build(passers, emptyList(),
++            detectedObjects = listOf(other, hero, body(FaceBox(.01,.35,.11,.62))))
++        assertEquals(hero.box, items.first().box)
++        assertTrue(items.first().foregroundPortrait)
++        val result = advice(items, frame.copy(faces = passers))!!
++        assertEquals(hero.box, result.candidate!!.box)
++        assertNotEquals(CompositionChoice.GROUP_BALANCE, result.choice)
++        assertNotEquals(PoseSilhouette.COUPLE_GROUP, result.poseSilhouette)
++    }
++
++    @Test fun nearPairKeepsBothPeopleAndAllMembersRemainSelectable() {
++        val faces = listOf(TrackedFace(1, FaceBox(.21,.23,.35,.40)),
++            TrackedFace(2, FaceBox(.52,.25,.65,.41)), TrackedFace(3, FaceBox(.87,.30,.91,.36)))
++        val scene = frame.copy(faces = faces.map { it.box }, trackedFaces = faces)
++        val items = SubjectCandidates.build(scene.faces, emptyList(), trackedFaces = faces)
++        val pair = advice(items, scene)!!.candidate!!
++        assertTrue(pair.isGroup)
++        assertEquals(setOf(1, 2), CandidateSelection.memberIds(pair, scene))
++        assertTrue(pair.box.right < faces.last().box.left)
++        val all = items.single { it.members.size == 3 }
++        val picked = items.map { it.copy(userPicked = it.id == all.id) }
++        assertEquals(setOf(1,2,3), CandidateSelection.memberIds(advice(picked, scene)!!.candidate!!, scene))
++        assertTrue(Recommendation.evaluateCandidate(mapOf("candidate" to all.id, "choice" to "group_balance",
++            "reason" to "合照完整"), picked) is PlanResult.Accepted)
++        val row = faces.mapIndexed { i, f -> f.copy(box = listOf(FaceBox(.12,.2,.28,.40),
++            FaceBox(.42,.2,.53,.34), FaceBox(.75,.2,.83,.30))[i]) }
++        val group = SubjectCandidates.build(row.map { it.box }, emptyList(), trackedFaces = row)
++        assertEquals(3, group.first().members.size)
++        assertNull(SubjectCandidates.framingSubject(group))
+     }
+
+     @Test fun twoBackViewsBuildGroupAndWeakMemberFallsBackToConfirmedSingle() {
