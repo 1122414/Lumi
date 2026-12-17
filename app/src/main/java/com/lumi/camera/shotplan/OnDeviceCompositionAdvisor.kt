@@ -37,7 +37,8 @@ internal object OnDeviceCompositionAdvisor {
         } ?: candidates.firstOrNull { it.person && !it.isGroup }?.takeUnless { frame.faces.size >= 2 }
         val picked = candidate?.toSelectedSubject() ?: fallbackSubject(frame) ?: return null
         val box = frame.axes.box(picked.bounds)
-        val framing = FramingGeometry(frame.axes, FramingAnchors.from(candidate, frame.axes) ?:
+        val scene = if (preset == CompositionPreset.AUTO) portraitBackdrop(frame, candidate, box) else null
+        val framing = FramingGeometry(frame.axes, FramingAnchors.from(candidate, frame.axes)?.copy(scenicCenter = scene) ?:
             if (picked.person) FramingAnchors(if (frame.faces.size > 1) ShotScale.GROUP else ShotScale.HALF_BODY,
                 frame.faces.singleOrNull()?.let(frame.axes::box)) else null)
         val cx = (box.left + box.right) / 2.0
@@ -62,7 +63,8 @@ internal object OnDeviceCompositionAdvisor {
             abs(cx - .50) <= .045 && w >= .26
         val trim = if (neutralPortrait && frame.lumaStats?.horizonCrossesHead != true)
             cleanerPortraitEdge(frame, framing, picked.bounds) else null
-        val proposed = trim?.choice ?: if (balancedPortrait) CompositionChoice.KEEP else resolveChoice(
+        val proposed = trim?.choice ?: if (scene != null) CompositionChoice.SCENIC_PORTRAIT
+        else if (balancedPortrait) CompositionChoice.KEEP else resolveChoice(
             box = box,
             cx = cx,
             cy = cy,
@@ -79,7 +81,7 @@ internal object OnDeviceCompositionAdvisor {
         val choice = proposed.takeIf { obs == null || framing.safe(obs, picked.bounds, it, 1.0) } ?: CompositionChoice.KEEP
         val feasibleStops = zoomStops.filter { it == currentZoom ||
             currentZoom > 0f && (obs == null || framing.safe(obs, picked.bounds, choice, (it / currentZoom).toDouble())) }
-        val suggestedZoom = if (choice == CompositionChoice.SCENIC_PORTRAIT) null else resolveZoomSuggestion(
+        val suggestedZoom = if (scene != null || choice == CompositionChoice.SCENIC_PORTRAIT) null else resolveZoomSuggestion(
             w = w,
             h = h,
             isPerson = picked.person,
@@ -107,7 +109,8 @@ internal object OnDeviceCompositionAdvisor {
             isPerson = picked.person,
         )
 
-        val reason = trim?.takeIf { it.choice == choice }?.reason ?: buildReason(picked.name, choice, faceCount)
+        val reason = trim?.takeIf { it.choice == choice }?.reason ?:
+            if (scene != null) "保留远景层次" else buildReason(picked.name, choice, faceCount)
         val aim = framing.aim(picked.bounds, choice)
 
         return Recommendation.offline(

@@ -154,10 +154,9 @@ internal enum class CompositionChoice(val wireName: String, val label: String) {
                     desiredY = clampY(targetTop + h / 2.0)
                 }
                 SCENIC_PORTRAIT -> {
-                    // Place person cleanly on lower-left or lower-right third so sky/scenery dominates
-                    val targetX = if (cx <= 0.50) 0.36 else 0.64
-                    desiredX = clampX(targetX)
-                    desiredY = clampY(0.64)
+                    val scene = anchors?.scenicCenter
+                    desiredX = clampX(scene?.x ?: if (cx <= 0.50) 0.36 else 0.64)
+                    desiredY = clampY(scene?.y ?: 0.64)
                 }
                 LEADING_FRAME -> {
                     desiredX = clampX(0.50)

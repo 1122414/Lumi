@@ -14,7 +14,8 @@ internal enum class ShotScale { CLOSEUP, HALF_BODY, FULL_BODY, GROUP, STILL_LIFE
 /** All evidence here is in upright photograph coordinates. The lens and IMU stay in preview axes. */
 internal data class FramingAnchors(val scale: ShotScale, val face: FaceBox? = null,
     val eyeY: Double? = face?.let { it.top + 0.42 * (it.bottom - it.top) },
-    val required: List<FaceBox> = listOfNotNull(face), val focalPoint: Uv? = null) {
+    val required: List<FaceBox> = listOfNotNull(face), val focalPoint: Uv? = null,
+    val scenicCenter: Uv? = null) {
     companion object {
         fun from(c: SubjectCandidate?, axes: CaptureAxes): FramingAnchors? {
             val subject = c?.let(axes::candidate) ?: return null

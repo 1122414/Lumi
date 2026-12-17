@@ -50,7 +50,7 @@ internal data class Recommendation(
 ) {
     val candidateId get() = candidate?.id
 
-    fun withAnchors(frame: SceneFrame, outline: SubjectOutline): Recommendation {
+    fun withAnchors(frame: SceneFrame, outline: SubjectOutline, autoPortrait: Boolean = false): Recommendation {
         val axes = frame.axes
         val inside = frame.faces.filter { subject.contains(it.center) }
         val locked = candidate?.associatedFace ?: inside.singleOrNull()
@@ -68,7 +68,9 @@ internal data class Recommendation(
                 focalPoint = outline.measuredCentroid?.let(axes::point))
             else -> framing.anchors
         }
-        return copy(framing = FramingGeometry(axes, anchors))
+        val scene = if (autoPortrait && choice in setOf(CompositionChoice.KEEP, CompositionChoice.SCENIC_PORTRAIT))
+            portraitBackdrop(frame, candidate, axes.box(outline.bounds)) else null
+        return copy(framing = FramingGeometry(axes, if (scene != null) anchors?.copy(scenicCenter = scene) else anchors))
     }
 
     fun withMeasuredBounds(
@@ -88,7 +90,9 @@ internal data class Recommendation(
         val photo = framing.axes.box(bounds)
         val w = photo.right - photo.left
         val h = photo.bottom - photo.top
-        val small = autoPortrait && selected != CompositionChoice.SCENIC_PORTRAIT && candidate?.isGroup != true && subject.person && OnDeviceCompositionAdvisor.isSmallPortrait(w, h)
+        val keepScene = selected == CompositionChoice.KEEP && framing.anchors?.scenicCenter != null
+        val small = autoPortrait && !keepScene && selected != CompositionChoice.SCENIC_PORTRAIT &&
+            candidate?.isGroup != true && subject.person && OnDeviceCompositionAdvisor.isSmallPortrait(w, h)
         val balanced = if (small) OnDeviceCompositionAdvisor.smallPortraitFraming(photo) else null
         var final = if (balanced != null && framing.axes.point(framing.desired(bounds, selected)).y > photo.center.y)
             balanced else selected

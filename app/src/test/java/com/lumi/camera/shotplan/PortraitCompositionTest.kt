@@ -1,6 +1,7 @@
 package com.lumi.camera.shotplan
 
 import com.lumi.camera.vision.LowerBodyEvidence
+import com.lumi.camera.vision.CaptureAxes
 import com.lumi.camera.camera.Crop
 import com.lumi.camera.camera.Extent
 import com.lumi.camera.camera.FrameGeometry
@@ -29,6 +30,68 @@ class PortraitCompositionTest {
 
     private fun advice(preset: CompositionPreset, stops: List<Float> = listOf(1f, 2f), picks: List<SubjectCandidate> = candidates()) =
         OnDeviceCompositionAdvisor.advise(frame, picks, preset, 1f, stops)!!
+
+    private fun backdrop(detailUntil: Int = 200, skyline: Int = 50) =
+        SubjectPixels(200, 200, IntArray(40_000) {
+            val x = it % 200
+            val luma = when {
+                it / 200 < skyline -> 206
+                x < detailUntil -> 64 + x % 64
+                else -> 100
+            }
+            (luma shl 16) or 0x8080
+        })
+
+    @Test fun landscapeBalancesHorizonAndPersonWithoutPunchingInAcrossRotations() {
+        for (turn in 0..3) {
+            val axes = CaptureAxes(turn)
+            val scene = frame.copy(pixels = backdrop().rotated(axes.inverse), axes = axes)
+            val person = axes.inverse.candidate(candidates().first())
+            val plan = OnDeviceCompositionAdvisor.advise(scene, listOf(person), CompositionPreset.AUTO, 1f, listOf(1f,2f))!!
+            assertEquals(CompositionChoice.SCENIC_PORTRAIT, plan.choice)
+            assertNull(plan.suggestedZoom)
+            val target = axes.point(plan.framing.desired(person.box, plan.choice))
+            assertEquals(.52, target.x, .001)
+            assertEquals(1.0/3, .25 + target.y - .5875, .01)
+            assertTrue(plan.framing.safe(observation, person.box, plan.choice!!, 1.0))
+        }
+    }
+
+    @Test fun seamsClutterAndHeadIntersectionsDoNotJustifyKeepingASmallPortrait() {
+        for (image in listOf(backdrop(0), backdrop(85), backdrop(skyline = 76))) {
+            val plan = OnDeviceCompositionAdvisor.advise(frame.copy(pixels = image), candidates(),
+                CompositionPreset.AUTO, 1f, listOf(1f,2f))!!
+            assertEquals(2f, plan.suggestedZoom)
+        }
+        val symmetry = OnDeviceCompositionAdvisor.advise(frame.copy(pixels = backdrop()), candidates(),
+            CompositionPreset.SYMMETRY, 1f, listOf(1f,2f))!!
+        assertEquals(CompositionChoice.CENTER, symmetry.choice)
+        assertNull(symmetry.framing.anchors?.scenicCenter)
+    }
+
+    @Test fun environmentalKeepSurvivesCloudMeasurementWithoutAddingZoom() {
+        val scene = frame.copy(pixels = backdrop())
+        val fields = mapOf("candidate" to 1, "choice" to "keep", "reason" to "保留远景")
+        val plan = (Recommendation.evaluateCandidate(fields, candidates()) as PlanResult.Accepted).value
+        val outline = SubjectOutline.instantBox(observation, plan.subject, scene.pixels!!)!!
+        val measured = plan.withAnchors(scene, outline, autoPortrait = true)
+            .withMeasuredBounds(outline.bounds, autoPortrait = true, zoomStops = listOf(1f,2f))
+        assertEquals(CompositionChoice.KEEP, measured.choice)
+        assertNull(measured.suggestedZoom)
+        val plain = plan.withAnchors(frame, outline, autoPortrait = true)
+            .withMeasuredBounds(outline.bounds, autoPortrait = true, zoomStops = listOf(1f,2f))
+        assertEquals(2f, plain.suggestedZoom)
+    }
+
+    @Test fun environmentalGazeUsesTheMirroredViewAndDoesNotAdoptAGroup() {
+        val face = FaceBox(.49, .40, .55, .48)
+        val person = candidates().first().copy(associatedFace = face, headEulerAngleY = 30f)
+        val scene = frame.copy(pixels = backdrop(), faces = listOf(face))
+        assertTrue(portraitBackdrop(scene, person, box)!!.x < .5)
+        assertTrue(portraitBackdrop(scene.copy(geometry = frame.geometry.copy(mirrored = true)), person, box)!!.x > .5)
+        assertNull(portraitBackdrop(scene, person.copy(isGroup = true), box))
+        assertNull(portraitBackdrop(scene.copy(faces = emptyList()), person, box))
+    }
 
     @Test fun smallLowPortraitUsesSafeZoomAndReducesHeadroom() {
         val plan = advice(CompositionPreset.AUTO, listOf(1f, 3f, 2f))

@@ -2338,9 +2338,10 @@ internal class CameraSession(
         val outline = attempt?.outline
         val plan = when (val decision = reply.decision) {
             is PlanResult.Accepted -> if (outline != null && source.observation != null) {
-                decision.value.withAnchors(source, outline).withMeasuredBounds(outline.bounds,
-                    autoPortrait = presetSelection.preset == CompositionPreset.AUTO &&
-                        (decision.value.candidate?.isGroup == false || source.faces.size <= 1),
+                val autoPortrait = presetSelection.preset == CompositionPreset.AUTO &&
+                    (decision.value.candidate?.isGroup == false || source.faces.size <= 1)
+                decision.value.withAnchors(source, outline, autoPortrait).withMeasuredBounds(outline.bounds,
+                    autoPortrait = autoPortrait,
                     currentZoom = capturedZoom, zoomStops = if (capturedFront) emptyList() else zoom.keyRatios,
                     source = source.observation, preferredChoice = presetSelection.activeThirdSide)
             } else decision.value
