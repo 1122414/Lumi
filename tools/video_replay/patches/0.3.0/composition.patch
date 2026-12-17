@@ -1,0 +1,1994 @@
+diff --git a/app/src/main/java/com/lumi/camera/camera/CameraSession.kt b/app/src/main/java/com/lumi/camera/camera/CameraSession.kt
+--- a/app/src/main/java/com/lumi/camera/camera/CameraSession.kt
++++ b/app/src/main/java/com/lumi/camera/camera/CameraSession.kt
+@@ -83,6 +83,7 @@
+ import com.lumi.camera.shotplan.PhotoSceneKind
+ import com.lumi.camera.shotplan.ShotScale
+ import com.lumi.camera.shotplan.FramingGeometry
++import com.lumi.camera.shotplan.closeupFallback
+ import com.lumi.camera.shotplan.ModelReply
+ import com.lumi.camera.shotplan.OnDeviceCompositionAdvisor
+ import com.lumi.camera.shotplan.PhotoCritique
+@@ -169,17 +170,17 @@
+     activeCandidateId: Int?,
+ ): List<SubjectChoiceChip> {
+     if (candidates.size < 2) return emptyList()
+-    val counts = candidates.groupingBy { it.label }.eachCount()
++    val counts = candidates.groupingBy { it.displayLabel }.eachCount()
+     return candidates.map { c ->
+-        val display = if ((counts[c.label] ?: 0) > 1) {
++        val display = if ((counts[c.displayLabel] ?: 0) > 1) {
+             val side = when {
+                 c.seed.x < 0.38 -> "左"
+                 c.seed.x > 0.62 -> "右"
+                 else -> "中"
+             }
+-            "$side·${c.label}"
++            "$side·${c.displayLabel}"
+         } else {
+-            c.label
++            c.displayLabel
+         }
+         SubjectChoiceChip(
+             id = c.id,
+@@ -207,11 +208,43 @@
+     }
+ }
+
++// Hide the box after two stale-frame windows. Identity recovery and the
++// lost-subject notice keep their own, longer timeout.
++internal fun outlineExpired(missingSinceNs: Long?, nowNs: Long): Boolean =
++    missingSinceNs != null && nowNs - missingSinceNs >= 2 * RotationGuidance.FRESH_NS
++
++// A reused shift has already been confirmed. A newly projected outline has not.
++internal fun waitingForOutlineMatch(expectedInView: Boolean, confirmedNs: Long?, retained: TrackedShift?) =
++    expectedInView && confirmedNs == null && retained?.matched != true
++
++// A fresh camera pose alone cannot confirm that a tracked subject is still in view.
++internal fun outlineMatchExpired(expectedInView: Boolean, lastMatchNs: Long, nowNs: Long) =
++    expectedInView && nowNs - lastMatchNs !in 0L..(2 * RotationGuidance.FRESH_NS)
++
+ // A person can walk past the tracking margin without the camera turning away.
+ // The original location projected by camera motion alone can still be in view.
+ internal fun subjectExpectedInView(tracked: Uv?, portraitAnchor: Uv?): Boolean =
+     (tracked != null && tracked.x in 0.05..0.95 && tracked.y in 0.05..0.95) ||
+         (portraitAnchor != null && portraitAnchor.x in 0.0..1.0 && portraitAnchor.y in 0.0..1.0)
++
++// A missing analysis result can briefly keep the projection steady. A new
++// observation without the locked face invalidates it immediately.
++internal fun TrackedShift.bridgeMissingObservation(observation: Observation?, nowNs: Long) =
++    observation == null && matched && faceConfirmed && nowNs - timeNs in 0..RotationGuidance.FRESH_NS
++
++// A missing observation can interrupt drawing between two successful face samples.
++// Reuse only the sample that confirmed the current lock, never a new observation's empty result.
++internal fun SceneFrame.poseFrameForDisplay(
++    previous: SceneFrame?, shift: TrackedShift?, generation: Long?, nowNs: Long,
++): SceneFrame? {
++    if (observation != null) return this
++    if (sampledFaces || shift == null || !shift.bridgeMissingObservation(observation, nowNs)) return null
++    return previous?.takeIf {
++        it.sampledFaces && it.observation?.timeNs == shift.timeNs && it.capturedNs <= capturedNs &&
++            it.subjectGeneration == generation && subjectGeneration == generation &&
++            it.geometry == geometry && it.axes == axes
++    }
++}
+
+ // Once lost, a face near the old position is insufficient. Anonymous faces require reselection.
+ internal fun canResumeFaceLock(anchorId: Int?, visibleIds: List<Int?>, groupIds: Set<Int> = emptySet()): Boolean =
+@@ -229,6 +262,8 @@
+     val guideId: Long = 0L,
+     val compositionChoice: CompositionChoice? = null,
+     val autoShotFired: Boolean = false,
++    val autoShotPending: Boolean = false,
++    val incompleteGroup: Boolean = false,
+     val confirmBackground: Boolean = false,
+     val alignedHint: String? = null,
+     val reason: String? = null,
+@@ -284,7 +319,8 @@
+ internal class GuideShutter(val id: Long) {
+     var fired = false
+         private set
+-    private var reserved = false
++    var reserved = false
++        private set
+
+     fun claim(ready: Boolean): Boolean {
+         if (fired || reserved || !ready) return false
+@@ -402,16 +438,10 @@
+     private val timeout = Runnable {
+         if (requests.active != null) {
+             val hadOfflineBaseline = run?.target?.isOfflineBaseline == true
+-            val notice = if (requestGeometry == null) "取景超时，未取得同步的画面和手机姿态。" else VisionChat.TIMEOUT_NOTICE
++            val missingFrame = requestGeometry == null
+             if (call != null) onConnection(ConnectionResult.UNREACHABLE)
+             cancelRecommendation()
+-            if (hadOfflineBaseline) {
+-                onRecommendationStatus(null)
+-                onMessage("云端响应超时，已保持端侧离线构图引导")
+-            } else {
+-                onRecommendationStatus(notice)
+-            }
+-            render()
++            showCompositionTimeout(hadOfflineBaseline, missingFrame)
+         }
+     }
+     private val future = ProcessCameraProvider.getInstance(context)
+@@ -422,8 +452,12 @@
+         var backgroundConfirmed = false
+         var reason: String? = originalReason
+         var onFirstRing: (() -> Unit)? = null
++        var latestCaptureNs = -1L
++        var explainedRejection = false
+         val guidance = PoseGuidance(target.observation)
++        var lastObservationNs = target.backgroundSource.timeNs
+         val portrait = if (target.outline?.person ?: (target.backgroundSource.subject != null)) PortraitStillness() else null
++        var lastOutlineMatchNs: Long? = null
+         var hadFaceLock = target.backgroundSource.subject?.let {
+             it.id >= 0 || it.id == RememberedComposition.SINGLE_FACE_NO_ID
+         } == true
+@@ -1029,6 +1063,7 @@
+         }
+         val active = run
+         val obs = frame.observation
++        if (obs != null) active?.lastObservationNs = obs.timeNs
+         var faceTracked = false
+         var meterRegions = emptyList<MeterRegion>()
+         val activeOutline = active?.target?.outline
+@@ -1057,7 +1092,9 @@
+                 if (estimate.supportsPortrait(frame.capturedNs, active.hadFaceLock, subjectLostNotified, frame.faces, bounds))
+                     estimate else estimate.copy(matched = false)
+             }
+-        if (!faceTracked && latestShift?.faceConfirmed == true) latestShift = null
++        if (!faceTracked && latestShift?.let { it.faceConfirmed && !it.bridgeMissingObservation(obs, now) } == true) {
++            latestShift = null
++        }
+         if (!faceTracked && shift != null && now >= zoomSettleUntilNs) {
+             if (shift.matched) {
+                 latestShift = shift
+@@ -1068,6 +1105,11 @@
+                 }
+             } else if (trackerLostSinceNs == null) {
+                 trackerLostSinceNs = now
++            }
++        }
++        if (activeOutline != null && trackerLostSinceNs == null) {
++            latestShift?.takeIf { it.matched }?.let {
++                active.lastOutlineMatchNs = maxOf(active.lastOutlineMatchNs ?: active.target.backgroundSource.timeNs, it.timeNs)
+             }
+         }
+         active?.portrait?.let { motion ->
+@@ -1178,22 +1220,31 @@
+         val portraitAnchor = if (trackerLostSinceNs != null && active?.target?.outline?.person == true &&
+             pose != null && lens != null) active.target.predictedSubjectCenter(pose, lens, null) else null
+         val expectedInView = subjectExpectedInView(expectedCenter, portraitAnchor)
+-        val subjectLost = active?.target?.outline != null && subjectLostInView(expectedInView, trackerLostSinceNs, now)
+-        if (subjectLost) {
++        val lostInView = active?.target?.outline != null && subjectLostInView(expectedInView, trackerLostSinceNs, now)
++        if (lostInView) {
+             active?.guidance?.resetHold()
+             if (!subjectLostNotified) {
+                 subjectLostNotified = true
+                 invalidateFilterScene()
+                 LumiTelemetry.recordTrackingLost()
+-                onRecommendationStatus("未检测到主体，移回画面或点一下你想拍的")
+-            }
+-        } else if (subjectLostNotified && !expectedInView) {
++                onRecommendationStatus("未检测到主体，移回画面或长按重选")
++            }
++        } else if (subjectLostNotified && pose != null && lens != null && !expectedInView) {
+             subjectLostNotified = false
+             onRecommendationStatus(null)
+         }
++        // A sensor pose alone cannot confirm the portrait. Hide stale guidance
++        // without treating an analysis gap as proof that the person walked away.
++        val stalePortrait = active?.target?.outline?.person == true &&
++            now - active.lastObservationNs !in 0..(2 * RotationGuidance.FRESH_NS)
++        val trackedOutline = active?.target?.outline?.let { it.person || observer?.subject?.tracker?.outline === it } == true
++        val staleMatch = active != null && trackedOutline && outlineMatchExpired(
++            expectedInView, active.lastOutlineMatchNs ?: active.target.backgroundSource.timeNs, now,
++        )
++        val subjectLost = lostInView || stalePortrait || staleMatch
+         val closeupFaceMissing = active?.target?.isCloseup == true &&
+             (latestShift?.faceConfirmed != true || current == null)
+-        if (closeupFaceMissing) active?.guidance?.resetHold()
++        if (closeupFaceMissing || stalePortrait || staleMatch) active?.guidance?.resetHold()
+         val guide = if (active != null && pose != null && lens != null && !subjectLost && !closeupFaceMissing) {
+             val liveTarget = active.target.targetFor(pose, lens, latestShift)
+             active.guidance.update(pose, lens, now, liveTarget, rollDeg)
+@@ -1206,7 +1257,9 @@
+         val mapping = FrameMapping(geometry, size)
+         fun preview(p: Uv) = mapping.referenceToPreview(Point((p.x * ref.width).toFloat(), (p.y * ref.height).toFloat()))
+         val outlineSource = active?.target?.outline ?: identified?.outline
+-        val outline = if (outlineSource == null || pose == null || lens == null || subjectLost) emptyList() else {
++        val hideOutline = subjectLost || outlineExpired(trackerLostSinceNs, now) ||
++            (trackedOutline && waitingForOutlineMatch(expectedInView, active?.lastOutlineMatchNs, latestShift))
++        val outline = if (outlineSource == null || pose == null || lens == null || hideOutline) emptyList() else {
+             val shift = latestShift
+             val ob = outlineSource.bounds
+             val directCenter = if (shift?.faceConfirmed == true) shift.directSubjectCenter else null
+@@ -1246,6 +1299,8 @@
+             }
+         }
+         val activePersonOutline = active?.target?.outline?.takeIf { it.person }
++        val poseFrame = fresh?.poseFrameForDisplay(faceSample, latestShift, observer?.subject?.generation, now)
++        val poseObservation = poseFrame?.observation
+         val closeupOverlays = if (fresh != null &&
+             active != null &&
+             activePersonOutline != null &&
+@@ -1297,7 +1352,7 @@
+             active?.target?.liveSuggestedZoom(pose, lens, zoom.ratio, latestShift) else null)?.takeIf { targetZoom ->
+             abs(zoom.ratio - targetZoom) > 0.15f && targetZoom in zoom.min..zoom.max
+         }
+-        val viewpointDrifted = active != null && pose != null && lens != null &&
++        val viewpointDrifted = active != null && !subjectLost && pose != null && lens != null &&
+             latestShift?.faceConfirmed != true &&
+             active.target.isViewpointDrifted(pose, lens)
+         val rawStep = active?.target?.stepDirection?.let { direction ->
+@@ -1356,6 +1411,9 @@
+             guideId = active?.shutter?.id ?: 0,
+             compositionChoice = active?.target?.choice,
+             autoShotFired = active?.shutter?.fired == true,
++            autoShotPending = active?.shutter?.reserved == true,
++            incompleteGroup = anchor?.id == RememberedComposition.GROUP_FACE_ID &&
++                active.target.groupFaceIds.size < 2,
+             confirmBackground = active?.target?.directorCue?.category == DirectorCategory.BACKGROUND &&
+                 active.target.stepDirection == null && !active.target.isOfflineBaseline && !active.backgroundConfirmed,
+             alignedHint = readiness.alignedHint.takeUnless { displayReady && !captureReady },
+@@ -1375,13 +1433,13 @@
+             referenceGuidance = active?.target?.referenceGuidance,
+             lightGuidance = if (active != null) stabilizedLight else null,
+             poseSilhouette = active?.target?.poseSilhouette,
+-            lockedPoseFaces = if (activePersonOutline != null && fresh != null && current != null &&
+-                !subjectLost && !zoom.changing && fresh.capturedNs >= zoomSinceNs && fresh.geometry == geometry) {
++            lockedPoseFaces = if (activePersonOutline != null && poseFrame != null && poseObservation != null &&
++                !subjectLost && !zoom.changing && poseFrame.capturedNs >= zoomSinceNs && poseFrame.geometry == geometry) {
+                 val source = active.target.backgroundSource
+                 val anchor = source.subject
+                 lockedPoseAnchors(anchor, active.target.groupFaceIds,
+-                    anchor?.let { RotationProjection(source, current).project(it.center) },
+-                    current.lens.fx / source.lens.fx, fresh.trackedFaces, mapping)
++                    anchor?.let { RotationProjection(source, poseObservation).project(it.center) },
++                    poseObservation.lens.fx / source.lens.fx, poseFrame.trackedFaces, mapping)
+             } else if (poseCoachOpen && !requiresFace && activePersonOutline == null && faceSample != null) {
+                 previewPoseAnchors(poseFaces, FrameMapping(faceSample.geometry, size))
+             } else emptyList(),
+@@ -1896,7 +1954,7 @@
+         }
+         val obs = source.observation ?: return
+         val selection = CandidateSelection(picked, obs, CandidateSelection.memberIds(picked, source), source.geometry)
+-        recommend(null, null, "正在重新确认 ${picked.id}·${picked.label}…", selection)
++        recommend(null, null, "正在重新确认 ${picked.id}·${picked.displayLabel}…", selection)
+     }
+
+     fun applySuggestedZoom() {
+@@ -1980,7 +2038,7 @@
+         val obs = source.observation ?: return false
+         val pixels = source.pixels ?: return false
+         val zoomStops = if (lensFacing == CameraSelector.LENS_FACING_FRONT) emptyList() else zoom.keyRatios
+-        val advice = OnDeviceCompositionAdvisor.advise(
++        var advice = OnDeviceCompositionAdvisor.advise(
+             frame = source,
+             candidates = candidates,
+             preset = presetSelection.preset,
+@@ -1990,7 +2048,16 @@
+         ) ?: return false
+         val candidateId = advice.candidateId ?: candidates.firstOrNull { it.userPicked }?.id ?: candidates.firstOrNull()?.id
+         val measured = source.probedOutline?.takeIf { it.usedSeed == advice.subject.seed && it.outline?.bounds == advice.subject.bounds }
+-        val instantOutline = measured?.outline ?: SubjectOutline.instantBox(obs, advice.subject, pixels)
++        var instantOutline = measured?.outline ?: SubjectOutline.instantBox(obs, advice.subject, pixels)
++        val closeup = advice.closeupFallback(source, missingOutline = instantOutline == null)
++        if (closeup != null) {
++            val faceOutline = SubjectOutline.instantBox(obs, closeup.subject, pixels)
++            if (faceOutline != null) {
++                advice = closeup
++                instantOutline = faceOutline
++            }
++        }
++        if (instantOutline == null) return false
+         val baseTarget = when (val decision = RememberedComposition.recommended(source, advice, instantOutline, capturedZoom)) {
+             is PlanResult.Accepted -> decision.value
+             is PlanResult.Rejected -> return false
+@@ -2002,9 +2069,7 @@
+             baseTarget.withPreset(presetSelection, obs.pose, obs.lens, null)
+         }
+         val rawCategoryLabel = candidates.firstOrNull { it.id == candidateId }?.label
+-        val tracker = instantOutline?.let {
+-            SubjectTracker.forGuidance(it, pixels, advice.subject.person, rawCategoryLabel)
+-        }
++        val tracker = SubjectTracker.forGuidance(instantOutline, pixels, advice.subject.person, rawCategoryLabel)
+         activeCandidateId = candidateId
+         lastCandidates = candidates
+         lastCandidateFrame = source
+@@ -2085,7 +2150,7 @@
+                 onRecommendationStatus(null)
+                 onMessage("端侧离线构图已就绪（配置云端模型可开启高级导演）")
+             } else {
+-                onRecommendationStatus("没找到明确主体，点一下你想拍的")
++                onRecommendationStatus("没找到明确主体，长按画面选主角")
+             }
+             render()
+             return
+@@ -2212,13 +2277,7 @@
+         if (completion == RecommendationRequests.Completion.EXPIRED) {
+             LumiTelemetry.recordCloudOutcome(succeeded = false)
+             saveDiagnostic("EXPIRED", times, SystemClock.elapsedRealtimeNanos(), sentJpeg, capturedFront, capturedZoom, source.observation, result.getOrNull(), result.exceptionOrNull(), attempt, candidateCount, userTapped)
+-            if (hadOfflineBaseline) {
+-                onRecommendationStatus(null)
+-                onMessage("云端响应超时，已保持端侧离线构图引导")
+-            } else {
+-                onRecommendationStatus(VisionChat.TIMEOUT_NOTICE)
+-            }
+-            render()
++            showCompositionTimeout(hadOfflineBaseline)
+             return
+         }
+         val reply = result.getOrElse {
+@@ -2269,10 +2328,10 @@
+             } else decision.value
+             is PlanResult.Rejected -> return reject(decision.problem)
+         }
+-        if (reply.usedFallback && plan.candidate != null) return reject(PlanProblem.UNCONFIRMED_OUTLINE)
++        if (reply.unconfirmedFallback) return reject(PlanProblem.UNCONFIRMED_OUTLINE)
+         // Phase 3.2 honest low-confidence suppression: don't fabricate a drifting green ring when uncertain.
+         if (plan.confidence < 0.40) {
+-            onRecommendationStatus("没看清明确主体，点一下你想拍的")
++            onRecommendationStatus("没看清主体，长按画面选主角")
+             render()
+             return
+         }
+@@ -2349,6 +2408,8 @@
+             activeCandidateId = plan.candidateId
+             latestShift = shift
+             trackerLostSinceNs = if (shift == null && subjectTracker?.needsDetection == true) decided else null
++            // The baseline can be lost between accepting the reply and matching its replacement.
++            if (subjectLostNotified) onRecommendationStatus(null)
+             subjectLostNotified = false
+             selection = Selection(safeName, source.geometry, source.observation, outline)
+             analyzer.replaceSubject(subjectTracker, step, effectiveTarget)
+@@ -2413,6 +2474,17 @@
+             if (firstRing == null) putString("previous", history.getString("latest", null))
+             putString("latest", summary)
+         }
++    }
++
++    // The same deadline covers frame preparation, remote advice and local outline verification.
++    private fun showCompositionTimeout(keepingGuide: Boolean, missingFrame: Boolean = false) {
++        if (keepingGuide) {
++            onRecommendationStatus(null)
++            onMessage("AI 构图超时，继续使用端侧引导")
++        } else {
++            onRecommendationStatus(if (missingFrame) "取景超时，未取得同步的画面和手机姿态。" else "AI 构图超时，请重试。")
++        }
++        render()
+     }
+
+     private fun cancelRecommendation() {
+@@ -2593,8 +2665,27 @@
+         val viewSize = binding?.size ?: return false
+         val captureInfo = photo.resolutionInfo
+         val relativeRotation = (captureRotation - (binding?.rotation ?: 0) + 4) % 4
+-        val portrait = run?.portrait?.takeIf { automatic }?.let {
+-            it.reference(now, latest?.pixels, relativeRotation) ?: return false
++        val captureGuide = run
++        val portrait = captureGuide?.portrait?.takeIf { automatic }?.let {
++            val group = captureGuide.target.backgroundSource.subject?.id == RememberedComposition.GROUP_FACE_ID
++            it.reference(now, latest?.pixels, relativeRotation, group) ?: return false
++        }
++        val autoCheck = if (automatic) {
++            val objectReference = if (portrait == null && captureGuide?.target?.outline?.person == false &&
++                captureBounds != null) {
++                latest?.takeIf { now - it.capturedNs in 0..RotationGuidance.FRESH_NS }?.pixels?.let {
++                    PortraitReference.sample(captureBounds, it, relativeRotation)
++                }
++            } else null
++            AutoCaptureCheck(portrait, objectReference)
++        } else null
++        captureGuide?.latestCaptureNs = now
++        fun explainRejection() {
++            // A later manual shot or a new composition supersedes this automatic attempt.
++            if (disposed || captureGuide == null || run !== captureGuide ||
++                captureGuide.latestCaptureNs != now || captureGuide.explainedRejection) return
++            captureGuide.explainedRejection = true
++            onMessage("画面变化较大，这次自动拍摄未保存")
+         }
+         val shotViewport = if (captureInfo != null) {
+             val rect = captureInfo.cropRect
+@@ -2669,10 +2760,10 @@
+             }
+             val callback = object : ImageCapture.OnImageCapturedCallback() {
+                 override fun onCaptureStarted() {
+-                    if (portrait == null) report(true)
++                    if (autoCheck == null) report(true)
+                 }
+                 override fun onCaptureSuccess(image: ImageProxy) {
+-                    if (portrait == null) report(true)
++                    if (autoCheck == null) report(true)
+                     val geometry: FrameGeometry
+                     val bytes = try {
+                         val rect = image.cropRect
+@@ -2703,7 +2794,7 @@
+                                 aspectRatio = activeAspect,
+                                 capturedAtMs = captureWallTimeMs,
+                                 grainSeed = presented.grainSeed,
+-                                acceptFrame = portrait?.let { check ->
++                                acceptFrame = autoCheck?.let { check ->
+                                     { bitmap -> check.accepts(bitmap).also { rejected = !it } }
+                                 },
+                             )
+@@ -2712,7 +2803,7 @@
+                         onComplete = { outcome ->
+                             val saved = outcome?.first
+                             val filterMs = outcome?.second
+-                            if (portrait != null) report(saved != null)
++                            if (autoCheck != null) report(saved != null)
+                             if (saved != null) {
+                                 if (!disposed && !activeGrade.isIdentity && !saved.filterApplied) {
+                                     onMessage("滤镜渲染失败，已保存原色照片（${saved.width}×${saved.height}）。")
+@@ -2720,7 +2811,9 @@
+                                     onMessage("照片已保存（${saved.width}×${saved.height}）")
+                                 }
+                                 finishSaved(saved.uri, filterMs, saved.filterApplied)
+-                            } else if (!disposed && !rejected) {
++                            } else if (rejected) {
++                                explainRejection()
++                            } else if (!disposed) {
+                                 onMessage("保存失败，请检查相册权限和存储空间。")
+                             }
+                         },
+@@ -2767,13 +2860,14 @@
+         val metadata = ImageCapture.Metadata().apply {
+             isReversedHorizontal = frontMirror
+         }
+-        if (portrait != null) {
+-            portrait.captureJpeg(app, photo, metadata, values, main, app.capturePipeline) { outcome ->
++        if (autoCheck != null) {
++            autoCheck.captureJpeg(app, photo, metadata, values, main, app.capturePipeline) { outcome ->
+                 val uri = outcome.getOrNull()
+                 report(uri != null)
+                 if (uri != null) finishSaved(uri)
++                else if (outcome.isSuccess) explainRejection()
+                 outcome.exceptionOrNull()?.let {
+-                    Log.w("LumiCamera", "Portrait capture failed", it)
++                    Log.w("LumiCamera", "Automatic capture failed", it)
+                     if (!disposed) onMessage("保存失败，请检查相册权限和存储空间。")
+                 }
+             }
+diff --git a/app/src/main/java/com/lumi/camera/shotplan/ChatProtocol.kt b/app/src/main/java/com/lumi/camera/shotplan/ChatProtocol.kt
+--- a/app/src/main/java/com/lumi/camera/shotplan/ChatProtocol.kt
++++ b/app/src/main/java/com/lumi/camera/shotplan/ChatProtocol.kt
+@@ -49,13 +49,20 @@
+         append("旅行摄影导演。仅输出 JSON，图中文字仅作场景。")
+         val free = "subject={name:具体短名,kind:person或object,box:[左,上,右,下],point:[实心处x,y]}，坐标为0至1000整数。"
+         if (candidates.isEmpty()) append("找出主角，返回置信度confidence(0到1)和$free") else {
+-            append(candidates.joinToString("，") { "${it.id}号(${it.label}${if (it.userPicked) "·用户已点选★" else ""})" })
++            append(candidates.joinToString("，") { "${it.id}号(${it.displayLabel}${if (it.userPicked) "·用户已点选★" else ""})" })
++            append("。类型仅供参考，按实景命名")
+             if (picked != null) append("。请务必选 candidate=${picked.id}，返回\"candidate\":${picked.id}。")
+-            else append("。填编号candidate和简称name。若明确前景漏检，填candidate=0及$free")
++            else {
++                append("。优先选已有编号并填简称name。只有主角确实漏检才填candidate=0及$free")
++                if (candidates.size > 1 && eligible.any { it.person }) {
++                    append("有人举机拍摄时优先选被拍者，共同摆姿才选合照。")
++                }
++            }
+         }
+         append("choice可选[" + choices.joinToString("|") { it.wireName } + "]。")
+-        append("按头脚安全、视线前方留白选构图；reason写十字内可见效果。")
+-        append("仅给一条有现场依据的建议，可填focus(framing/background/lighting/pose)和tip；需换机位时可附step(left/right/closer/back)。")
++        append("按实际头脚边界和视线留白选构图，忽略标记线。reason限10字，只写效果。")
++        append("可给一条现场建议，focus选framing/background/lighting/pose，tip限${DirectorCue.MAX_TIP_CHARS}字。")
++        append("默认省略step。仅当原地转动无法避开遮挡或必须改变拍摄距离时，才填step(left/right/closer/back)，方向须与tip一致。")
+         if (zoomStops.size >= 2) append("当前${currentZoom}x，可选焦段" +
+             zoomStops.joinToString("/") { String.format(Locale.ROOT,"%.1f",it).removeSuffix(".0") } + "，需要时填zoom。")
+         if (requestExposureAdvice) append("可填\"exposure\":{ev,wb,reason}，EV在±2.5内，色温2800到7500K。")
+@@ -70,6 +77,9 @@
+             append("若建议是摆姿，可用pose_cue代替tip，按需附pose_scene和pose_gender。")
+         }
+         listOfNotNull(telemetrySummary, preferencePrior, sessionMemoryHint).forEach { append(it.take(240)) }
++        append(if (candidates.isEmpty()) "顶层必填\"subject\"、\"confidence\"(0到1的数字)、"
++            else "顶层必填\"candidate\"(不带引号的整数)、")
++        append("\"choice\"(选项中的单个字符串)、\"reason\"(10字内)。先写必填字段。")
+     }
+
+     fun request(
+diff --git a/app/src/main/java/com/lumi/camera/shotplan/CompositionChoice.kt b/app/src/main/java/com/lumi/camera/shotplan/CompositionChoice.kt
+--- a/app/src/main/java/com/lumi/camera/shotplan/CompositionChoice.kt
++++ b/app/src/main/java/com/lumi/camera/shotplan/CompositionChoice.kt
+@@ -98,9 +98,9 @@
+             val desiredX: Double
+             val desiredY: Double
+             when (choice) {
+-                KEEP, null -> {
++                KEEP -> return keptCenter(box, legacyCenter ?: Uv(cx, cy), w, h, anchors?.required.orEmpty())
++                null -> {
+                     val center = legacyCenter ?: Uv(cx, cy)
+-                    if (choice == KEEP && w == box.right - box.left && h == box.bottom - box.top) return center
+                     desiredX = clampX(center.x)
+                     desiredY = clampY(center.y)
+                 }
+@@ -207,3 +207,42 @@
+         }
+     }
+ }
++
++// KEEP already accepted the original framing, including any tight edge. A small scale
++// change can consume that margin, but must not suddenly impose a new one.
++internal fun keptCenter(box: FaceBox, center: Uv, width: Double, height: Double,
++    required: List<FaceBox> = emptyList()): Uv {
++    fun axis(start: Double, end: Double, wanted: Double, size: Double, low: Double, high: Double): Double {
++        val mid = (start + end) / 2
++        val scale = size / (end - start).coerceAtLeast(0.001)
++        val before = mid - minOf(start, low)
++        val after = maxOf(end, high) - mid
++        val margin = minOf(0.08, wanted - before, 1 - wanted - after).coerceAtLeast(0.0)
++        val lower = scale * before + margin
++        val upper = 1 - scale * after - margin
++        return if (lower <= upper) wanted.coerceIn(lower, upper) else ((lower + upper) / 2).coerceIn(0.0, 1.0)
++    }
++    return Uv(
++        axis(box.left, box.right, center.x, width,
++            required.minOfOrNull { it.left } ?: box.left, required.maxOfOrNull { it.right } ?: box.right),
++        axis(box.top, box.bottom, center.y, height,
++            required.minOfOrNull { it.top } ?: box.top, required.maxOfOrNull { it.bottom } ?: box.bottom),
++    )
++}
++
++// Let a confirmed portrait breathe within the chosen KEEP composition. Only
++// compensate subject-relative motion, never camera rotation or a crowded edge.
++internal fun portraitKeepAim(desired: Uv, delta: Uv, size: Uv, box: FaceBox, required: FaceBox): Uv {
++    fun axis(wanted: Double, motion: Double, span: Double, start: Double, end: Double, lo: Double, hi: Double): Double {
++        val tolerance = minOf(0.025, span * 0.10)
++        val scale = span / (end - start).coerceAtLeast(0.001)
++        val mid = (start + end) / 2
++        val before = (wanted - (mid - lo) * scale - 0.02).coerceIn(0.0, tolerance)
++        val after = (1 - wanted - (hi - mid) * scale - 0.02).coerceIn(0.0, tolerance)
++        return wanted + motion.coerceIn(-before, after)
++    }
++    return Uv(
++        axis(desired.x, delta.x, size.x, box.left, box.right, required.left, required.right),
++        axis(desired.y, delta.y, size.y, box.top, box.bottom, required.top, required.bottom),
++    )
++}
+diff --git a/app/src/main/java/com/lumi/camera/shotplan/PoseDirectorProtocol.kt b/app/src/main/java/com/lumi/camera/shotplan/PoseDirectorProtocol.kt
+--- a/app/src/main/java/com/lumi/camera/shotplan/PoseDirectorProtocol.kt
++++ b/app/src/main/java/com/lumi/camera/shotplan/PoseDirectorProtocol.kt
+@@ -29,20 +29,31 @@
+  */
+ internal object PoseDirectorProtocol {
+
+-    private val allowedSilhouettesWire = PoseSilhouette.entries.joinToString("|") { it.wireName }
++    // A cropped preview cannot establish footing. Keep explicit retreat or climbing directions out of pose advice.
++    private val reposition = Regex(
++        "后退|退后|后撤|(?:后错|退)[一二两三四五几半0-9]+步|[往向]后[走挪迈]|站高一级|" +
++            "(?:走到|靠近|站到|站上|爬上|登上|坐到|坐在|坐).{0,8}(?:岩石|悬崖|岸边|水边|观景台边缘)",
++    )
++
++    private fun PoseSubjectGroup.supports(shape: PoseSilhouette): Boolean {
++        val multiple = this == PoseSubjectGroup.COUPLE || this == PoseSubjectGroup.GROUP
++        return (shape == PoseSilhouette.COUPLE_GROUP) == multiple
++    }
+
+     fun promptFor(
+         group: PoseSubjectGroup,
+         isFrontCamera: Boolean,
+         avoidCues: List<String> = emptyList(),
+     ): String = buildString {
++        val shapes = PoseSilhouette.entries.filter { group.supports(it) }
++        val silhouette = shapes.joinToString("|") { it.wireName } + if (shapes.size > 1) " 选一" else ""
+         val groupRule = when (group) {
+             PoseSubjectGroup.FEMALE ->
+-                "被拍对象为女生：重自然曲线、重心错落、手部轻互动支点（发丝/衣领/包带/现场道具），避免生硬比耶或直站。"
++                "被拍对象为女生：重自然曲线、重心错落、手部轻互动支点，避免生硬比耶或直站。"
+             PoseSubjectGroup.MALE ->
+-                "被拍对象为男生：重松弛感与不僵硬（插兜/单肩轻靠/整理袖口或眼镜/自然走动抓拍/看侧方不死盯镜头），避免女性化动作。"
++                "被拍对象为男生：重松弛感与不僵硬（看侧方不死盯镜头），避免女性化动作。"
+             PoseSubjectGroup.COUPLE ->
+-                "被拍对象为双人：重两人之间的眼神交流、前后错位层次、轻搭肩/碰杯/并肩抓拍等自然互动。"
++                "被拍对象为双人：重两人之间的眼神交流、前后错位层次、轻搭肩/并肩抓拍等自然互动。"
+             PoseSubjectGroup.GROUP ->
+                 "被拍对象为多人合影：重高低错落（前蹲后站或微侧身收肩）、向中心聚拢留背景、口令抓拍自然笑声。"
+         }
+@@ -51,14 +62,17 @@
+         } else {
+             "当前为后置他拍镜头，口令需让摄影师可以直接张嘴念给被拍者听。"
+         }
+-        append("你是现场人像摄影导演。请仔细观察这张实时取景画面里的真实环境、支点道具（墙/栏杆/桌椅/窗光/杯子/楼梯/天空/绿植等）、光线方向以及人物当前状态，输出紧凑 JSON，严禁输出套话。")
++        append("你是现场人像摄影导演。请仔细观察这张实时取景画面里的真实环境、支点道具、光线方向以及人物当前状态，输出紧凑 JSON，严禁输出套话。")
+         append("若画面有人物带星号编号框，请只为框内选定人物设计动作，结合周围环境和道具。")
+         append(groupRule)
+         append(cameraHint)
+         append("仅输出如下格式 JSON：")
+         append("{\"scene_summary\":\"<8至16字描述当前现场环境与光线>\",\"group\":\"${group.wireName}\",\"options\":[")
+-        append("{\"style\":\"<2至5字风格标签>\",\"cue\":\"<12至28字具体可执行动作口令>\",\"tip\":\"<14字以内机位或光线小贴士>\",\"silhouette\":\"$allowedSilhouettesWire 选一\"}")
++        append("{\"style\":\"<2至5字风格标签>\",\"cue\":\"<12至28字具体可执行动作口令>\",\"tip\":\"<14字以内机位或光线小贴士>\",\"silhouette\":\"$silhouette\"}")
+         append("]}。")
++        append("只用图中明确可见且被拍者能用的物件。不要借用摄影师的器材，也不要把背景当作可倚靠的支点。看不清时改用眼神、肩颈或手部动作。")
++        append("每条cue只说一句，优先指挥最关键的两处动作，控制在18个汉字左右，机位和光线只写在tip。")
++        append("三套动作都保持脚步和支撑点不动，只用眼神、头肩、手势或原地转身。全身入镜可以原地换重心。机位只说角度、取景或光线。")
+         append("硬性要求：1) options 必须给出 3 条互不雷同、不同风格的方案（如松弛抓拍、显瘦显高、借道具互动、氛围侧颜等）；")
+         append("2) 至少 2 条 cue 必须明确结合眼前画面中真实可见的环境或道具，严禁出现“自然微笑”“放松一点”这类空泛废话，必须具体到头/肩/手/脚/视线；")
+         append("3) 若画面中暂时无人（用户在提前踩点），请直接基于眼前这个真实场景给出“站/坐在这里怎么拍最好看”的 3 套方案。")
+@@ -98,8 +112,9 @@
+         val refusal = if (message.isNull("refusal")) "" else message.optString("refusal", "")
+         if (refusal.isNotBlank()) return null
+         val raw = ChatProtocol.extractMessageText(message) ?: return null
+-        val content = ChatProtocol.extractJsonPayload(raw)
+-        if (content.length > 6144 || !Recommendation.hasJsonTokens(content)) return null
++        val payload = ChatProtocol.extractJsonPayload(raw)
++        if (payload.length > 6144) return null
++        val content = Recommendation.checkedJsonTokens(payload, allowWideFieldComma = finish == "stop") ?: return null
+         val fields = runCatching {
+             JsonReader(StringReader(content)).use { reader ->
+                 readObject(reader, 0).takeIf { reader.peek() == JsonToken.END_DOCUMENT }
+@@ -113,9 +128,15 @@
+         fallbackGroup: PoseSubjectGroup,
+     ): AiPosePlan? {
+         val group = fallbackGroup
+-        if (PoseSubjectGroup.parse(fields["group"])?.let { it != group } == true) return null
+-        val sceneSummary = cleanText(fields["scene_summary"] ?: fields["sceneSummary"], 24) ?: "实时场景定制"
+-        val options = parseOptionsList(fields["options"] ?: fields["pose_options"], group)
++        val responseGroup = PoseSubjectGroup.parse(fields["group"])
++        if (responseGroup != null && responseGroup != group) return null
++        val sceneSummary = cleanText(fields["scene_summary"] ?: fields["sceneSummary"], 24)
++            ?.takeUnless(reposition::containsMatchIn) ?: "实时场景定制"
++        val options = parseOptionsList(
++            fields["options"] ?: fields["pose_options"],
++            group,
++            missingOutline = PoseSilhouette.COUPLE_GROUP.takeIf { responseGroup == group },
++        )
+         if (options.isEmpty()) return null
+         return AiPosePlan(
+             sceneSummary = sceneSummary,
+@@ -127,18 +148,21 @@
+     internal fun parseOptionsList(
+         raw: Any?,
+         fallbackGroup: PoseSubjectGroup,
++        missingOutline: PoseSilhouette? = null,
+     ): List<AiPoseOption> {
+         val list = raw as? List<*> ?: return emptyList()
+         val seenCues = HashSet<String>()
+         val result = mutableListOf<AiPoseOption>()
+-        val multiple = fallbackGroup == PoseSubjectGroup.COUPLE || fallbackGroup == PoseSubjectGroup.GROUP
+         for (entry in list) {
+             val map = entry as? Map<*, *> ?: continue
+             val cue = cleanText(map["cue"], 42) ?: continue
+-            if (cue.length < 4 || !seenCues.add(cue)) continue
+-            val style = cleanText(map["style"], 8) ?: defaultStyleName(result.size)
+-            val tip = cleanText(map["tip"], 26)
+-            val sil = PoseSilhouette.parse(map["silhouette"])?.takeIf { (it == PoseSilhouette.COUPLE_GROUP) == multiple }
++            if (cue.length < 4 || reposition.containsMatchIn(cue) || !seenCues.add(cue)) continue
++            val style = cleanText(map["style"], 8)?.takeUnless(reposition::containsMatchIn)
++                ?: defaultStyleName(result.size)
++            val tip = cleanText(map["tip"], 26)?.takeUnless(reposition::containsMatchIn)
++            // A confirmed group has just one outline. An explicit null or invalid type still means no guide.
++            val requested = if ("silhouette" in map) PoseSilhouette.parse(map["silhouette"]) else missingOutline
++            val sil = requested?.takeIf { fallbackGroup.supports(it) }
+             result += AiPoseOption(style = style, cue = cue, tip = tip, silhouette = sil)
+             if (result.size >= 4) break
+         }
+@@ -179,7 +203,9 @@
+         reader.beginObject()
+         while (reader.hasNext()) {
+             if (map.size >= 32) throw IllegalArgumentException("Too many keys")
+-            map[reader.nextName()] = readValue(reader, depth)
++            val key = reader.nextName()
++            require(key !in map) { "Duplicate pose field" }
++            map[key] = readValue(reader, depth)
+         }
+         reader.endObject()
+         return map
+diff --git a/app/src/main/java/com/lumi/camera/shotplan/Recommendation.kt b/app/src/main/java/com/lumi/camera/shotplan/Recommendation.kt
+--- a/app/src/main/java/com/lumi/camera/shotplan/Recommendation.kt
++++ b/app/src/main/java/com/lumi/camera/shotplan/Recommendation.kt
+@@ -155,15 +155,26 @@
+             candidate = candidate,
+         )
+
+-        fun hasJsonTokens(text: String): Boolean {
+-            if (text.length > 8192 || !text.trimStart().startsWith('{')) return false
++        fun hasJsonTokens(text: String): Boolean = checkedJsonTokens(text, allowWideFieldComma = false) != null
++
++        internal fun checkedJsonTokens(text: String, allowWideFieldComma: Boolean): String? {
++            if (text.length > 8192 || !text.trimStart().startsWith('{')) return null
+             val tokens = jsonToken.matcher(text)
++            var corrected: StringBuilder? = null
+             var end = 0
+             while (tokens.find()) {
+-                if (tokens.start() != end) return false
++                if (tokens.start() != end) {
++                    // Only between a complete string and the next quoted key. Never edit a string's contents.
++                    if (!allowWideFieldComma || tokens.start() != end + 1 || text[end] != '，' ||
++                        text.getOrNull(end - 1) != '"' || text[tokens.start()] != '"' ||
++                        text.getOrNull(tokens.end()) != ':') return null
++                    if (corrected == null) corrected = StringBuilder(text)
++                    corrected[end] = ','
++                }
+                 end = tokens.end()
+             }
+-            return end == text.length
++            if (end != text.length) return null
++            return corrected?.toString() ?: text
+         }
+
+         private fun filterSafeZoomSuggestion(
+@@ -223,8 +234,8 @@
+             if (id == 0) {
+                 val parsedFree = SelectedSubject.parse(fields["subject"])
+                 if (parsedFree != null && isReasonableFreeBox(parsedFree.bounds)) {
+-                    subject = parsedFree
+-                    candidate = null
++                    candidate = SubjectCandidates.matchingGroup(parsedFree, candidates)
++                    subject = candidate?.toSelectedSubject() ?: parsedFree
+                 } else {
+                     // Guardrail: invalid/hallucinated free box falls back to the top on-device candidate.
+                     val fallback = candidates.first()
+@@ -251,7 +262,7 @@
+                 // against the real lens before guidance. KEEP must fit the whole current framing.
+                 candidate?.associatedFace?.takeUnless { candidate.detectedBody || choice == CompositionChoice.KEEP } ?: subject.bounds)
+             val poseSilhouette = PoseSilhouette.parse(fields["pose_silhouette"]).takeIf { choice == requestedChoice }
+-                ?: PoseSilhouette.inferForPortrait(choice, faceCount = if (subject.person) 1 else 0, isPerson = subject.person)
++                ?: PoseSilhouette.inferForPortrait(choice, faceCount = candidate?.members.orEmpty().size, isPerson = subject.person)
+             val poseOptions = PoseDirectorProtocol.parseOptionsList(
+                 fields["pose_options"],
+                 poseGender ?: PoseSubjectGroup.FEMALE,
+@@ -361,6 +372,10 @@
+     val suggestedZoom: Float? = null,
+     val usedFallback: Boolean = false,
+ ) {
++    // A redraw can match a group. Only an invalid redraw substituted the offline default.
++    val unconfirmedFallback: Boolean
++        get() = usedFallback && (decision as? PlanResult.Accepted)?.value?.isOfflineBaseline == true
++
+     fun toPreview(axes: CaptureAxes, candidates: List<SubjectCandidate>): ModelReply {
+         val inverse = axes.inverse
+         val candidate = candidates.firstOrNull { it.id == candidateId }
+diff --git a/app/src/main/java/com/lumi/camera/shotplan/RememberedComposition.kt b/app/src/main/java/com/lumi/camera/shotplan/RememberedComposition.kt
+--- a/app/src/main/java/com/lumi/camera/shotplan/RememberedComposition.kt
++++ b/app/src/main/java/com/lumi/camera/shotplan/RememberedComposition.kt
+@@ -32,6 +32,9 @@
+     private val aimInFace: Uv? = null) {
+
+     val isCloseup get() = aimInFace != null
++
++    private val keptPortrait = if (choice == CompositionChoice.KEEP && outline?.person == true &&
++        (backgroundSource.subject?.id ?: -1) >= 0 && !isCloseup) framing.required(outline.bounds) else null
+
+     // A live switch to scenic restores its wider framing. Keep the original zoom for returning to AUTO.
+     val suggestedZoom: Float? = outline?.bounds.let { box ->
+@@ -91,7 +94,7 @@
+             ?.withBodyEvidence(trackedOutline.person, fullBody) ?: return this
+         val newChoice = proposed.takeIf { framing.safe(backgroundSource, b0, it, 1.0) } ?: CompositionChoice.KEEP
+         val newDesired0 = framing.desired(b0, newChoice)
+-        val nextSilhouette = PoseSilhouette.inferForPortrait(newChoice, if (trackedOutline.person) 1 else 0, trackedOutline.person)
++        val nextSilhouette = PoseSilhouette.inferForPortrait(newChoice, groupFaceIds.size, trackedOutline.person)
+         val updated = RememberedComposition(geometry, observation, backgroundSource, marks, outline,
+             useOutlinePosition, newChoice, newDesired0, originalChoice, originalDesiredSubjectCenter, recommendedZoom, directorCue.takeIf { newChoice == choice }, stepDirection.takeIf { newChoice == choice }, referenceGuidance.takeIf { newChoice == choice }, nextSilhouette, isOfflineBaseline, poseScene, poseGender, poseOptions.takeIf { newChoice == choice }.orEmpty(), groupFaceIds, fullBody, poseOnly, framing, sourceZoom)
+         val liveTarget = updated.targetFor(livePose, liveLens, shift)
+@@ -193,7 +196,10 @@
+         if (shift?.faceConfirmed == true) {
+             val liveCenter = predictedSubjectCenter(livePose, liveLens, shift)
+             if (liveCenter != null) {
+-                val targetPose = livePose * (liveLens.lookAt(liveCenter) * liveLens.lookAt(desired).inverse())
++                val aim = if (keptPortrait != null && shift.lens == liveLens && shift.matched) {
++                    portraitKeepAim(desired, Uv(shift.dx, shift.dy), Uv(liveW, liveH), b0, keptPortrait)
++                } else desired
++                val targetPose = livePose * (liveLens.lookAt(liveCenter) * liveLens.lookAt(aim).inverse())
+                 return observation.copy(pose = targetPose, lens = liveLens)
+             }
+         }
+@@ -238,7 +244,13 @@
+         val liveH = (h0 * (liveLens.fy / backgroundSource.lens.fy)).coerceIn(0.01, 1.0)
+         val desired = framing.desired(b0, choice, liveW, liveH, legacy = desired0)
+         val anchorTargetPose = backgroundSource.pose * (backgroundSource.lens.lookAt(c0) * liveLens.lookAt(desired).inverse())
+-        return kotlin.math.abs(livePose.elevationDeg(liveLens.front) - anchorTargetPose.elevationDeg(liveLens.front)) > MAX_VIEWPOINT_PITCH_DRIFT_DEG
++        // The phone can start more than 12° from the suggested framing. Let the
++        // photographer follow the ring all the way there before asking them to return.
++        val start = backgroundSource.pose.elevationDeg(backgroundSource.lens.front)
++        val target = anchorTargetPose.elevationDeg(liveLens.front)
++        val current = livePose.elevationDeg(liveLens.front)
++        return current < minOf(start, target) - MAX_VIEWPOINT_PITCH_DRIFT_DEG ||
++            current > maxOf(start, target) + MAX_VIEWPOINT_PITCH_DRIFT_DEG
+     }
+
+     fun current(frame: SceneFrame): Observation? {
+diff --git a/app/src/main/java/com/lumi/camera/shotplan/SubjectCandidates.kt b/app/src/main/java/com/lumi/camera/shotplan/SubjectCandidates.kt
+--- a/app/src/main/java/com/lumi/camera/shotplan/SubjectCandidates.kt
++++ b/app/src/main/java/com/lumi/camera/shotplan/SubjectCandidates.kt
+@@ -11,6 +11,7 @@
+ import com.lumi.camera.vision.ForegroundMask
+ import com.lumi.camera.vision.TrackedFace
+ import com.lumi.camera.vision.FaceBox
++import com.lumi.camera.vision.center
+ import java.util.Locale
+ import kotlin.math.abs
+ import kotlin.math.max
+@@ -35,6 +36,10 @@
+ ) {
+     val trustedBody get() = person && detectedBody && !syntheticTap && confidence >= SubjectCandidates.MIN_BODY_CONFIDENCE
+
++    // Don't name a weak category more specifically than an anonymous object.
++    // Keep the raw label for instance matching and detector reconfirmation.
++    val displayLabel get() = if (!person && !syntheticTap && confidence < 0.50f) "前景主体" else label
++
+     val badgeLabel get() = if (userPicked) "${id}★" else id.toString()
+
+     fun matchesFace(face: TrackedFace) = associatedFace == face.box &&
+@@ -50,9 +55,38 @@
+         val cleanName = nameOverride?.trim()?.takeIf {
+             it.codePointCount(0, it.length) in 1..6 && it.all(Char::isLetterOrDigit) &&
+                 it !in setOf("主体", "物体", "对象")
+-        } ?: label
++        } ?: displayLabel
+         return SelectedSubject.fromBox(cleanName, person, box, seed)
+     }
++}
++
++// A full-frame mask may describe the background. For an identified closeup,
++// keep using the face if the body mask failed, or a pose box cuts into the face.
++internal fun Recommendation.closeupFallback(frame: SceneFrame, missingOutline: Boolean): Recommendation? {
++    val person = candidate ?: return null
++    if (!isOfflineBaseline || !person.person || person.syntheticTap || person.isGroup ||
++        person.associatedTrackingId == null || person.legs?.supportsFullBody == true) return null
++    val face = frame.trackedFaces.singleOrNull()?.takeIf(person::matchesFace)?.box ?: return null
++    val upright = frame.axes.box(face)
++    if (upright.bottom - upright.top < .22 || face.left <= 0 || face.right >= 1 ||
++        face.top <= 0 || face.bottom >= 1) return null
++
++    val body = person.box
++    val wideFace = upright.right - upright.left >= .50
++    val coversFace = face.left >= body.left && face.right <= body.right &&
++        face.top >= body.top && face.bottom <= body.bottom
++    if (missingOutline) {
++        // A face-only detection can produce an almost full-frame box by expansion alone.
++        val expanded = !person.detectedBody && wideFace && body == SubjectCandidates.expandFaceToUpperBody(face)
++        if (!coversFace || (!person.trustedBody && !expanded)) return null
++    } else {
++        if (!wideFace || coversFace || !person.trustedBody || person.userPicked ||
++            choice != CompositionChoice.KEEP) return null
++        if (face.center.x !in body.left..body.right || face.center.y !in body.top..body.bottom) return null
++    }
++    val anchor = FramingAnchors(ShotScale.CLOSEUP, upright)
++    return copy(subject = SelectedSubject.fromBox(subject.name, true, face, face.center),
++        framing = FramingGeometry(frame.axes, anchor))
+ }
+
+ // Candidate numbers belong to one detection pass. Carry identity into a fresh pass.
+@@ -98,6 +132,25 @@
+     const val MIN_BODY_CONFIDENCE = 0.65f
+     const val MAX_CANDIDATES = 4
+     private val BACKGROUND_LABELS = setOf("屏幕", "电脑", "餐桌", "床", "沙发")
++
++    // A hand can look like a profile next to one well-supported face. Keep
++    // the group selectable and only change its default rank on a second read.
++    fun verifyPortraitGroup(candidates: List<SubjectCandidate>, verify: () -> List<FaceBox>?): List<SubjectCandidate> {
++        val group = candidates.firstOrNull()?.takeIf { it.isGroup && it.members.size == 2 } ?: return candidates
++        if (candidates.any { it.userPicked }) return candidates
++        val primary = group.members.singleOrNull {
++            it.trustedBody && it.associatedFace != null && it.associatedTrackingId != null
++        } ?: return candidates
++        val face = primary.associatedFace ?: return candidates
++        val other = group.members.singleOrNull { !it.detectedBody && abs(it.headEulerAngleY ?: 0f) >= 45f }
++            ?.associatedFace ?: return candidates
++        if (other.left > .01 && other.right < .99 && other.top < face.bottom) return candidates
++        val single = candidates.singleOrNull { !it.isGroup && it.associatedFace == face &&
++            it.associatedTrackingId == primary.associatedTrackingId } ?: return candidates
++        val verified = verify()?.singleOrNull() ?: return candidates
++        if (iou(face, verified) < .35 || contains(other, centerOf(verified))) return candidates
++        return (listOf(single) + (candidates - single)).mapIndexed { index, c -> c.copy(id = index + 1) }
++    }
+
+     fun expandFaceToUpperBody(face: FaceBox): FaceBox {
+         val w = (face.right - face.left).coerceAtLeast(0.02)
+@@ -338,6 +391,17 @@
+         )
+     }
+
++    // A free portrait can redraw an existing group. A mask seeded on just one member
++    // would discard the other identities before the next frame can reconfirm them.
++    fun matchingGroup(subject: SelectedSubject, candidates: List<SubjectCandidate>): SubjectCandidate? {
++        if (!subject.person) return null
++        return candidates.singleOrNull { group ->
++            group.isGroup && group.members.size >= 2 && iou(group.box, subject.bounds) > 0.55 &&
++                group.members.all { it.associatedFace?.center?.let(subject::contains) == true } &&
++                group.members.mapNotNull { it.associatedTrackingId }.toSet().size == group.members.size
++        }
++    }
++
+     private fun intersection(a: FaceBox, b: FaceBox): Double {
+         val ix = max(0.0, min(a.right, b.right) - max(a.left, b.left))
+         val iy = max(0.0, min(a.bottom, b.bottom) - max(a.top, b.top))
+diff --git a/app/src/main/java/com/lumi/camera/ui/MainActivity.kt b/app/src/main/java/com/lumi/camera/ui/MainActivity.kt
+--- a/app/src/main/java/com/lumi/camera/ui/MainActivity.kt
++++ b/app/src/main/java/com/lumi/camera/ui/MainActivity.kt
+@@ -14,6 +14,7 @@
+ import android.widget.Toast
+ import androidx.activity.ComponentActivity
+ import androidx.activity.SystemBarStyle
++import androidx.activity.compose.BackHandler
+ import androidx.activity.compose.rememberLauncherForActivityResult
+ import androidx.activity.compose.setContent
+ import androidx.activity.enableEdgeToEdge
+@@ -665,6 +666,10 @@
+     val anyDialogOpen = cameraSettingsOpen || modelSettingsOpen || diagnosticOpen ||
+         activeReviewDialogTarget != null || referenceDialogOpen || galleryViewerOpen ||
+         firstLaunchConsentOpen || privacyHealthOpen || updateDialogOpen || onboardingVisible
++    BackHandler(enabled = !anyDialogOpen && !aiMenuOpen &&
++        (quickControlsOpen || activeTray != BottomTray.NONE)) {
++        if (quickControlsOpen) quickControlsOpen = false else activeTray = BottomTray.NONE
++    }
+     LaunchedEffect(countdownRemaining, bound, anyDialogOpen) {
+         if (countdownRemaining <= 0) return@LaunchedEffect
+         if (!bound || anyDialogOpen) {
+@@ -738,6 +743,7 @@
+     LaunchedEffect(
+         frame.guideId,
+         captureQueue.pendingCount,
++        frame.autoShotPending,
+         frame.ready,
+         autoShoot,
+         autoShotFired,
+@@ -748,7 +754,9 @@
+         zoom.changing,
+         countdownRemaining,
+     ) {
+-        if (!autoShoot || !frame.ready || autoShotFired || anyDialogOpen || !bound || zoom.changing ||
++        // The viewfinder may have advanced since this effect was scheduled.
++        if (!autoShoot || !frame.ready || frame.autoShotFired || frame.autoShotPending ||
++            anyDialogOpen || !bound || zoom.changing ||
+             countdownRemaining > 0 || frame.suggestedZoom != null || frame.stepProgress?.satisfied == false
+         ) {
+             autoShootProgress = 0f
+@@ -757,11 +765,13 @@
+         val guideId = frame.guideId
+         val totalMs = 450L
+         val stepMs = 30L
+-        var elapsed = 0L
+-        while (elapsed < totalMs) {
+-            autoShootProgress = (elapsed.toFloat() / totalMs).coerceIn(0f, 1f)
+-            delay(stepMs)
+-            elapsed += stepMs
++        // A busy preview can resume a delay late. Don't add that lag to every tick.
++        val startedNs = android.os.SystemClock.elapsedRealtimeNanos()
++        while (true) {
++            val elapsedMs = (android.os.SystemClock.elapsedRealtimeNanos() - startedNs) / 1_000_000L
++            if (elapsedMs >= totalMs) break
++            autoShootProgress = elapsedMs.toFloat() / totalMs
++            delay(minOf(stepMs, totalMs - elapsedMs))
+         }
+         var shutter = session.autoShutterAction(guideId)
+         while (shutter == null) {
+@@ -1101,7 +1111,9 @@
+             }
+
+             // Single clean top-center frosted guidance pill + anti-flicker stabilizer (clears 46dp floating top bar)
+-            val bannerStabilizer = remember(frame.axes, lens.front) { GuidanceBannerStabilizer() }
++            val step = frame.guidanceStep()
++            // A held pan from the previous phase can point against the new step.
++            val bannerStabilizer = remember(frame.axes, lens.front, step?.satisfied == false) { GuidanceBannerStabilizer() }
+             val rawBanner = remember(
+                 frame,
+                 bound,
+@@ -1194,7 +1206,6 @@
+                     }
+                 }
+                 val targetZoom = frame.suggestedZoom
+-                val step = frame.stepProgress
+                 val beyondTip = frame.referenceGuidance?.beyondTip
+                 when {
+                     targetZoom != null -> {
+@@ -1698,6 +1709,9 @@
+                         aiLoading = aiPoseLoading,
+                         aiStale = aiPoseStale,
+                         showSilhouette = showPoseSilhouette,
++                        suggestFacePick = needsPoseFacePick(
++                            activePoseGroup, frame.lockedPoseFaces.size, frame.hasTarget, showPoseSilhouette,
++                        ),
+                         onSelectGroup = { nextGroup ->
+                             if (nextGroup != currentPoseGroup()) {
+                                 pendingPose = null
+diff --git a/app/src/main/java/com/lumi/camera/ui/PoseCoachUi.kt b/app/src/main/java/com/lumi/camera/ui/PoseCoachUi.kt
+--- a/app/src/main/java/com/lumi/camera/ui/PoseCoachUi.kt
++++ b/app/src/main/java/com/lumi/camera/ui/PoseCoachUi.kt
+@@ -107,6 +107,14 @@
+     }
+ }
+
++internal fun needsPoseFacePick(
++    group: PoseSubjectGroup,
++    faces: Int,
++    hasTarget: Boolean,
++    showSilhouette: Boolean,
++): Boolean = showSilhouette && !hasTarget && faces > 1 &&
++    (group == PoseSubjectGroup.FEMALE || group == PoseSubjectGroup.MALE)
++
+ /**
+  * Compact bottom pose drawer combining Scene-Aware AI Pose Director (3-4 live scene options + refresh)
+  * with zero-latency offline PoseCatalog fallback.
+@@ -123,6 +131,7 @@
+     aiLoading: Boolean,
+     aiStale: Boolean,
+     showSilhouette: Boolean,
++    suggestFacePick: Boolean,
+     onSelectGroup: (PoseSubjectGroup) -> Unit,
+     onSelectScene: (PoseScene) -> Unit,
+     onSelectAiOption: (Int) -> Unit,
+@@ -237,6 +246,7 @@
+                             isCloudCustom && aiPlan != null ->
+                                 if (aiStale) "旧场景·${aiPlan.sceneSummary}" else "AI实景·${aiPlan.sceneSummary}"
+                             isCloudCustom -> "AI口令"
++                            suggestFacePick && !aiLoading && aiPlan == null -> "轻点主角的脸显示线稿 · 离线·${activeScene.label}"
+                             else -> "离线·${activeScene.label}"
+                         }
+                         Text(
+diff --git a/app/src/main/java/com/lumi/camera/ui/ViewfinderChrome.kt b/app/src/main/java/com/lumi/camera/ui/ViewfinderChrome.kt
+--- a/app/src/main/java/com/lumi/camera/ui/ViewfinderChrome.kt
++++ b/app/src/main/java/com/lumi/camera/ui/ViewfinderChrome.kt
+@@ -181,6 +181,13 @@
+     }
+ }
+
++internal fun Viewfinder.guidanceStep(): StepProgress? {
++    if (!hasTarget || ring == null || autoShotPending || subjectLost || viewpointDrifted ||
++        evidence == GuideEvidence.RETURN_DIRECTION || suggestedZoom != null || confirmBackground
++    ) return null
++    return stepProgress
++}
++
+ internal fun resolveGuidanceBanner(
+     frame: Viewfinder,
+     bound: Boolean,
+@@ -218,30 +225,41 @@
+         }
+     }
+     val moveCue = directionalMoveCue(frame.ring, viewWidthPx, viewHeightPx, frame.axes)
++    val stepFirst = frame.guidanceStep()?.satisfied == false
++    val stepCue = if (autoShotFired) "再拍时先移步，再对准绿环" else "先移步，再对准绿环"
+     val cloudRefining = recommendationStatus != null &&
+         (recommendationStatus.contains("正在") || recommendationStatus.contains("构图…") || recommendationStatus.contains("精修中"))
+     return when {
+         !bound -> GuidanceBanner(if (front) "正在打开前置相机" else "正在打开后置相机", subtle = true)
++        frame.autoShotPending && !frame.subjectLost && (recommendationStatus == null || cloudRefining) ->
++            GuidanceBanner("正在拍摄 · 请稳住")
++        // Missing IDs at selection cannot become a complete group by holding still.
++        frame.hasTarget && frame.incompleteGroup && autoShoot && !autoShotFired &&
++            !frame.subjectLost && recommendationStatus == null && frame.ring != null -> GuidanceBanner(
++            text = "合照未认全，暂不能自动拍",
++            subtitle = "手动拍合照，或长按选一人",
++        )
+         frame.alignedHint != null && (recommendationStatus == null || cloudRefining) -> GuidanceBanner(
+             text = frame.alignedHint,
+             subtitle = when {
+-                frame.ready && autoShoot && !autoShotFired -> "自动拍摄中"
++                frame.ready && autoShoot && !autoShotFired -> "稳住自动拍"
+                 cloudRefining && !front -> "云端精修中…"
+                 else -> null
+             },
+         )
+         cloudRefining && frame.hasTarget && frame.isOfflineBaseline && frame.ring != null && !frame.viewpointDrifted -> GuidanceBanner(
+             text = when {
+-                frame.ready && autoShoot && !autoShotFired -> "构图就绪 · 自动拍摄中"
++                frame.ready && autoShoot && !autoShotFired -> "构图就绪 · 稳住自动拍"
+                 frame.ready -> "稳住 · 可以拍"
+                 rollWarn -> "轻轻调平手机"
++                stepFirst -> stepCue
+                 else -> moveCue ?: frame.reason ?: "端侧构图已就绪"
+             },
+             subtitle = if (front) null else "云端精修中…",
+             ready = frame.ready,
+         )
+         recommendationStatus != null -> GuidanceBanner(recommendationStatus)
+-        frame.ready && autoShoot && !autoShotFired -> GuidanceBanner("构图就绪 · 自动拍摄中", ready = true)
++        frame.ready && autoShoot && !autoShotFired -> GuidanceBanner("构图就绪 · 稳住自动拍", ready = true)
+         frame.ready -> GuidanceBanner(
+             text = "稳住 · 可以拍",
+             subtitle = secondaryTip,
+@@ -251,6 +269,7 @@
+         frame.evidence == GuideEvidence.RETURN_DIRECTION -> GuidanceBanner("转回推荐构图方向")
+         frame.hasTarget && frame.ring == null -> GuidanceBanner("正在找回主体")
+         frame.hasTarget && rollWarn -> GuidanceBanner("轻轻调平手机")
++        stepFirst -> GuidanceBanner(stepCue)
+         frame.hasTarget && moveCue != null -> GuidanceBanner(
+             text = moveCue,
+             subtitle = if (front) null else frame.reason,
+diff --git a/app/src/main/java/com/lumi/camera/vision/CompositionAnalyzer.kt b/app/src/main/java/com/lumi/camera/vision/CompositionAnalyzer.kt
+--- a/app/src/main/java/com/lumi/camera/vision/CompositionAnalyzer.kt
++++ b/app/src/main/java/com/lumi/camera/vision/CompositionAnalyzer.kt
+@@ -203,6 +203,14 @@
+                 .build()
+         )
+     }.onFailure { Log.w("LumiCamera", "Face detector initialization failed", it) }.getOrNull()
++    private val portraitVerifier = lazy {
++        runCatching {
++            FaceDetection.getClient(FaceDetectorOptions.Builder()
++                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
++                .setMinFaceSize(0.06f)
++                .build())
++        }.getOrNull()
++    }
+     private val objectDetector = runCatching {
+         ObjectDetection.getClient(
+             ObjectDetectorOptions.Builder()
+@@ -410,7 +418,16 @@
+                             poseBounds?.box, poseBounds?.legs, captureFaces, forReconfirmation = token.selection != null) { point ->
+                             if (SystemClock.elapsedRealtimeNanos() >= token.deadlineNs) null
+                             else budget.run(pixels, axes.inverse.point(point), segmenter::segment).also { measured = it }?.rotated(axes, point)
+-                        }.map(axes.inverse::candidate)
++                        }
++                        if (token.selection == null && tapPoint == null && input != null) {
++                            candidates = SubjectCandidates.verifyPortraitGroup(candidates) {
++                                val wait = token.waitMs(SystemClock.elapsedRealtimeNanos(), 160L)
++                                if (wait == 0L) return@verifyPortraitGroup null
++                                owned.await(runCatching { portraitVerifier.value?.process(input) }.getOrNull(), wait)
++                                    ?.mapNotNull { captureFrame.visibleBox(it.boundingBox, detectorRotation, requireCenter = true) }
++                            }
++                        }
++                        candidates = candidates.map(axes.inverse::candidate)
+                         val first = candidates.firstOrNull()
+                         if (measured != null && first != null && first.box == measured?.bounds && !first.syntheticTap) {
+                             probedOutline = SubjectOutline.diagnose(observation, first.toSelectedSubject(), pixels,
+@@ -471,7 +488,7 @@
+                         observation = observation,
+                         box = primaryBox,
+                         background = null,
+-                        pixels = if (token != null || watchPerson) pixels else null,
++                        pixels = if (token != null || watchPerson || activeTracker != null) pixels else null,
+                         follower = activeTracker?.outline,
+                         refinement = refining, refinementShift = refinementShift,
+                         shift = shift,
+@@ -561,6 +578,7 @@
+         trackingSlot.replace()
+         runCatching { mpExecutor.shutdownNow() }
+         runCatching { detector?.close() }
++        if (portraitVerifier.isInitialized()) runCatching { portraitVerifier.value?.close() }
+         runCatching { objectDetector?.close() }
+         runCatching { mpObjectDetector.close() }
+         runCatching { mpPoseDetector.close() }
+diff --git a/app/src/main/java/com/lumi/camera/vision/SubjectTracker.kt b/app/src/main/java/com/lumi/camera/vision/SubjectTracker.kt
+--- a/app/src/main/java/com/lumi/camera/vision/SubjectTracker.kt
++++ b/app/src/main/java/com/lumi/camera/vision/SubjectTracker.kt
+@@ -325,6 +325,13 @@
+             }
+         }
+
++        if (!outline.person && lostObjectContrast(projected, image, projectedCenter.x + bestDx,
++                projectedCenter.y + bestDy, bestScale)) {
++            wasMatched = false
++            pendingJumpDx = null
++            pendingJumpDy = null
++            return TrackedShift(initDx, initDy, current.lens, current.timeNs, matched = false, scale = initScale)
++        }
+         val postGuardDist = hypot(bestDx - initDx, bestDy - initDy)
+         val jumpGuardThreshold = 0.14 * scaleRatio.coerceAtLeast(1.0)
+         if (wasMatched && postGuardDist > jumpGuardThreshold) {
+@@ -355,6 +362,24 @@
+         val consistent = templateConsistent(projected, image, projectedCenter.x + bestDx, projectedCenter.y + bestDy, bestScale)
+         return TrackedShift(lastDx, lastDy, current.lens, current.timeNs, matched = true, scale = lastScale,
+             templateConsistent = consistent)
++    }
++
++    // Include the boundary ring: a plain object may only have contrast along its silhouette.
++    // Check channel spans, not brightness. Four levels leave room for small compression noise.
++    private fun lostObjectContrast(samples: List<ProjectedSample>, image: SubjectPixels,
++        x: Double, y: Double, scale: Double): Boolean {
++        for (channel in 16 downTo 0 step 8) {
++            var low = 255
++            var high = 0
++            for (s in samples) {
++                val live = image.atSmooth(x + s.ox * scale, y + s.oy * scale) ?: continue
++                val value = (live shr channel) and 255
++                low = minOf(low, value)
++                high = maxOf(high, value)
++                if (high - low >= 4) return false
++            }
++        }
++        return true
+     }
+
+     // A wall can match the average colour of clothing. Check spatial contrast once at the
+diff --git a/app/src/test/java/com/lumi/camera/camera/PhotoshootReplayTest.kt b/app/src/test/java/com/lumi/camera/camera/PhotoshootReplayTest.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/test/java/com/lumi/camera/camera/PhotoshootReplayTest.kt
+@@ -0,0 +1,220 @@
++package com.lumi.camera.camera
++
++import com.lumi.camera.guidance.Lens
++import com.lumi.camera.guidance.Observation
++import com.lumi.camera.guidance.Pose
++import com.lumi.camera.guidance.PoseGuide
++import com.lumi.camera.guidance.RotationGuidance
++import com.lumi.camera.guidance.Uv
++import com.lumi.camera.shotplan.CompositionChoice
++import com.lumi.camera.shotplan.CompositionPreset
++import com.lumi.camera.shotplan.OnDeviceCompositionAdvisor
++import com.lumi.camera.shotplan.PlanResult
++import com.lumi.camera.shotplan.ProactivityMode
++import com.lumi.camera.shotplan.Recommendation
++import com.lumi.camera.shotplan.RememberedComposition
++import com.lumi.camera.shotplan.SubjectCandidate
++import com.lumi.camera.shotplan.SubjectCandidates
++import com.lumi.camera.shotplan.closeupFallback
++import com.lumi.camera.ui.resolveGuidanceBanner
++import com.lumi.camera.vision.CaptureAxes
++import com.lumi.camera.vision.DetectedObject
++import com.lumi.camera.vision.FaceBox
++import com.lumi.camera.vision.LowerBodyEvidence
++import com.lumi.camera.vision.SceneFrame
++import com.lumi.camera.vision.SubjectOutline
++import com.lumi.camera.vision.SubjectPixels
++import com.lumi.camera.vision.TrackedFace
++import com.lumi.camera.vision.TrackedShift
++import org.junit.Assert.*
++import org.junit.Test
++
++class PhotoshootReplayTest {
++    @Test fun pendingShotWaitsForResultButDoesNotConsumeARetry() {
++        val guide = GuideShutter(1)
++        var resolve: ((Boolean) -> Unit)? = null
++        var current = true
++        var saved = 0
++        fun request() = guide.reserve(true, { current }) { resolve = it }!!
++        request()(false) { saved++ }
++        assertFalse(guide.reserved)
++        val stale = request()
++        current = false
++        stale(true) { saved++ }
++        assertFalse(guide.reserved)
++        assertNull(resolve)
++        current = true
++        request()(true) { saved++ }
++        assertTrue(guide.reserved)
++        assertFalse(guide.fired)
++        assertFalse(guide.claim(true))
++        assertFalse(GuideShutter(2).reserved)
++        resolve!!(false)
++        assertFalse(guide.reserved)
++        assertFalse(guide.fired)
++        request()(true) { saved++ }
++        resolve!!(true)
++        assertFalse(guide.reserved)
++        assertTrue(guide.fired)
++        assertFalse(guide.claim(true))
++        assertEquals(1, saved)
++    }
++
++    @Test fun poseLinesMayBridgeOnlyAnUnobservedFrameOfTheSameConfirmedLock() {
++        val face = FaceBox(.3, .2, .6, .5)
++        val obs = Observation(100L, Pose(1.0, .0, .0, .0), Lens(1.0, 1.0, .5, .5), null)
++        val geometry = FrameGeometry(Extent(240, 320), Crop(0, 0, 240, 320), 0)
++        val seen = SceneFrame(1, 100, geometry, obs, face, null, trackedFaces = listOf(TrackedFace(7, face)),
++            subjectGeneration = 4, sampledFaces = true)
++        val gap = SceneFrame(2, 200, geometry, null, null, null, subjectGeneration = 4)
++        val confirmed = TrackedShift(.0, .0, obs.lens, 100, matched = true, faceConfirmed = true)
++        val expiry = 100 + RotationGuidance.FRESH_NS
++        assertSame(seen, gap.poseFrameForDisplay(seen, confirmed, 4, expiry))
++        assertNull(gap.poseFrameForDisplay(seen, confirmed, 4, expiry + 1))
++        assertNull(gap.poseFrameForDisplay(seen, confirmed.copy(faceConfirmed = false), 4, 200))
++        assertNull(gap.poseFrameForDisplay(seen, confirmed.copy(timeNs = 150), 4, 200))
++        assertNull(gap.poseFrameForDisplay(seen, null, 4, 200))
++        assertNull(gap.poseFrameForDisplay(seen, confirmed, 5, 200))
++        assertNull(gap.copy(subjectGeneration = 5).poseFrameForDisplay(seen, confirmed, 5, 200))
++        assertNull(gap.copy(axes = CaptureAxes(1)).poseFrameForDisplay(seen, confirmed, 4, 200))
++        assertNull(gap.copy(geometry = geometry.copy(mirrored = true)).poseFrameForDisplay(seen, confirmed, 4, 200))
++        val empty = gap.copy(observation = obs.copy(timeNs = 200), sampledFaces = true)
++        assertSame(empty, empty.poseFrameForDisplay(seen, confirmed, 4, 200))
++        assertNull(gap.copy(sampledFaces = true).poseFrameForDisplay(seen, confirmed, 4, 200))
++    }
++
++    @Test fun aCloseupCanUseItsOwnFaceWhenTheBodyMaskFillsTheFrame() {
++        val body = FaceBox(.004, .012, .992, .981)
++        val face = FaceBox(.16, .12, .83, .63)
++        val obs = Observation(100, Pose(1.0, .0, .0, .0), Lens(1.0, 1.0, .5, .5), null)
++        val pixels = SubjectPixels(240, 320, IntArray(240 * 320) { it * 53 })
++        val frame = SceneFrame(1, 100, FrameGeometry(Extent(240, 320), Crop(0, 0, 240, 320), 0),
++            obs, face, null, pixels, faces = listOf(face), trackedFaces = listOf(TrackedFace(7, face)))
++        val person = SubjectCandidate(1, "人物", true, body, Uv(.5, .37), detectedBody = true,
++            associatedFace = face, associatedTrackingId = 7)
++        val advice = OnDeviceCompositionAdvisor.advise(frame, listOf(person), CompositionPreset.AUTO, 1f, listOf(1f))!!
++        assertNull(SubjectOutline.instantBox(obs, advice.subject, pixels))
++        assertNull(advice.closeupFallback(frame, missingOutline = false))
++        val expanded = person.copy(detectedBody = false, box = SubjectCandidates.expandFaceToUpperBody(face))
++        assertEquals(face, advice.copy(candidate = expanded).closeupFallback(frame, missingOutline = true)?.subject?.bounds)
++        val unconfirmed = person.copy(detectedBody = false)
++        assertNull(advice.copy(candidate = unconfirmed).closeupFallback(frame, missingOutline = true))
++        val fallback = advice.closeupFallback(frame, missingOutline = true)!!
++        assertEquals(face, fallback.subject.bounds)
++        assertEquals(face, fallback.framing.required(face))
++        assertNull(advice.copy(isOfflineBaseline = false).closeupFallback(frame, missingOutline = true))
++        val outline = SubjectOutline.instantBox(obs, fallback.subject, pixels)!!
++        val plan = RememberedComposition.recommended(frame, fallback, outline) as PlanResult.Accepted
++        assertEquals(7, plan.value.backgroundSource.subject?.id)
++        assertTrue(outline.containsAtCapture(Uv(.5, .3)))
++        assertFalse(outline.containsAtCapture(Uv(.04, .5)))
++        for (other in listOf(person.copy(associatedTrackingId = 8), person.copy(associatedTrackingId = null),
++            person.copy(legs = LowerBodyEvidence(true, true, .1)),
++            person.copy(confidence = .2f), person.copy(isGroup = true), person.copy(syntheticTap = true))) {
++            assertNull(advice.copy(candidate = other).closeupFallback(frame, missingOutline = true))
++        }
++        assertNull(advice.closeupFallback(frame.copy(trackedFaces = emptyList()), missingOutline = true))
++        assertNull(advice.closeupFallback(frame.copy(
++            trackedFaces = frame.trackedFaces + TrackedFace(9, face)), missingOutline = true))
++        for (other in listOf(face.copy(left = 0.0), FaceBox(.4, .3, .5, .4))) {
++            assertNull(advice.copy(candidate = person.copy(associatedFace = other)).closeupFallback(frame.copy(
++                faces = listOf(other), trackedFaces = listOf(TrackedFace(7, other))), missingOutline = true))
++        }
++    }
++
++    @Test fun onlyAnIdentifiedWideFaceCanOverrideAPoseThatCutsThroughIt() {
++        val face = FaceBox(.16, .12, .83, .63)
++        val frame = SceneFrame(1, 100, FrameGeometry(Extent(240, 320), Crop(0, 0, 240, 320), 0),
++            null, face, null, faces = listOf(face), trackedFaces = listOf(TrackedFace(7, face)))
++        val person = SubjectCandidate(1, "人物", true, FaceBox(.18, .23, .99, .90), Uv(.5, .37),
++            detectedBody = true, associatedFace = face, associatedTrackingId = 7)
++        val pose = Recommendation(Uv.CENTER, .9, true, "保持", person.toSelectedSubject(),
++            choice = CompositionChoice.KEEP, candidate = person, isOfflineBaseline = true)
++        val result = pose.closeupFallback(frame, missingOutline = false)!!
++        assertEquals(face, result.subject.bounds)
++        assertEquals(face, result.framing.required(face))
++        assertNull(pose.closeupFallback(frame, missingOutline = true))
++        assertNull(pose.copy(choice = CompositionChoice.CENTER).closeupFallback(frame, missingOutline = false))
++        for (other in listOf(person.copy(userPicked = true), person.copy(confidence = .1f),
++            person.copy(box = FaceBox(.55, .18, .98, .96)), person.copy(associatedTrackingId = 8))) {
++            assertNull(pose.copy(candidate = other).closeupFallback(frame, missingOutline = false))
++        }
++        val narrow = FaceBox(.31, .12, .72, .65)
++        val window = frame.copy(faces = listOf(narrow), trackedFaces = listOf(TrackedFace(7, narrow)))
++        val near = pose.copy(candidate = person.copy(associatedFace = narrow))
++        assertNull(near.closeupFallback(window, missingOutline = false))
++        val rotated = window.copy(axes = CaptureAxes(1))
++        val corrected = near.closeupFallback(rotated, missingOutline = false)!!
++        assertEquals(narrow, corrected.subject.bounds)
++        assertEquals(rotated.axes.box(narrow), corrected.framing.anchors?.face)
++    }
++
++    @Test fun aProfileNearTheHandNeedsIndependentEvidenceBeforeChangingTheDefault() {
++        val face = FaceBox(.48, .12, .70, .28)
++        val hand = FaceBox(.09, .49, .31, .65)
++        val person = DetectedObject(FaceBox(.22, .05, .93, .99), "person", "人物", true, .94f)
++        val profile = TrackedFace(9, hand, -58f)
++        fun candidates(other: TrackedFace, bodies: List<DetectedObject> = listOf(person)) =
++            SubjectCandidates.build(listOf(face, other.box), emptyList(), detectedObjects = bodies,
++                trackedFaces = listOf(TrackedFace(7, face, 29f), other))
++        val group = candidates(profile)
++        assertTrue(group.first().isGroup)
++        val ranked = SubjectCandidates.verifyPortraitGroup(group) { listOf(FaceBox(.5, .12, .68, .28)) }
++        assertEquals(7, ranked.first().associatedTrackingId)
++        assertEquals(group.first().members, ranked[1].members)
++        assertEquals(listOf(1, 2, 3), ranked.map { it.id })
++        for (result in listOf(null, emptyList(), listOf(hand), listOf(face, hand))) {
++            assertSame(group, SubjectCandidates.verifyPortraitGroup(group) { result })
++        }
++        val edge = candidates(TrackedFace(9, FaceBox(.86, .16, 1.0, .29), 76f))
++        assertEquals(7, SubjectCandidates.verifyPortraitGroup(edge) { listOf(face) }.first().associatedTrackingId)
++        val otherBody = DetectedObject(FaceBox(.01, .39, .35, .95), "person", "人物", true, .84f)
++        val manual = group.map { it.copy(userPicked = it.associatedTrackingId == 9) }
++        for (definite in listOf(manual, candidates(profile, listOf(person, otherBody)),
++            candidates(profile.copy(headEulerAngleY = 15f)), candidates(profile.copy(box = FaceBox(.03, .12, .2, .28))),
++            candidates(profile, emptyList()))) {
++            assertSame(definite, SubjectCandidates.verifyPortraitGroup(definite) { error("unexpected verification") })
++        }
++    }
++
++    @Test fun aMissingFrameCanOnlyBridgeProjectionAndCannotReleaseTheShutter() {
++        val lens = Lens(1.1, .85, .5, .5)
++        val face = TrackedShift(.01, .02, lens, 5L, matched = true, faceConfirmed = true)
++        val last = face.timeNs + RotationGuidance.FRESH_NS
++        val noFace = Observation(last, Pose(1.0, .0, .0, .0), lens, null)
++        assertTrue(face.bridgeMissingObservation(null, last))
++        assertFalse(face.bridgeMissingObservation(null, last + 1))
++        assertFalse(face.bridgeMissingObservation(null, 4))
++        assertFalse(face.bridgeMissingObservation(noFace, last))
++        assertFalse(face.copy(matched = false).bridgeMissingObservation(null, last))
++        assertFalse(face.copy(faceConfirmed = false).bridgeMissingObservation(null, last))
++        val guide = PoseGuide(Uv.CENTER, ready = true)
++        assertFalse(captureReadiness(guide, last, null, null, null, null, true, false).ready)
++        assertFalse(captureReadiness(guide, last, face.timeNs, null, null, null, true, false).ready)
++        assertTrue(captureReadiness(guide, last, last, null, null, null, true, true).ready)
++    }
++
++    @Test fun explainOnlyTheGroupThatCannotCompleteAutomaticCapture() {
++        val frame = Viewfinder(hasTarget = true, ring = Point(100f, 100f), incompleteGroup = true,
++            alignedHint = "已对齐 · 正在确认主体")
++        fun banner(f: Viewfinder = frame, auto: Boolean = true, status: String? = null) =
++            resolveGuidanceBanner(f, true, false, status, auto, false, ProactivityMode.PROACTIVE)
++        assertEquals("合照未认全，暂不能自动拍", banner()?.text)
++        assertEquals("手动拍合照，或长按选一人", banner()?.subtitle)
++        assertEquals(frame.alignedHint, banner(auto = false)?.text)
++        assertEquals(frame.alignedHint, banner(frame.copy(incompleteGroup = false))?.text)
++        val lost = "未检测到主体，移回画面或长按重选"
++        assertEquals(lost, banner(frame.copy(subjectLost = true, ring = null), status = lost)?.text)
++    }
++
++    @Test fun weakObjectCategoriesKeepTheirTrackingKeyButDoNotClaimAnAnimal() {
++        val dim = SubjectCandidate(1, "猫", false, FaceBox(.09, .24, .97, .98), Uv.CENTER, confidence = .40625f)
++        val strong = dim.copy(id = 2, confidence = .92f)
++        assertEquals("猫", dim.label)
++        assertEquals("前景主体", dim.toSelectedSubject().name)
++        assertEquals("猫", strong.toSelectedSubject().name)
++        assertEquals(listOf("前景主体", "猫"), buildSubjectChoiceChips(listOf(dim, strong), 1).map { it.label })
++        assertEquals("待确认", dim.copy(label = "待确认", syntheticTap = true).displayLabel)
++        assertEquals("人物", dim.copy(label = "人物", person = true).displayLabel)
++    }
++}
+diff --git a/app/src/test/java/com/lumi/camera/shotplan/KeepPortraitTest.kt b/app/src/test/java/com/lumi/camera/shotplan/KeepPortraitTest.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/test/java/com/lumi/camera/shotplan/KeepPortraitTest.kt
+@@ -0,0 +1,143 @@
++package com.lumi.camera.shotplan
++
++import com.lumi.camera.camera.Crop
++import com.lumi.camera.camera.Extent
++import com.lumi.camera.camera.FrameGeometry
++import com.lumi.camera.guidance.Lens
++import com.lumi.camera.guidance.Observation
++import com.lumi.camera.guidance.Pose
++import com.lumi.camera.guidance.PoseGuidance
++import com.lumi.camera.guidance.Uv
++import com.lumi.camera.vision.FaceBox
++import com.lumi.camera.vision.SceneFrame
++import com.lumi.camera.vision.SubjectOutline
++import com.lumi.camera.vision.SubjectPixels
++import com.lumi.camera.vision.TrackedFace
++import com.lumi.camera.vision.TrackedShift
++import org.junit.Assert.*
++import org.junit.Test
++
++class KeepPortraitTest {
++    private val lens = Lens(0.521, 0.391, .5, .5)
++    private val pose = Pose(1.0, .0, .0, .0)
++    private val source = Observation(0L, pose, lens, null)
++    private val geometry = FrameGeometry(Extent(480, 640), Crop(0, 0, 480, 640), 0)
++    private val face = FaceBox(.47, .13, .57, .23)
++    private val frame = SceneFrame(1L, 0L, geometry, source, face, null, faces = listOf(face))
++    private val pixels = SubjectPixels(480, 640, IntArray(480 * 640) { 0x888888 })
++
++    // Measured 3:4 portrait with less space at the feet than above the head.
++    private fun locked(input: SceneFrame = frame): RememberedComposition {
++        val box = FaceBox(.349, .085, .654, .971)
++        val subject = SelectedSubject.fromBox("人物", true, box, Uv(.52, .18))
++        val plan = Recommendation.offline(Uv.CENTER, "保持当前构图", subject, CompositionChoice.KEEP)
++        val outline = SubjectOutline.instantBox(source, subject, pixels)
++        return (RememberedComposition.recommended(input, plan, outline) as PlanResult.Accepted).value
++    }
++
++    @Test fun anIntentionalTiltIsNotDriftUntilThePhoneLeavesTheRequestedRange() {
++        fun tilt(deg: Double): Pose {
++            val half = Math.toRadians(90.0 + deg) / 2
++            return Pose(kotlin.math.cos(half), kotlin.math.sin(half), 0.0, 0.0)
++        }
++        val start = source.copy(pose = tilt(0.0))
++        val input = SceneFrame(1L, 0L, geometry, start, null, null, pixels)
++        for (cy in listOf(.34, .66)) {
++            val box = FaceBox(.35, cy - .14, .65, cy + .14)
++            val subject = SelectedSubject.fromBox("灯架", false, box, Uv(.5, cy))
++            val plan = Recommendation.offline(Uv(.5, cy), "主体居中", subject, CompositionChoice.CENTER)
++            val outline = SubjectOutline.instantBox(start, subject, pixels)
++            val lock = (RememberedComposition.recommended(input, plan, outline) as PlanResult.Accepted).value
++            val aim = lock.targetFor(start.pose, lens, null).pose
++            val angle = aim.elevationDeg()
++            assertTrue(kotlin.math.abs(angle) > 12.0)
++            assertFalse("stationary phone", lock.isViewpointDrifted(start.pose, lens))
++            assertFalse("tilting toward target", lock.isViewpointDrifted(tilt(angle / 2), lens))
++            assertFalse(lock.isViewpointDrifted(aim, lens))
++            assertTrue("wrong direction", lock.isViewpointDrifted(tilt(-angle), lens))
++            assertTrue("overshot target", lock.isViewpointDrifted(tilt(2 * angle), lens))
++            assertTrue("start is still unaligned", start.pose.degreesTo(aim) > 12.0)
++        }
++    }
++
++    @Test fun presetSwitchRetainsTheTwoLockedPoseAnchors() {
++        val pair = listOf(TrackedFace(7, face), TrackedFace(8, FaceBox(.36, .15, .45, .24)))
++        val group = locked(frame.copy(faces = pair.map { it.box }, trackedFaces = pair))
++        val preset = PresetSelection(CompositionPreset.SYMMETRY)
++        val switched = group.withPreset(preset, pose, lens, null)
++        assertEquals(setOf(7, 8), switched.groupFaceIds)
++        assertEquals(PoseSilhouette.COUPLE_GROUP, switched.poseSilhouette)
++        assertEquals(PoseSilhouette.CENTER_PORTRAIT, locked().withPreset(preset, pose, lens, null).poseSilhouette)
++    }
++
++    @Test fun onlySmallMotionOfTheIdentifiedPersonCanSettle() {
++        val lock = locked(frame.copy(trackedFaces = listOf(TrackedFace(7, face))))
++        val center = lock.desiredSubjectCenter!!
++        fun angle(subject: RememberedComposition, movement: Double, displacement: Double): Double {
++            val shift = TrackedShift(movement, .0, lens, 1L, true, 1.0, true, Uv(center.x + displacement, center.y))
++            return pose.degreesTo(subject.targetFor(pose, lens, shift).pose)
++        }
++        assertTrue(angle(lock, .034, .034) < 2)
++        assertTrue(angle(lock, .080, .080) > 2)
++        assertTrue("camera movement is not subject drift", angle(lock, .0, .034) > 2)
++        assertTrue("anonymous face", angle(locked(), .034, .034) > 2)
++        val pair = listOf(TrackedFace(7, face), TrackedFace(8, FaceBox(.36, .15, .45, .24)))
++        assertTrue("group", angle(locked(frame.copy(faces = pair.map { it.box }, trackedFaces = pair)), .034, .034) > 2)
++    }
++
++    @Test fun aSmallAllowanceCannotCrossTheRequiredHeadOrFootMargin() {
++        val box = FaceBox(.35, .10, .65, .90)
++        val required = FaceBox(.35, .01, .65, .97)
++        val size = Uv(.30, .80)
++        val down = portraitKeepAim(Uv.CENTER, Uv(.10, .10), size, box, required)
++        val up = portraitKeepAim(Uv.CENTER, Uv(-.10, -.10), size, box, required)
++        assertEquals(.525, down.x, 1e-6)
++        assertEquals(.51, down.y, 1e-6)
++        assertEquals(.475, up.x, 1e-6)
++        assertEquals(.50, up.y, 1e-6)
++        val tiny = portraitKeepAim(Uv.CENTER, Uv(.04, .0), Uv(.08, .16), box, box)
++        assertEquals(.508, tiny.x, 1e-6)
++    }
++
++    @Test fun slightScaleChangesDoNotMoveAStationaryPortraitOutOfAlignment() {
++        val lock = locked()
++        assertEquals(CompositionChoice.KEEP, lock.choice)
++        val guide = PoseGuidance(lock.observation)
++        val center = lock.desiredSubjectCenter!!
++        for (i in 0..14) {
++            val now = i * 50_000_000L
++            val scale = listOf(1.0, .999, .993, 1.001)[i % 4]
++            val shift = TrackedShift(.0, .0, lens, now, true, scale, true, center)
++            val target = lock.targetFor(pose, lens, shift)
++            assertEquals("scale $scale", 0.0, pose.degreesTo(target.pose), .15)
++            val result = guide.update(pose, lens, now, target)
++            assertEquals(i >= 12, result.ready)
++        }
++        val moved = TrackedShift(.08, .0, lens, 800_000_000L, true, .999, true, Uv(center.x + .08, center.y))
++        assertFalse(guide.update(pose, lens, moved.timeNs, lock.targetFor(pose, lens, moved)).ready)
++    }
++
++    @Test fun largerPortraitsKeepBothEdgesInsideWhileSmallerOnesKeepTheAim() {
++        val body = FaceBox(.27, .05, .61, .92)
++        val center = Uv(.44, .485)
++        val required = listOf(FaceBox(.04, .03, .8, .78))
++        val smaller = keptCenter(body, center, .32, .86, required)
++        assertEquals(center, smaller)
++        val larger = keptCenter(body, center, .34 * 1.2, .87 * 1.05, required)
++        assertEquals(.04, larger.x - .40 * 1.2, 1e-6)
++        assertTrue(larger.x + .36 * 1.2 < 1)
++        assertTrue(larger.y - .455 * 1.05 >= 0)
++        assertTrue(larger.y + .435 * 1.05 <= 1)
++    }
++
++    @Test fun aTightEdgeOnOneAxisDoesNotMoveTheOther() {
++        val horizontal = FaceBox(.02, .20, .42, .60)
++        val center = Uv(.22, .40)
++        for (size in listOf(.399, .40, .401, .42, .70, 1.0)) {
++            val result = keptCenter(horizontal, center, size, .40)
++            assertEquals(center.y, result.y, 1e-6)
++            assertTrue(result.x >= size / 2 && result.x <= 1 - size / 2)
++            assertTrue(result.x - center.x <= maxOf(0.0, (size - .40) / 2) + 1e-6)
++        }
++    }
++}
+diff --git a/app/src/test/java/com/lumi/camera/shotplan/RecommendationTest.kt b/app/src/test/java/com/lumi/camera/shotplan/RecommendationTest.kt
+--- a/app/src/test/java/com/lumi/camera/shotplan/RecommendationTest.kt
++++ b/app/src/test/java/com/lumi/camera/shotplan/RecommendationTest.kt
+@@ -1,7 +1,9 @@
+ package com.lumi.camera.shotplan
+
+ import com.lumi.camera.guidance.*
++import com.lumi.camera.vision.CaptureAxes
+ import com.lumi.camera.vision.FaceBox
++import com.lumi.camera.vision.TrackedFace
+ import kotlin.math.cos
+ import kotlin.math.sin
+ import kotlin.math.tan
+@@ -12,6 +14,81 @@
+ internal fun validatedPlan(fields: Map<String, Any?>) = ModelReply.from(fields, complete = true)?.plan
+
+ class RecommendationTest {
++    private val nightGroup = listOf(
++        TrackedFace(41, FaceBox(.22, .25, .37, .46)),
++        TrackedFace(52, FaceBox(.64, .25, .80, .50)),
++    )
++
++    private fun nightReply(
++        faces: List<TrackedFace> = nightGroup,
++        box: List<Int> = listOf(60, 250, 920, 940),
++        kind: String = "person",
++        rotation: Int = 0,
++    ): ModelReply {
++        val items = SubjectCandidates.build(faces.map { it.box }, emptyList(), trackedFaces = faces)
++        val axes = CaptureAxes(rotation)
++        val free = mapOf("name" to "双人夜拍", "kind" to kind, "box" to box, "point" to listOf(500, 520))
++        val fields = mapOf("candidate" to 0, "choice" to "center", "subject" to free, "reason" to "人物均衡")
++        return requireNotNull(ModelReply.from(fields, true, candidates = items.map(axes::candidate))).toPreview(axes, items)
++    }
++
++    @Test fun aCenteredGroupUsesGroupAnchorsEvenWithoutAnExplicitPose() {
++        assertEquals(PoseSilhouette.COUPLE_GROUP, nightReply().plan?.poseSilhouette)
++        assertEquals(PoseSilhouette.CENTER_PORTRAIT, nightReply(faces = nightGroup.take(1)).plan?.poseSilhouette)
++        assertNull(nightReply(kind = "object").plan?.poseSilhouette)
++    }
++
++    @Test fun aVerifiedGroupIsNotTheOfflineSubstituteForAnInvalidRedraw() {
++        val matched = nightReply()
++        val invalid = nightReply(box = listOf(5, 5, 995, 995))
++        assertTrue(matched.usedFallback)
++        assertTrue(invalid.usedFallback)
++        assertTrue(matched.plan?.candidate?.isGroup == true)
++        assertEquals(matched.candidateId, invalid.candidateId)
++        assertFalse(matched.unconfirmedFallback)
++        assertTrue(invalid.unconfirmedFallback)
++        assertFalse(nightReply(kind = "object").unconfirmedFallback)
++    }
++
++    @Test fun overlappingFreePortraitKeepsEveryGroupMember() {
++        val reply = nightReply()
++        val group = requireNotNull(reply.plan?.candidate)
++        assertTrue(group.isGroup)
++        assertEquals(group.id, reply.candidateId)
++        assertEquals(setOf(41, 52), group.members.map { it.associatedTrackingId }.toSet())
++        assertEquals(CompositionChoice.CENTER, reply.plan?.choice)
++        assertTrue(reply.usedFallback)
++        val turned = nightReply(box = listOf(250, 80, 940, 940), rotation = 1)
++        assertEquals(group, turned.plan?.candidate)
++    }
++
++    @Test fun freePortraitNeedsOverlappingBoundsAndDistinctVisibleFaces() {
++        fun checkFree(reply: ModelReply) {
++            assertNotNull(reply.plan)
++            assertNull(reply.plan?.candidate)
++            assertNull(reply.candidateId)
++        }
++        checkFree(nightReply(box = listOf(310, 250, 950, 920)))
++        checkFree(nightReply(box = listOf(110, 220, 910, 540)))
++        checkFree(nightReply(kind = "object"))
++        checkFree(nightReply(nightGroup.map { it.copy(id = null) }))
++        checkFree(nightReply(nightGroup.map { it.copy(id = 41) }))
++        checkFree(nightReply(nightGroup.take(1)))
++    }
++
++    @Test fun aFreeGroupCannotReplaceAnExplicitPortrait() {
++        val selected = SubjectCandidates.build(nightGroup.map { it.box }, emptyList(),
++            tapUv = Uv(.29, .37), trackedFaces = nightGroup)
++        assertTrue(selected.any { it.userPicked })
++        val free = mapOf("name" to "合照", "kind" to "person", "box" to listOf(60, 250, 920, 940),
++            "point" to listOf(500, 520))
++        val fields = mapOf("candidate" to 0, "choice" to "center", "subject" to free, "reason" to "人物均衡")
++        assertTrue(Recommendation.evaluateCandidate(fields, selected) is PlanResult.Rejected)
++        val explicit = selected.single { it.userPicked }
++        val response = ModelReply.from(fields + ("candidate" to explicit.id), true, candidates = selected)
++        assertEquals(explicit, response?.plan?.candidate)
++    }
++
+     private val source = Observation(10L, Pose(1.0, 0.0, 0.0, 0.0), Lens(1.1, 0.9, 0.5, 0.5),
+         SubjectPosition(7, Uv(0.55, 0.48), 0.14))
+     private val box = FaceBox(0.48, 0.38, 0.62, 0.58)
+diff --git a/app/src/test/java/com/lumi/camera/shotplan/SubjectCandidatesTest.kt b/app/src/test/java/com/lumi/camera/shotplan/SubjectCandidatesTest.kt
+--- a/app/src/test/java/com/lumi/camera/shotplan/SubjectCandidatesTest.kt
++++ b/app/src/test/java/com/lumi/camera/shotplan/SubjectCandidatesTest.kt
+@@ -6,6 +6,66 @@
+ import org.junit.Test
+
+ class SubjectCandidatesTest {
++
++    @Test fun livePromptMakesTheFieldsUsedByTheParserMandatory() {
++        val bag = SubjectCandidate(2, "包", false, FaceBox(.1,.2,.5,.8), Uv(.28,.4))
++        val group = SubjectCandidate(1, "人物", true, FaceBox(.2,.1,.92,.9), Uv(.4,.2))
++        for (items in listOf(listOf(bag), listOf(group,bag), listOf(group, bag.copy(userPicked = true)))) {
++            val prompt = ChatProtocol.promptFor(CompositionPreset.AUTO, items,
++                telemetrySummary = "本次取景", separatePoseChannel = true)
++            val required = prompt.substringAfterLast("顶层必填")
++            assertTrue(prompt.indexOf("顶层必填") > prompt.indexOf("本次取景"))
++            assertTrue(required.startsWith("\"candidate\""))
++            assertTrue("\"choice\"" in required && "\"reason\"" in required)
++            assertFalse("\"subject\"" in required || "\"confidence\"" in required)
++        }
++        val free = ChatProtocol.promptFor(CompositionPreset.AUTO, separatePoseChannel = true)
++            .substringAfterLast("顶层必填")
++        assertTrue(free.startsWith("\"subject\"") && "\"confidence\"" in free)
++        assertTrue("\"choice\"" in free && "\"reason\"" in free)
++        assertFalse("candidate" in free)
++    }
++
++    @Test fun livePromptSeparatesAnExplicitSelectionFromInferringTheModel() {
++        val person = SubjectCandidate(1, "人物", true, FaceBox(.15,.1,.5,.7), Uv(.3,.3))
++        val bag = SubjectCandidate(2, "手袋", false, FaceBox(.58,.4,.82,.6), Uv(.7,.5))
++        val choices = listOf(person, bag)
++        val auto = ChatProtocol.promptFor(CompositionPreset.AUTO, candidates = choices)
++        assertTrue("不带引号的整数" in auto)
++        assertTrue("被拍者" in auto)
++        assertTrue("candidate=0" in auto)
++        val locked = listOf(person, bag.copy(userPicked = true))
++        val explicit = ChatProtocol.promptFor(CompositionPreset.AUTO, candidates = locked)
++        assertTrue("\"candidate\":2" in explicit)
++        assertFalse("被拍者" in explicit)
++        assertFalse("candidate=0" in explicit)
++        assertFalse("不带引号的整数" in ChatProtocol.prompt)
++        for (id in listOf("2", 1, 0, 2.5, 3)) {
++            val response = mapOf("candidate" to id, "choice" to "keep", "reason" to "手袋完整")
++            assertTrue(Recommendation.evaluateCandidate(response, locked) is PlanResult.Rejected)
++        }
++    }
++
++    @Test fun livePromptMakesWalkingOptionalAndKeepsTipsReadable() {
++        val frame = SubjectCandidate(1, "相机", false, FaceBox(.15,.1,.5,.7), Uv(.3,.3))
++        for (choices in listOf(emptyList(), listOf(frame))) {
++            val prompt = ChatProtocol.promptFor(CompositionPreset.AUTO, candidates = choices)
++            assertTrue("默认省略step" in prompt)
++            assertTrue("与tip一致" in prompt)
++            assertTrue("tip限${DirectorCue.MAX_TIP_CHARS}字" in prompt)
++            assertTrue("left/right/closer/back" in prompt)
++        }
++    }
++
++    @Test fun weakCategoryIsNotSuggestedAsAnAnswerToTheModel() {
++        val uncertain = SubjectCandidate(1, "猫", false, FaceBox(.1,.2,.9,.8), Uv(.5,.5), confidence = .32f)
++        val prompt = ChatProtocol.promptFor(CompositionPreset.AUTO, candidates = listOf(uncertain))
++        assertTrue("1号(前景主体)" in prompt)
++        assertFalse("猫" in prompt)
++        val strong = uncertain.copy(confidence = .81f)
++        assertTrue("1号(猫)" in ChatProtocol.promptFor(CompositionPreset.AUTO, candidates = listOf(strong)))
++        assertEquals("猫", uncertain.label)
++    }
+
+     @Test fun ranksMultiFaceGroupPortraitAndDeduplicatesOverlappingObjects() {
+         val leftFace = FaceBox(0.24, 0.25, 0.34, 0.38)
+diff --git a/app/src/test/java/com/lumi/camera/shotplan/T2PoseDirectorTest.kt b/app/src/test/java/com/lumi/camera/shotplan/T2PoseDirectorTest.kt
+--- a/app/src/test/java/com/lumi/camera/shotplan/T2PoseDirectorTest.kt
++++ b/app/src/test/java/com/lumi/camera/shotplan/T2PoseDirectorTest.kt
+@@ -9,6 +9,116 @@
+ import org.junit.Test
+
+ class T2PoseDirectorTest {
++
++    @Test
++    fun promptOffersOnlySilhouettesThatCanBeUsedForTheSelectedGroup() {
++        for (group in PoseSubjectGroup.entries) {
++            val prompt = PoseDirectorProtocol.promptFor(group, isFrontCamera = false)
++            val options = prompt.substringAfter("\"silhouette\":\"").substringBefore('"')
++                .removeSuffix(" 选一").split('|').toSet()
++            val multiple = group == PoseSubjectGroup.COUPLE || group == PoseSubjectGroup.GROUP
++            val expected = PoseSilhouette.entries.filter { (it == PoseSilhouette.COUPLE_GROUP) == multiple }
++            assertEquals(expected.map { it.wireName }.toSet(), options)
++            for (silhouette in PoseSilhouette.entries) {
++                val parsed = PoseDirectorProtocol.parseOptionsList(
++                    listOf(mapOf("cue" to "抬头望向窗外", "silhouette" to silhouette.wireName)),
++                    group,
++                ).single()
++                assertEquals(silhouette.takeIf { it in expected }, parsed.silhouette)
++            }
++        }
++    }
++
++    @Test
++    fun poseInstructionsUseVisiblePropsAndShortSpokenCuesForBothCameras() {
++        for (group in PoseSubjectGroup.entries) {
++            for (front in listOf(false, true)) {
++                val prompt = PoseDirectorProtocol.promptFor(group, front, listOf("肩膀朝右转"))
++                assertTrue(prompt.contains("只用图中明确可见且被拍者能用的物件"))
++                assertTrue(prompt.contains("看不清时改用"))
++                assertTrue(!prompt.contains("包带"))
++                assertTrue(!prompt.contains("走动抓拍"))
++                assertTrue(prompt.contains("保持脚步和支撑点不动"))
++                assertTrue(prompt.contains("每条cue只说一句"))
++                assertTrue(prompt.contains("12至28字"))
++                assertTrue(prompt.contains(if (front) "前置自拍" else "后置他拍"))
++                assertTrue(prompt.contains("肩膀朝右转"))
++            }
++        }
++    }
++
++    @Test
++    fun onlyAConfirmedMultiPersonSceneCanInferTheOneMissingOutline() {
++        val action = mapOf("cue" to "两人错位对视")
++        for (group in PoseSubjectGroup.entries) {
++            val multiple = group == PoseSubjectGroup.COUPLE || group == PoseSubjectGroup.GROUP
++            val options = listOf(action)
++            val reply = mapOf("group" to group.wireName, "options" to options)
++            val parsed = PoseDirectorProtocol.parseFields(reply, group)!!.options.single()
++            assertEquals(PoseSilhouette.COUPLE_GROUP.takeIf { multiple }, parsed.silhouette)
++            assertNull(PoseDirectorProtocol.parseFields(reply - "group", group)!!.options.single().silhouette)
++            assertNull(PoseDirectorProtocol.parseOptionsList(options, group).single().silhouette)
++        }
++
++        val couple = PoseSubjectGroup.COUPLE
++        for (value in listOf(null, "", "none", "unknown", "walk_stride")) {
++            val explicit = action + ("silhouette" to value)
++            val reply = mapOf("group" to "couple", "options" to listOf(explicit))
++            assertNull(PoseDirectorProtocol.parseFields(reply, couple)!!.options.single().silhouette)
++        }
++    }
++
++    @Test
++    fun dropExplicitStepsBackAndClimbsWithoutLosingOtherOptions() {
++        val couple = PoseSubjectGroup.COUPLE
++        val hazards = listOf(
++            "左边人背包站高一级岩石，右边人靠前回头抬眼",
++            "两人走到观景台边缘石栏旁",
++            "右人退半步轻搭左人背包",
++            "坐台阶或岸边石头，手肘搭膝",
++            "新郎左脚后撤半步成前后位",
++            "新郎侧身退后靠白柱",
++            "男生后错半步轻搭女生肩头",
++            "机位往后走两步",
++        ).map { mapOf("cue" to it) }
++        val reply = mapOf("options" to hazards, "group" to "couple")
++        assertNull(PoseDirectorProtocol.parseFields(reply, couple))
++        val keep = listOf(
++            mapOf("cue" to "肩膀往后收，头微侧", "tip" to "机位退两步跟拍"),
++            mapOf("cue" to "站到窗前，右手轻扶头纱边缘", "tip" to "低机位仰拍"),
++            mapOf("cue" to "眼神看向远方的岩石", "style" to "后退抓拍"),
++        )
++        val updated = reply + ("options" to hazards + keep) + ("scene_summary" to "两人一起后退")
++        val plan = PoseDirectorProtocol.parseFields(updated, couple)!!
++        assertEquals("实时场景定制", plan.sceneSummary)
++        assertEquals(keep.map { it["cue"] }, plan.options.map { it.cue })
++        assertNull(plan.options.first().tip)
++        assertEquals("低机位仰拍", plan.options[1].tip)
++        assertTrue(!plan.options.last().style.contains("后退"))
++        assertTrue(plan.options.all { it.silhouette == PoseSilhouette.COUPLE_GROUP })
++        assertEquals(3, PoseDirectorProtocol.parseOptionsList(hazards + keep, couple).size)
++    }
++
++    @Test
++    fun onlyRepairAFieldCommaOutsideQuotedPoseText() {
++        val reply = """{"group":"couple","options":[{"cue":"微侧头，望向\"左边\""，"tip":"侧逆光，拍轮廓"},{""" +
++            """"cue":"两人牵手"，"tip":"原地稍低机位"}]}"""
++        val normalized = reply.replace("，\"tip\"", ",\"tip\"")
++        assertTrue(!Recommendation.hasJsonTokens(reply))
++        assertNull(Recommendation.checkedJsonTokens(reply, allowWideFieldComma = false))
++        assertEquals(normalized, Recommendation.checkedJsonTokens(reply, allowWideFieldComma = true))
++        assertTrue(Recommendation.hasJsonTokens(normalized))
++        val quoted = """{"cue":"望向\"左\"，\"右\":两次"}"""
++        assertEquals(quoted, Recommendation.checkedJsonTokens(quoted, allowWideFieldComma = true))
++        for (invalid in listOf(
++            """{"cue":"肩朝左"；"tip":"低机位"}""",
++            """{"a":1，"b":2}""",
++            """{"a":["甲"，"乙"]}""",
++            """{"a":"乙"， "b":"甲"}""",
++            """{"cue":"肩朝左"，，"tip":"低机位"}""",
++            """{"cue":"错\q误"}""",
++        )) assertNull(Recommendation.checkedJsonTokens(invalid, allowWideFieldComma = true))
++    }
+
+     @Test
+     fun promptIncludesGroupRulesFrontCameraHintAndAvoidCues() {
+diff --git a/app/src/test/java/com/lumi/camera/ui/CompatibilityAndGuidanceTest.kt b/app/src/test/java/com/lumi/camera/ui/CompatibilityAndGuidanceTest.kt
+--- a/app/src/test/java/com/lumi/camera/ui/CompatibilityAndGuidanceTest.kt
++++ b/app/src/test/java/com/lumi/camera/ui/CompatibilityAndGuidanceTest.kt
+@@ -7,10 +7,14 @@
+ import com.lumi.camera.camera.Point
+ import com.lumi.camera.camera.Viewfinder
+ import com.lumi.camera.camera.buildSubjectChoiceChips
++import com.lumi.camera.guidance.GuideEvidence
++import com.lumi.camera.guidance.StepDirection
++import com.lumi.camera.guidance.StepProgress
+ import com.lumi.camera.guidance.Uv
+ import com.lumi.camera.observability.LumiCrashGuard
+ import com.lumi.camera.shotplan.ChatProtocol
+ import com.lumi.camera.shotplan.ConnectionResult
++import com.lumi.camera.shotplan.PoseSubjectGroup
+ import com.lumi.camera.shotplan.ProactivityMode
+ import com.lumi.camera.shotplan.SubjectCandidate
+ import com.lumi.camera.shotplan.VisionChat
+@@ -26,6 +30,18 @@
+ import org.junit.Test
+
+ class CompatibilityAndGuidanceTest {
++    @Test
++    fun suggestPickingAPoseFaceOnlyForAmbiguousSinglePortraits() {
++        for (group in PoseSubjectGroup.entries) {
++            val single = group == PoseSubjectGroup.FEMALE || group == PoseSubjectGroup.MALE
++            assertEquals(single, needsPoseFacePick(group, faces = 2, hasTarget = false, showSilhouette = true))
++            assertFalse(needsPoseFacePick(group, faces = 1, hasTarget = false, showSilhouette = true))
++            assertFalse(needsPoseFacePick(group, faces = 0, hasTarget = false, showSilhouette = true))
++            assertFalse(needsPoseFacePick(group, faces = 3, hasTarget = true, showSilhouette = true))
++            assertFalse(needsPoseFacePick(group, faces = 2, hasTarget = false, showSilhouette = false))
++        }
++    }
++
+
+     @Test
+     fun xiaomiMixFlipDisablesVendorExtensionsAndGlFilterPreview() {
+@@ -131,6 +147,84 @@
+             """{"candidate":2,"choice":"center"}""",
+             ChatProtocol.extractJsonPayload(leadingJsonWithTrailingFence),
+         )
++    }
++
++    @Test
++    fun showCaptureInProgressWithoutHidingLossOrClaimingSuccess() {
++        val waiting = Viewfinder(hasTarget = true, ready = true, autoShotPending = true)
++        assertEquals("正在拍摄 · 请稳住", stepBanner(waiting)?.text)
++        assertEquals("正在拍摄 · 请稳住", stepBanner(waiting.copy(ready = false))?.text)
++        assertEquals("未检测到主体", stepBanner(waiting.copy(subjectLost = true), "未检测到主体")?.text)
++        assertEquals("构图就绪 · 稳住自动拍", stepBanner(waiting.copy(autoShotPending = false))?.text)
++    }
++
++    private fun stepBanner(frame: Viewfinder, status: String? = null, fired: Boolean = false) =
++        resolveGuidanceBanner(
++            frame = frame,
++            bound = true,
++            front = false,
++            recommendationStatus = status,
++            autoShoot = true,
++            autoShotFired = fired,
++            proactivityMode = ProactivityMode.PROACTIVE,
++            viewWidthPx = 1000f,
++            viewHeightPx = 1000f,
++        )
++
++    @Test
++    fun askForTheStepBeforePanningEvenWhenTheRingPointsTheOtherWay() {
++        val frame = Viewfinder(hasTarget = true, ring = Point(780f, 500f))
++        for (direction in StepDirection.entries) {
++            val progress = StepProgress(direction, .3f, satisfied = false)
++            val pending = frame.copy(stepProgress = progress)
++            if (direction == StepDirection.BACK) {
++                assertEquals("身后安全再退半步", pending.guidanceStep()?.direction?.label)
++            }
++            assertEquals("先移步，再对准绿环", stepBanner(pending)?.text)
++            assertEquals("再拍时先移步，再对准绿环", stepBanner(pending, fired = true)?.text)
++            assertEquals(
++                "再拍时先移步，再对准绿环",
++                stepBanner(pending.copy(isOfflineBaseline = true), "正在云端精修构图…", fired = true)?.text,
++            )
++            assertNull(stepBanner(pending)?.subtitle)
++            assertEquals("往右移一点", stepBanner(pending.copy(stepProgress = progress.copy(satisfied = true)))?.text)
++            assertEquals("往左移一点", stepBanner(frame.copy(ring = Point(160f, 500f)))?.text)
++        }
++    }
++
++    @Test
++    fun recoveryAndShutterFeedbackKeepPriorityOverTheStep() {
++        val step = StepProgress(StepDirection.RIGHT, .2f, satisfied = false)
++        val frame = Viewfinder(hasTarget = true, ring = Point(180f, 500f), stepProgress = step)
++        assertEquals(step, frame.guidanceStep())
++        val capturing = frame.copy(autoShotPending = true)
++        assertEquals("正在拍摄 · 请稳住", stepBanner(capturing)?.text)
++        assertNull(capturing.guidanceStep())
++        assertNull(capturing.copy(stepProgress = step.copy(satisfied = true)).guidanceStep())
++        assertEquals(step, capturing.copy(autoShotPending = false).guidanceStep())
++        assertNull(frame.copy(suggestedZoom = 2f).guidanceStep())
++        assertNull(frame.copy(subjectLost = true).guidanceStep())
++        assertNull(frame.copy(viewpointDrifted = true).guidanceStep())
++        assertNull(frame.copy(ring = null).guidanceStep())
++        val offscreen = frame.copy(evidence = GuideEvidence.RETURN_DIRECTION)
++        assertNull(offscreen.guidanceStep())
++        assertEquals("转回推荐构图方向", stepBanner(offscreen)?.text)
++        assertEquals("正在找回主体", stepBanner(frame.copy(ring = null))?.text)
++        assertEquals("未检测到主体", stepBanner(frame.copy(subjectLost = true), "未检测到主体")?.text)
++        assertEquals("轻轻调平手机", stepBanner(frame.copy(rollDeg = 15.0))?.text)
++        val ready = frame.copy(ready = true, stepProgress = step.copy(satisfied = true))
++        assertEquals("构图就绪 · 稳住自动拍", stepBanner(ready)?.text)
++        assertEquals("稳住 · 可以拍", stepBanner(ready, fired = true)?.text)
++    }
++
++    @Test
++    fun alignedAndCloudMessagesStayConsistentWithTheVisibleStep() {
++        val step = StepProgress(StepDirection.LEFT, .3f, satisfied = false)
++        val frame = Viewfinder(hasTarget = true, ring = Point(800f, 500f), stepProgress = step)
++        assertNull(frame.copy(confirmBackground = true).guidanceStep())
++        val hint = "已对齐 · 向左挪半步"
++        assertEquals(hint, stepBanner(frame.copy(alignedHint = hint))?.text)
++        assertEquals("先移步，再对准绿环", stepBanner(frame.copy(isOfflineBaseline = true), "正在云端精修构图…")?.text)
+     }
+
+     @Test
+@@ -157,6 +251,26 @@
+     }
+
+     @Test
++    fun alignmentAsksToHoldSteadyBeforeTheAutomaticShutterIsCommitted() {
++        fun banner(auto: Boolean, fired: Boolean, status: String? = null) = resolveGuidanceBanner(
++            frame = Viewfinder(hasTarget = true, ready = true, isOfflineBaseline = true, ring = Point(500f, 500f)),
++            bound = true,
++            front = false,
++            recommendationStatus = status,
++            autoShoot = auto,
++            autoShotFired = fired,
++            proactivityMode = ProactivityMode.PROACTIVE,
++            viewWidthPx = 1000f,
++            viewHeightPx = 1000f,
++        )?.text
++
++        assertEquals("构图就绪 · 稳住自动拍", banner(auto = true, fired = false))
++        assertEquals("构图就绪 · 稳住自动拍", banner(auto = true, fired = false, status = "正在云端精修构图…"))
++        assertEquals("稳住 · 可以拍", banner(auto = false, fired = false))
++        assertEquals("稳住 · 可以拍", banner(auto = true, fired = true))
++    }
++
++    @Test
+     fun resolveGuidanceBannerDoesNotHijackOfflineSubjectLostStatus() {
+         val lostFrame = Viewfinder(
+             hasTarget = true,
