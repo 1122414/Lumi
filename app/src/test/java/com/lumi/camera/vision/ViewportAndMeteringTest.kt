@@ -8,6 +8,64 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ViewportAndMeteringTest {
+    @Test fun skyNightAndPinpointHighlightsDoNotOverrideTheSelectedFace() {
+        val face = FaceBox(.38,.37,.62,.65)
+        fun light(background: (Double) -> Int, faceY: (Double, Double) -> Int) =
+            viewportLumaStats(listOf(face), YuvRange.FULL) { x,y ->
+                if (x in face.left..face.right && y in face.top..face.bottom) faceY(x,y) else background(y)
+            }!!.lightGuidance!!
+        val sky = light({ if (it < .30) 230 else 110 }) { x, y ->
+            if (kotlin.math.abs(x-.5) < .001 && kotlin.math.abs(y-.4372) < .001) 239 else 110
+        }
+        assertEquals(LightPosition.EVEN, sky.position)
+        assertNull(sky.photographerTip)
+        val night = light({ 14 }) { _,_ -> 140 }
+        assertTrue(night.ambientDark)
+        assertEquals(LightPosition.FRONT, night.position)
+        assertEquals(LightPosition.TOP_HARSH, light({130}) { _,y -> if (y < .49) 158 else 103 }.position)
+        assertEquals(LightPosition.BACKLIT, light({208}) { _,y -> if (y < .49) 158 else 103 }.position)
+        val bright = light({120}) { _,_ -> 246 }
+        assertEquals(LightPosition.FACE_HIGHLIGHTS, bright.position)
+        assertTrue("降曝光" in bright.photographerTip!!)
+    }
+
+    @Test fun backlitFaceAndGroupSplitHaveDifferentPhotographerActions() {
+        val a = FaceBox(.21,.31,.38,.54)
+        val b = FaceBox(.60,.32,.77,.55)
+        fun sample(selected: List<FaceBox>, first: Int, second: Int) =
+            viewportLumaStats(selected, YuvRange.FULL) { x,y -> when {
+                x in a.left..a.right && y in a.top..a.bottom -> first
+                x in b.left..b.right && y in b.top..b.bottom -> second
+                else -> 184
+            } }!!.lightGuidance!!
+        assertTrue("侧移" in sample(listOf(a), 48, 192).photographerTip!!)
+        assertTrue("轮廓光" in sample(listOf(a), 152, 192).photographerTip!!)
+        val split = sample(listOf(a,b), 48, 192)
+        assertEquals(LightPosition.MIXED_GROUP, split.position)
+        assertTrue("合影" in split.photographerTip!!)
+        assertNotEquals(LightPosition.MIXED_GROUP, sample(listOf(a,b), 96, 192).position)
+    }
+
+    @Test fun noLightingCarryOverWhenAMemberDisappearsTheTargetChangesOrFramesExpire() {
+        val face = FaceBox(.25,.25,.75,.75)
+        fun light(left: Boolean) = viewportLumaStats(listOf(face), YuvRange.FULL) { x,_ ->
+            if ((x < .50) == left) 148 else 106
+        }!!
+        val frame = SceneFrame(1, 10L, FrameGeometry(Extent(200,200), Crop(0,0,200,200), 0), null, null, null,
+            lumaStats = light(true), sampledFaces = true, meteredFaces = listOf(face), meteredMemberIds = setOf(7))
+        val stabilizer = LightGuidanceStabilizer()
+        fun tip(f: SceneFrame?, now: Long = 20L, ids: Set<Int> = setOf(7)) =
+            stabilizer.forPortrait(f, now, f?.subjectGeneration, ids)?.photographerTip
+        assertTrue("左侧光" in tip(frame)!!)
+        val other = frame.copy(capturedNs = 20, lumaStats = light(false))
+        assertNull(tip(other))
+        assertTrue("右侧光" in tip(other.copy(subjectGeneration = 2))!!)
+        assertNull(tip(other, ids = setOf(7,8)))
+        assertNull(tip(other.copy(meteredMemberIds = setOf(9))))
+        assertNull(tip(frame, now = 250_000_011))
+        assertNull(tip(null))
+    }
+
     @Test fun phoneHeightFollowsTheLiveLineAcrossTheChosenHeadsOnly() {
         val left = FaceBox(.23,.20,.37,.44)
         val right = FaceBox(.62,.20,.75,.44)

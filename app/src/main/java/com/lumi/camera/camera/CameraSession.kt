@@ -1198,7 +1198,6 @@ internal class CameraSession(
             !zoom.changing && it.capturedNs >= zoomSinceNs && now - it.capturedNs in 0..RotationGuidance.FRESH_NS
         }
         val poseFaces = faceSample?.trackedFaces.orEmpty().filter { poseFaceId == null || it.id == poseFaceId }
-        val stabilizedLight = lightStabilizer.update(fresh?.lumaStats?.lightGuidance, now)
         val geometry = active?.target?.geometry ?: identified?.geometry
         if (geometry == null) {
             lastReadyState = false
@@ -1384,6 +1383,15 @@ internal class CameraSession(
         val anchor = active?.target?.backgroundSource?.subject
         val requiresFace = active?.target?.outline?.person != false && anchor != null && anchor.id != RememberedComposition.BODY_OUTLINE_ID
         val faceIdentityConfirmed = !requiresFace || latestShift?.let { it.faceConfirmed && it.timeNs == current?.timeNs } == true
+        val livePortrait = fresh?.takeIf {
+            activePersonOutline != null && faceIdentityConfirmed && !subjectLost && !viewpointDrifted &&
+                !zoom.changing && it.capturedNs >= zoomSinceNs && trackerLostSinceNs == null &&
+                it.subjectGeneration == observer?.subject?.generation && it.axes == active.target.framing.axes &&
+                (anchor?.id != RememberedComposition.GROUP_FACE_ID || active.target.groupFaceIds.size >= 2)
+        }
+        val stabilizedLight = if (activePersonOutline != null)
+            lightStabilizer.forPortrait(livePortrait, now, observer?.subject?.generation, poseMemberIds())
+        else lightStabilizer.update(fresh?.lumaStats?.lightGuidance, now).takeIf { fresh != null }
         val headLine = fresh?.takeIf { it.subjectGeneration == observer?.subject?.generation }?.lumaStats?.headLine
         val readiness = captureReadiness(guide, now, evidenceNs, rawStep, activeSuggestedZoom,
             active?.target?.directorCue, active?.target?.isOfflineBaseline == true, faceIdentityConfirmed, active?.backgroundConfirmed == true,
@@ -1474,6 +1482,7 @@ internal class CameraSession(
 
     private fun startGuide(target: RememberedComposition, reason: String? = null, subjectName: String? = null,
         shutter: GuideShutter = GuideShutter(++guideSerial), firstRing: (() -> Unit)? = null) {
+        lightStabilizer.reset()
         clearSubjectMetering()
         observer?.watchPerson = target.outline?.person ?: (target.backgroundSource.subject != null)
         run = Run(shutter, target, reason, subjectName).also { it.onFirstRing = firstRing }

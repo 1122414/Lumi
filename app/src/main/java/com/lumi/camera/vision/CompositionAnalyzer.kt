@@ -637,7 +637,8 @@ internal fun viewportLumaStats(faces: List<FaceBox>, range: YuvRange, rawY: (Dou
     }
     if (count == 0) return null
     val meanLuma = sum / count
-    val diff = faces.mapNotNull { faceContrast(it, readY) }.takeIf { it.isNotEmpty() }?.average()?.toInt()
+    val readings = faces.mapNotNull { faceLight(it, readY) }
+    val diff = readings.mapNotNull { it.contrast }.takeIf { it.isNotEmpty() }?.average()?.toInt()
     val highlightSpot = if (brightWeightSum > 0.0) {
         com.lumi.camera.guidance.Uv(
             (brightX / brightWeightSum).coerceIn(0.08, 0.92),
@@ -650,14 +651,11 @@ internal fun viewportLumaStats(faces: List<FaceBox>, range: YuvRange, rawY: (Dou
     var sTop: Int? = null
     var sBottom: Int? = null
     if (subjectBox != null) {
-        val cx = (subjectBox.left + subjectBox.right) * 0.5
-        val cy = (subjectBox.top + subjectBox.bottom) * 0.5
         val cheeks = cheekMedians(subjectBox, readY)
-        val sh = (subjectBox.bottom - subjectBox.top).coerceAtLeast(0.04)
         sLeft = cheeks.first
         sRight = cheeks.second
-        sTop = readY(cx, cy - sh * 0.26)
-        sBottom = readY(cx, cy + sh * 0.26)
+        sTop = facePatch(subjectBox, .5, .24, readY)
+        sBottom = facePatch(subjectBox, .5, .76, readY)
     }
 
     val lightGuidance = LightFinder.analyze(
@@ -674,6 +672,9 @@ internal fun viewportLumaStats(faces: List<FaceBox>, range: YuvRange, rawY: (Dou
             subjectBottomMean = sBottom,
             highlightSpot = highlightSpot,
             hasFace = faces.isNotEmpty(),
+            darkestFace = readings.minOfOrNull { it.median },
+            brightestFace = readings.maxOfOrNull { it.median },
+            group = faces.size > 1,
         ),
     )
     return LumaStats(

@@ -21,6 +21,8 @@ import com.lumi.camera.shotplan.VisionChat
 import com.lumi.camera.vision.CloseupFraming
 import com.lumi.camera.vision.FaceBox
 import com.lumi.camera.vision.HeadLine
+import com.lumi.camera.vision.LightFinder
+import com.lumi.camera.vision.LightSample
 import com.lumi.camera.vision.PostShotRecrop
 import com.lumi.camera.vision.SubjectPixels
 import org.junit.Assert.assertEquals
@@ -253,6 +255,18 @@ class CompatibilityAndGuidanceTest {
         assertEquals(PoseSubjectGroup.COUPLE, frame.copy(portraitCount = 2).poseGroupForTarget(preferred))
         assertEquals(PoseSubjectGroup.GROUP, frame.copy(liveFaceCount = 1, portraitCount = 3).poseGroupForTarget(preferred))
         assertEquals(PoseSubjectGroup.GROUP, frame.poseGroupForTarget(preferred))
+    }
+
+    @Test fun showTheLivePhotographerTipOnlyWhenItDoesNotCompeteWithCapture() {
+        val light = LightFinder.analyze(LightSample(160,160,160,160,160, -70, hasFace = true))
+        val frame = Viewfinder(hasTarget = true, ring = Point(500f,500f), ready = true,
+            portraitCount = 1, lightGuidance = light)
+        assertEquals(light.photographerTip, stepBanner(frame, fired = true)?.subtitle)
+        assertNull(stepBanner(frame)?.subtitle)
+        assertNull(stepBanner(frame.copy(autoShotPending = true))?.subtitle)
+        assertNull(stepBanner(frame.copy(subjectLost = true), fired = true)?.subtitle)
+        assertNull(stepBanner(frame.copy(ready = false, ring = Point(130f,500f)))?.subtitle)
+        assertNull(stepBanner(frame.copy(incompleteGroup = true), fired = true)?.subtitle)
     }
 
     @Test fun oneInstructionAtATimeAndStopTurningAsSoonAsTheTargetIsReached() {

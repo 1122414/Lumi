@@ -407,11 +407,12 @@ internal object OnDeviceCompositionAdvisor {
             pitchDeg != null && abs(pitchDeg) > 16.0 && !isPerson) {
             return DirectorCue(DirectorCategory.FRAMING, "手机立直一点，减少建筑线条歪斜")
         }
+        // Keep a cue in the saved plan. The viewfinder re-measures lighting as the camera moves.
         if (lightPosition == LightPosition.BACKLIT) {
-            return DirectorCue(DirectorCategory.LIGHTING, "侧身迎光或轻提曝光保人脸")
+            return DirectorCue(DirectorCategory.LIGHTING, if (isPerson) "留意逆光下的脸部细节" else "轻压曝光保留高光")
         }
-        if (lightPosition == LightPosition.TOP_HARSH && isPerson) {
-            return DirectorCue(DirectorCategory.LIGHTING, "微仰下巴避开眼窝顶光阴影")
+        if (isPerson && lightPosition == LightPosition.TOP_HARSH) {
+            return DirectorCue(DirectorCategory.LIGHTING, "选阴影边缘柔化顶光")
         }
         if (backgroundClutter != null && backgroundClutter > 0.65) {
             return DirectorCue(DirectorCategory.BACKGROUND, "稍微侧移半步避开杂乱背景")

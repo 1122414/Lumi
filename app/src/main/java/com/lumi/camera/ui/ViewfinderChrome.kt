@@ -75,6 +75,7 @@ import com.lumi.camera.shotplan.PoseCatalog
 import com.lumi.camera.shotplan.PoseSubjectGroup
 import com.lumi.camera.shotplan.PresetSelection
 import com.lumi.camera.shotplan.ProactivityMode
+import com.lumi.camera.shotplan.DirectorCategory
 import com.lumi.camera.vision.PostShotRecrop
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -227,13 +228,20 @@ internal fun resolveGuidanceBanner(
             else -> null
         }
     }
+    val liveTip = frame.lightGuidance?.photographerTip?.takeIf {
+        !front && frame.referenceGuidance == null && !frame.incompleteGroup && proactivityMode != ProactivityMode.QUIET
+    }
+    val director = frame.directorCue?.takeUnless {
+        frame.portraitCount != null && it.category == DirectorCategory.LIGHTING
+    }
     val secondaryTip = if (front) {
         null
     } else {
         when {
             pitchTip != null -> pitchTip
-            frame.directorCue != null -> frame.directorCue.tip
-            frame.lightGuidance?.isActionable == true -> frame.lightGuidance.tip
+            liveTip != null -> liveTip
+            director != null -> director.tip
+            frame.portraitCount == null && frame.lightGuidance?.isActionable == true -> frame.lightGuidance.tip
             else -> null
         }
     }
@@ -281,7 +289,8 @@ internal fun resolveGuidanceBanner(
         )
         recommendationStatus != null -> GuidanceBanner(recommendationStatus)
         frame.ready && autoShoot && !autoShotFired -> GuidanceBanner("构图就绪 · 稳住自动拍", ready = true)
-        frame.ready -> GuidanceBanner("稳住 · 可以拍", ready = true)
+        frame.ready -> GuidanceBanner(if (canGuide && liveTip != null) "构图已齐 · 可以拍" else "稳住 · 可以拍",
+            subtitle = liveTip.takeIf { canGuide }, ready = true)
         frame.viewpointDrifted -> GuidanceBanner("回到刚才的拍摄角度")
         frame.evidence == GuideEvidence.RETURN_DIRECTION -> GuidanceBanner("转回推荐构图方向")
         frame.hasTarget && (frame.subjectLost || frame.ring == null) -> GuidanceBanner("正在找回主体")
@@ -290,7 +299,7 @@ internal fun resolveGuidanceBanner(
             text = frame.reason,
             subtitle = secondaryTip,
         )
-        frame.directorCue != null && !front -> GuidanceBanner(frame.directorCue.tip)
+        director != null && !front -> GuidanceBanner(director.tip)
         pitchTip != null -> GuidanceBanner(pitchTip, subtle = true)
         proactivityMode == ProactivityMode.QUIET -> null
         else -> null

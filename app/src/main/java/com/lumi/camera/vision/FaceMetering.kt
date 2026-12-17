@@ -2,8 +2,10 @@ package com.lumi.camera.vision
 
 import com.lumi.camera.guidance.Uv
 
+internal data class FaceLight(val median: Int, val contrast: Int?)
+
 // Sample the interior and a nearby ring in normalized viewport coordinates.
-internal fun faceContrast(box: FaceBox, read: (Double, Double) -> Int?): Int? {
+internal fun faceLight(box: FaceBox, read: (Double, Double) -> Int?): FaceLight? {
     val w = box.right - box.left
     val h = box.bottom - box.top
     val inside = ArrayList<Int>(9)
@@ -20,9 +22,12 @@ internal fun faceContrast(box: FaceBox, read: (Double, Double) -> Int?): Int? {
         sample(t, -0.5, outside)
         sample(t, 1.5, outside)
     }
-    if (inside.size < 3 || outside.size < 4) return null
-    return inside.sorted()[inside.size / 2] - outside.sorted()[outside.size / 2]
+    if (inside.size < 3) return null
+    val median = inside.sorted()[inside.size / 2]
+    return FaceLight(median, if (outside.size >= 4) median - outside.sorted()[outside.size / 2] else null)
 }
+
+internal fun faceContrast(box: FaceBox, read: (Double, Double) -> Int?): Int? = faceLight(box, read)?.contrast
 
 internal enum class HeadLine(val tip: String) {
     RAISE("抬高手机，让横线移到头顶上方"),
@@ -83,20 +88,20 @@ private fun crossing(box: FaceBox, read: (Double, Double) -> Int?): HeadLine? {
     return result
 }
 
-// Sample cheek interiors, ignoring clipped highlights (glasses, skin reflections).
-internal fun cheekMedians(face: FaceBox, read: (Double, Double) -> Int?): Pair<Int?,Int?> {
-    fun patch(x: Double): Int? {
-        val values = buildList {
-            for (i in -2..2) for (j in -2..2) {
-                val u = face.left + (x + i*.025)*(face.right-face.left)
-                val v = face.top + (.61 + j*.023)*(face.bottom-face.top)
-                read(u,v)?.takeIf { it in 0..241 }?.let(::add)
-            }
-        }.sorted()
-        return values.takeIf { it.size >= 8 }?.let { it[it.size/2] }
-    }
-    return patch(.28) to patch(.72)
+// Ignore clipped reflections when inferring direction. Clipping itself uses the unfiltered median.
+internal fun facePatch(face: FaceBox, x: Double, y: Double, read: (Double, Double) -> Int?): Int? {
+    val values = buildList {
+        for (i in -2..2) for (j in -2..2) {
+            val u = face.left + (x + i*.025)*(face.right-face.left)
+            val v = face.top + (y + j*.023)*(face.bottom-face.top)
+            read(u,v)?.takeIf { it in 0..241 }?.let(::add)
+        }
+    }.sorted()
+    return values.takeIf { it.size >= 8 }?.let { it[it.size/2] }
 }
+
+internal fun cheekMedians(face: FaceBox, read: (Double, Double) -> Int?) =
+    facePatch(face, .28, .61, read) to facePatch(face, .72, .61, read)
 
 // Keep a single sustained horizontal transition spanning most of the photograph.
 // Ambiguous bands (shelves, blinds, repeating facades) do not establish a horizon.
