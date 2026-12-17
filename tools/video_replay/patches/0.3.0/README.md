@@ -82,3 +82,15 @@ git apply --reverse --check "$patches/edge-trim.patch"
 ```
 
 `PhaseBCompositionTest` 的新对照在 G 版测到右侧亮斑仍选 KEEP，合影仅因纹理多就提示侧移。H 版在人像中不再凭整幅纹理要求换机位。它仅为中间区域的正脸单人预测左右三分的可见范围，保护主体、头脚和明确的视线，避免只裁掉边缘人脸的一部分。较大亮斑需能移出至少 80% 的亮点样本。两边都有干扰或旋转后出现未知区域时，不能声称新背景一定干净。已用四个方向的受控像素、手选三分、合影及人景样本验证。
+
+## H 版第二步 · 用当前画面的横线指导机位高度
+
+从第一步的副本继续，应用 `height.patch`。增量涉及 10 个文件，应用后 182 个文件汇总为 `37680feb2e733ef4b76396d5be890afb69babab01e1f4f67ca52b3dc9604a883`。
+
+```sh
+git apply --check --whitespace=error "$patches/height.patch" &&
+git apply --whitespace=error "$patches/height.patch" &&
+git apply --reverse --check "$patches/height.patch"
+```
+
+保留原有的强水平边界检测、身份和快门复核。只对本次选中的人脸检查，横线穿头时区分抬高和放低手机。横线经过中间、各成员结论冲突时不猜方向。横线移开后撤下旧提示。相机已经显示离线构图按钮，因此移除了成功时遮挡快门的离线配置提示，失败和断网消息仍保留。验证见 `ViewportAndMeteringTest`、`CaptureReadinessTest` 和 `CompatibilityAndGuidanceTest`。

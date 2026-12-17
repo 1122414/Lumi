@@ -1,0 +1,354 @@
+diff --git a/app/src/main/java/com/lumi/camera/camera/CameraSession.kt b/app/src/main/java/com/lumi/camera/camera/CameraSession.kt
+--- a/app/src/main/java/com/lumi/camera/camera/CameraSession.kt
++++ b/app/src/main/java/com/lumi/camera/camera/CameraSession.kt
+@@ -121,6 +121,7 @@
+ import com.lumi.camera.vision.CloseupProposal
+ import com.lumi.camera.vision.CompositionAnalyzer
+ import com.lumi.camera.vision.FaceBox
++import com.lumi.camera.vision.HeadLine
+ import com.lumi.camera.vision.LightGuidance
+ import com.lumi.camera.vision.LightGuidanceStabilizer
+ import com.lumi.camera.vision.OutlineAttempt
+@@ -269,6 +270,7 @@
+     val settling: Boolean = false,
+     val portraitCount: Int? = null,
+     val confirmBackground: Boolean = false,
++    val headLine: HeadLine? = null,
+     val alignedHint: String? = null,
+     val reason: String? = null,
+     val outline: List<Point?> = emptyList(),
+@@ -370,12 +372,12 @@
+     offlineBaseline: Boolean,
+     faceIdentityConfirmed: Boolean = true,
+     backgroundConfirmed: Boolean = false,
+-    horizonCrossesHead: Boolean = false,
++    headLine: HeadLine? = null,
+ ): CaptureReadiness = when {
+     !guide.ready -> CaptureReadiness()
+     !faceIdentityConfirmed || subjectEvidenceNs == null || nowNs - subjectEvidenceNs !in 0..RotationGuidance.FRESH_NS ->
+         CaptureReadiness(alignedHint = "已对齐 · 正在确认主体")
+-    horizonCrossesHead -> CaptureReadiness(alignedHint = DirectorCue.HEAD_HORIZON.tip)
++    headLine != null -> CaptureReadiness(alignedHint = headLine.tip)
+     stepProgress?.satisfied == false -> CaptureReadiness(alignedHint = "已对齐 · ${stepProgress.direction.label}")
+     suggestedZoom != null -> CaptureReadiness(alignedHint = "已对齐 · 请切至 ${SubjectCandidates.formatZoomLabel(suggestedZoom)}")
+     cue?.category == DirectorCategory.BACKGROUND && stepProgress == null && !backgroundConfirmed -> {
+@@ -1382,9 +1384,10 @@
+         val anchor = active?.target?.backgroundSource?.subject
+         val requiresFace = active?.target?.outline?.person != false && anchor != null && anchor.id != RememberedComposition.BODY_OUTLINE_ID
+         val faceIdentityConfirmed = !requiresFace || latestShift?.let { it.faceConfirmed && it.timeNs == current?.timeNs } == true
++        val headLine = fresh?.takeIf { it.subjectGeneration == observer?.subject?.generation }?.lumaStats?.headLine
+         val readiness = captureReadiness(guide, now, evidenceNs, rawStep, activeSuggestedZoom,
+             active?.target?.directorCue, active?.target?.isOfflineBaseline == true, faceIdentityConfirmed, active?.backgroundConfirmed == true,
+-            fresh?.lumaStats?.horizonCrossesHead == true && fresh.subjectGeneration == observer?.subject?.generation)
++            headLine)
+         val captureReady = readiness.ready
+         val displayReady = active?.display?.displayReady(captureReady,
+             ageGap = !active.target.isCloseup && current == null && guide.ready && !zoom.changing && !subjectLost && trackerLostSinceNs == null,
+@@ -1430,6 +1433,8 @@
+             confirmBackground = active?.target?.directorCue?.category == DirectorCategory.BACKGROUND &&
+                 active.target.stepDirection == null && !active.target.isOfflineBaseline && !active.backgroundConfirmed,
+             alignedHint = readiness.alignedHint.takeUnless { displayReady && !captureReady },
++            headLine = headLine?.takeIf { faceIdentityConfirmed && evidenceNs != null &&
++                now - evidenceNs in 0..RotationGuidance.FRESH_NS && !zoom.changing && trackerLostSinceNs == null },
+             reason = active?.reason ?: identified?.name,
+             outline = outline,
+             evidence = evidence,
+@@ -1441,7 +1446,7 @@
+             closeups = closeupOverlays,
+             tapPoint = pendingTapPreview,
+             viewpointDrifted = viewpointDrifted,
+-            directorCue = active?.target?.directorCue?.takeUnless { it == DirectorCue.HEAD_HORIZON && fresh?.lumaStats?.horizonCrossesHead != true },
++            directorCue = active?.target?.directorCue?.takeUnless { it == DirectorCue.HEAD_HORIZON },
+             stepProgress = visibleStep,
+             referenceGuidance = active?.target?.referenceGuidance,
+             lightGuidance = if (active != null) stabilizedLight else null,
+@@ -2161,7 +2166,6 @@
+             pendingTapPreview = null
+             if (hasBaseline) {
+                 onRecommendationStatus(null)
+-                onMessage("端侧离线构图已就绪（配置云端模型可开启高级导演）")
+             } else {
+                 onRecommendationStatus("没找到明确主体，长按画面选主角")
+             }
+@@ -2649,7 +2653,6 @@
+         val captureRoll = poses?.effectiveRollDeg(capturePose, captureRotation)
+         val captureReady = lastReadyState
+         val captureReason = run?.reason ?: selection?.name
+-        val captureCue = run?.target?.directorCue?.takeUnless { it == DirectorCue.HEAD_HORIZON && latest?.lumaStats?.horizonCrossesHead != true }
+         val captureChoice = run?.target?.choice
+         val capturePreset = presetSelection.preset
+         val captureKind = run?.target?.let { target ->
+@@ -2666,6 +2669,9 @@
+         val meteringTap = observer?.tapMetering?.get()
+         val measuredFrame = latest?.takeIf { now - it.capturedNs in 0..RotationGuidance.FRESH_NS &&
+             it.subjectGeneration == observer?.subject?.generation && (meteringTap == null || meteringTap.started == it.meteringTapNs) }
++        val captureCue = measuredFrame?.lumaStats?.headLine?.takeIf { run != null }
++            ?.let { DirectorCue(DirectorCategory.FRAMING, it.tip) }
++            ?: run?.target?.directorCue?.takeUnless { it == DirectorCue.HEAD_HORIZON }
+         val captureClutter = measuredFrame?.backgroundClutter
+         val captureFaceBox = measuredFrame?.meteredFaces?.let { it.singleOrNull() ?: SubjectCandidates.unionOf(it) }
+         val lockedTarget = run?.target
+diff --git a/app/src/main/java/com/lumi/camera/camera/ExposureControl.kt b/app/src/main/java/com/lumi/camera/camera/ExposureControl.kt
+--- a/app/src/main/java/com/lumi/camera/camera/ExposureControl.kt
++++ b/app/src/main/java/com/lumi/camera/camera/ExposureControl.kt
+@@ -1,6 +1,7 @@
+ package com.lumi.camera.camera
+
+ import com.lumi.camera.shotplan.AiExposureSuggestion
++import com.lumi.camera.vision.HeadLine
+ import com.lumi.camera.vision.LightGuidance
+ import java.util.Locale
+ import kotlin.math.abs
+@@ -58,8 +59,10 @@
+     val shadowClipPct: Int,
+     val subjectVsBgDiff: Int? = null,
+     val lightGuidance: LightGuidance? = null,
+-    val horizonCrossesHead: Boolean = false,
+-)
++    val headLine: HeadLine? = null,
++) {
++    val horizonCrossesHead get() = headLine != null
++}
+
+ internal data class LiveTelemetry(
+     val iso: Int? = null,
+diff --git a/app/src/main/java/com/lumi/camera/shotplan/DirectorCue.kt b/app/src/main/java/com/lumi/camera/shotplan/DirectorCue.kt
+--- a/app/src/main/java/com/lumi/camera/shotplan/DirectorCue.kt
++++ b/app/src/main/java/com/lumi/camera/shotplan/DirectorCue.kt
+@@ -1,4 +1,6 @@
+ package com.lumi.camera.shotplan
++
++import com.lumi.camera.vision.HeadLine
+
+ internal enum class DirectorCategory(val wire: String, val badge: String) {
+     FRAMING("framing", "构图"),
+@@ -20,7 +22,7 @@
+ ) {
+     companion object {
+         const val MAX_TIP_CHARS = 12
+-        val HEAD_HORIZON = DirectorCue(DirectorCategory.FRAMING, "略微调整机位高度避开水平线穿头")
++        val HEAD_HORIZON = DirectorCue(DirectorCategory.FRAMING, HeadLine.CHECK.tip)
+
+         fun parse(categoryRaw: Any?, tipRaw: Any?): DirectorCue? {
+             val rawTip = (tipRaw as? String)?.trim().orEmpty()
+diff --git a/app/src/main/java/com/lumi/camera/ui/ViewfinderChrome.kt b/app/src/main/java/com/lumi/camera/ui/ViewfinderChrome.kt
+--- a/app/src/main/java/com/lumi/camera/ui/ViewfinderChrome.kt
++++ b/app/src/main/java/com/lumi/camera/ui/ViewfinderChrome.kt
+@@ -89,7 +89,7 @@
+     return PoseCatalog.inferGroup(count, single ?: preferredSingle)
+ }
+
+-internal enum class GuideAction { PAN, STEADY, STEP, ZOOM }
++internal enum class GuideAction { PAN, HEIGHT, STEADY, STEP, ZOOM }
+
+ internal data class GuidanceBanner(
+     val text: String,
+@@ -137,7 +137,8 @@
+         if (candidate.text == prev.text && candidate.ready == prev.ready) return 0L
+         if (isUrgentTransition(prev, candidate)) return 0L
+         val elapsed = (nowMs - lastChangedMs).coerceAtLeast(0L)
+-        val hold = if (candidate.action == GuideAction.PAN) minOf(minHoldMs, 240L) else minHoldMs
++        val hold = if (candidate.action == GuideAction.PAN || candidate.action == GuideAction.HEIGHT)
++            minOf(minHoldMs, 240L) else minHoldMs
+         return (hold - elapsed).coerceAtLeast(0L)
+     }
+
+@@ -254,6 +255,9 @@
+         )
+         canGuide && !frame.ready && rollWarn -> GuidanceBanner("轻轻调平手机")
+         canGuide && frame.suggestedZoom != null -> GuidanceBanner("调整焦段", action = GuideAction.ZOOM)
++        canGuide && !front && !frame.ready && frame.headLine != null &&
++            (frame.alignedHint == null || frame.alignedHint == frame.headLine.tip) ->
++            GuidanceBanner(frame.headLine.tip, action = GuideAction.HEIGHT)
+         canGuide && step != null && (frame.alignedHint == null || frame.alignedHint.contains(step.direction.label)) ->
+             GuidanceBanner(frame.alignedHint ?: step.direction.label, action = GuideAction.STEP)
+         frame.alignedHint != null && (recommendationStatus == null || cloudRefining) -> GuidanceBanner(
+diff --git a/app/src/main/java/com/lumi/camera/vision/CompositionAnalyzer.kt b/app/src/main/java/com/lumi/camera/vision/CompositionAnalyzer.kt
+--- a/app/src/main/java/com/lumi/camera/vision/CompositionAnalyzer.kt
++++ b/app/src/main/java/com/lumi/camera/vision/CompositionAnalyzer.kt
+@@ -677,6 +677,6 @@
+         shadowClipPct = shadows * 100 / count,
+         subjectVsBgDiff = diff,
+         lightGuidance = lightGuidance,
+-        horizonCrossesHead = faces.any { horizonCrossesHead(it, read = readY) },
++        headLine = headLineFor(faces, readY),
+     )
+ }
+diff --git a/app/src/main/java/com/lumi/camera/vision/FaceMetering.kt b/app/src/main/java/com/lumi/camera/vision/FaceMetering.kt
+--- a/app/src/main/java/com/lumi/camera/vision/FaceMetering.kt
++++ b/app/src/main/java/com/lumi/camera/vision/FaceMetering.kt
+@@ -24,11 +24,34 @@
+     return inside.sorted()[inside.size / 2] - outside.sorted()[outside.size / 2]
+ }
+
+-// Require the same abrupt signed edge across the background on both sides of the head.
++internal enum class HeadLine(val tip: String) {
++    RAISE("抬高手机，让横线移到头顶上方"),
++    LOWER("放低手机，让横线移到下巴下方"),
++    CHECK("调整手机高度，避开水平线穿头"),
++}
++
++internal fun headLineFor(faces: List<FaceBox>, read: (Double, Double) -> Int?): HeadLine? {
++    var result: HeadLine? = null
++    for (face in faces) {
++        val line = crossing(face, read) ?: continue
++        if (result != null && line != result) return HeadLine.CHECK
++        result = line
++    }
++    return result
++}
++
+ internal fun horizonCrossesHead(box: FaceBox, sideways: Boolean = false, read: (Double, Double) -> Int?): Boolean {
+     if (sideways) {
+         return horizonCrossesHead(FaceBox(box.top, box.left, box.bottom, box.right)) { x, y -> read(y, x) }
+     }
++    return crossing(box, read) != null
++}
++
++// A lift shifts a nearby face down relative to distant scenery. A tilt alone won't separate them.
++// Compare the whole sampled edge interval with the head centre, not just the first matching row.
++private fun crossing(box: FaceBox, read: (Double, Double) -> Int?): HeadLine? {
++    val halfGap = .018
++    var result: HeadLine? = null
+     for (row in 1..7) {
+         val y = box.top + (box.bottom - box.top) * row / 8
+         if (y !in 0.035..0.965) continue
+@@ -39,8 +62,8 @@
+         for (col in 1..12) {
+             val x = col / 13.0
+             if (x in (box.left - 0.02)..(box.right + 0.02)) continue
+-            val a = read(x, y - 0.018) ?: continue
+-            val b = read(x, y + 0.018) ?: continue
++            val a = read(x, y - halfGap) ?: continue
++            val b = read(x, y + halfGap) ?: continue
+             if (kotlin.math.abs(a - b) < 38) continue
+             val above = read(x, y - 0.034) ?: continue
+             val below = read(x, y + 0.034) ?: continue
+@@ -48,9 +71,16 @@
+             if (a > b) up++ else down++
+             if (x < box.left) left++ else right++
+         }
+-        if (maxOf(up, down) >= 8 && minOf(up, down) == 0 && left >= 2 && right >= 2) return true
++        if (maxOf(up, down) < 8 || minOf(up, down) > 0 || left < 2 || right < 2) continue
++        val direction = when {
++            y + halfGap < box.center.y -> HeadLine.RAISE
++            y - halfGap > box.center.y -> HeadLine.LOWER
++            else -> HeadLine.CHECK
++        }
++        if (result != null && result != direction) return HeadLine.CHECK
++        result = direction
+     }
+-    return false
++    return result
+ }
+
+ // Sample cheek interiors, ignoring clipped highlights (glasses, skin reflections).
+diff --git a/app/src/test/java/com/lumi/camera/camera/CaptureReadinessTest.kt b/app/src/test/java/com/lumi/camera/camera/CaptureReadinessTest.kt
+--- a/app/src/test/java/com/lumi/camera/camera/CaptureReadinessTest.kt
++++ b/app/src/test/java/com/lumi/camera/camera/CaptureReadinessTest.kt
+@@ -5,6 +5,7 @@
+ import com.lumi.camera.shotplan.DirectorCue
+ import com.lumi.camera.shotplan.ProactivityMode
+ import com.lumi.camera.ui.resolveGuidanceBanner
++import com.lumi.camera.vision.HeadLine
+ import org.junit.Assert.*
+ import org.junit.Test
+
+@@ -75,9 +76,19 @@
+         assertTrue(ready(now))
+         assertFalse(ready(null))
+         assertFalse(ready(now - RotationGuidance.FRESH_NS - 1))
+-        val horizon = captureReadiness(aligned, now, now, null, null, null, true, horizonCrossesHead = true)
++        val horizon = captureReadiness(aligned, now, now, null, null, null, true, headLine = HeadLine.CHECK)
+         assertFalse(horizon.ready)
+         assertTrue(horizon.alignedHint!!.contains("水平线穿头"))
++        for (direction in listOf(HeadLine.RAISE, HeadLine.LOWER)) {
++            val warning = captureReadiness(aligned, now, now, null, null, null, true, headLine = direction)
++            assertFalse(warning.ready)
++            assertEquals(direction.tip, warning.alignedHint)
++            val stale = captureReadiness(aligned, now, now - RotationGuidance.FRESH_NS - 1,
++                null, null, null, true, headLine = direction)
++            assertFalse(stale.ready)
++            assertEquals("已对齐 · 正在确认主体", stale.alignedHint)
++        }
++        assertTrue(captureReadiness(aligned, now, now, null, null, null, true).ready)
+         assertTrue(captureReadiness(aligned, now, now, null, null, background, false, backgroundConfirmed = true).ready)
+         assertFalse(captureReadiness(aligned, now, now, null, null, background, false,
+             faceIdentityConfirmed = false, backgroundConfirmed = true).ready)
+diff --git a/app/src/test/java/com/lumi/camera/shotplan/PortraitCompositionTest.kt b/app/src/test/java/com/lumi/camera/shotplan/PortraitCompositionTest.kt
+--- a/app/src/test/java/com/lumi/camera/shotplan/PortraitCompositionTest.kt
++++ b/app/src/test/java/com/lumi/camera/shotplan/PortraitCompositionTest.kt
+@@ -167,7 +167,8 @@
+             assertEquals(CompositionChoice.CENTER, plan(evidence).choice)
+         }
+         assertEquals(CompositionChoice.LOW_ANGLE_TALL, plan(LowerBodyEvidence(true, true, 0.10)).choice)
+-        val crossed = scene.copy(lumaStats = com.lumi.camera.camera.LumaStats(140, 0, 0, horizonCrossesHead = true))
++        val crossed = scene.copy(lumaStats = com.lumi.camera.camera.LumaStats(140, 0, 0,
++            headLine = com.lumi.camera.vision.HeadLine.CHECK))
+         val horizon = OnDeviceCompositionAdvisor.advise(crossed, SubjectCandidates.build(listOf(face), emptyList()),
+             CompositionPreset.SCENIC_SPACE, 1f, emptyList())!!
+         assertEquals(DirectorCue.HEAD_HORIZON, horizon.directorCue)
+diff --git a/app/src/test/java/com/lumi/camera/ui/CompatibilityAndGuidanceTest.kt b/app/src/test/java/com/lumi/camera/ui/CompatibilityAndGuidanceTest.kt
+--- a/app/src/test/java/com/lumi/camera/ui/CompatibilityAndGuidanceTest.kt
++++ b/app/src/test/java/com/lumi/camera/ui/CompatibilityAndGuidanceTest.kt
+@@ -20,6 +20,7 @@
+ import com.lumi.camera.shotplan.VisionChat
+ import com.lumi.camera.vision.CloseupFraming
+ import com.lumi.camera.vision.FaceBox
++import com.lumi.camera.vision.HeadLine
+ import com.lumi.camera.vision.PostShotRecrop
+ import com.lumi.camera.vision.SubjectPixels
+ import org.junit.Assert.assertEquals
+@@ -156,6 +157,23 @@
+         assertEquals("正在拍摄 · 请稳住", stepBanner(waiting.copy(ready = false))?.text)
+         assertEquals("未检测到主体", stepBanner(waiting.copy(subjectLost = true), "未检测到主体")?.text)
+         assertEquals("构图就绪 · 稳住自动拍", stepBanner(waiting.copy(autoShotPending = false))?.text)
++    }
++
++    @Test fun moveThePhoneNotTheModelAndRemoveHeightAdviceWhenClear() {
++        val f = Viewfinder(hasTarget = true, ring = Point(400f,350f), settling = true, headLine = HeadLine.RAISE)
++        val stabilizer = GuidanceBannerStabilizer()
++        val raise = stepBanner(f)!!
++        assertEquals(GuideAction.HEIGHT,raise.action)
++        assertTrue(raise.text.contains("抬高手机"))
++        assertEquals(raise,stabilizer.update(raise,0))
++        val lower = stepBanner(f.copy(headLine = HeadLine.LOWER),"正在云端精修构图…")!!
++        assertTrue(lower.text.contains("放低手机"))
++        assertEquals(lower,stabilizer.update(lower,250))
++        assertEquals(GuideAction.STEADY,stabilizer.update(stepBanner(f.copy(headLine = null)),260)?.action)
++        assertEquals("正在找回主体",stepBanner(f.copy(subjectLost = true))?.text)
++        assertEquals("正在拍摄 · 请稳住",stepBanner(f.copy(autoShotPending = true))?.text)
++        assertEquals("已对齐 · 正在确认主体",stepBanner(f.copy(alignedHint = "已对齐 · 正在确认主体"))?.text)
++        assertEquals(GuideAction.ZOOM,stepBanner(f.copy(suggestedZoom=2f))?.action)
+     }
+
+     private fun stepBanner(frame: Viewfinder, status: String? = null, fired: Boolean = false) =
+diff --git a/app/src/test/java/com/lumi/camera/vision/ViewportAndMeteringTest.kt b/app/src/test/java/com/lumi/camera/vision/ViewportAndMeteringTest.kt
+--- a/app/src/test/java/com/lumi/camera/vision/ViewportAndMeteringTest.kt
++++ b/app/src/test/java/com/lumi/camera/vision/ViewportAndMeteringTest.kt
+@@ -8,6 +8,25 @@
+ import org.junit.Test
+
+ class ViewportAndMeteringTest {
++    @Test fun phoneHeightFollowsTheLiveLineAcrossTheChosenHeadsOnly() {
++        val left = FaceBox(.23,.20,.37,.44)
++        val right = FaceBox(.62,.20,.75,.44)
++        val lower = FaceBox(.62,.32,.75,.56)
++        fun lineAt(y: Double, vararg heads: FaceBox) = viewportLumaStats(heads.toList(), YuvRange.FULL) { _, v ->
++            if (v < y) 214 else 105
++        }!!
++        assertEquals(HeadLine.RAISE,lineAt(.26,left).headLine)
++        assertEquals(HeadLine.LOWER,lineAt(.38,left).headLine)
++        assertEquals(HeadLine.CHECK,lineAt(.32,left).headLine)
++        assertEquals(HeadLine.RAISE,lineAt(.26,left,right).headLine)
++        assertEquals(HeadLine.CHECK,lineAt(.38,left,lower).headLine)
++        assertEquals(HeadLine.CHECK,lineAt(.38,lower,left).headLine)
++        assertNull(lineAt(.49,left).headLine)
++        assertNull(lineAt(.26).headLine)
++        assertNull(headLineFor(listOf(left)) { x,y -> if (x > .55 && y < .26) 205 else 100 })
++        assertNull(headLineFor(listOf(left)) { _,y -> if (y < .26) 119 else 100 })
++    }
++
+     @Test fun squareClipsFacesAndUsesTheSamePixelsForPreviewModelAndFeet() {
+         val square = FrameGeometry(Extent(1080, 1440), Crop(0, 180, 1080, 1260), 0)
+         val mapping = FrameMapping(square, square.referenceSize)
