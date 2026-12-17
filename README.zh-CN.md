@@ -22,6 +22,18 @@
 
 ---
 
+## 试用 0.4.0
+
+在 [GitHub Release](https://github.com/1122414/Lumi/releases/tag/v0.4.0) 下载签名 APK。多数近年的 Android 手机选 `arm64-v8a`，32 位 ARM 设备选 `armeabi-v7a`，x86_64 设备或模拟器选 `x86_64`。文件校验值见同页 `SHA256SUMS.txt`。
+
+用后置相机选择「智能」，让要拍的人入镜，点「AI 构图」。人多时可长按选定主角。想从容看清建议，可以先关闭自动拍。
+
+- **人和环境**　人物占比小，头顶上方有清晰的水平线且两侧都有景物细节时，Lumi 会保留远景。普通空墙仍可建议拉近。想主动留景，可选择「人景」。
+- **用光**　根据选中人脸的明暗判断侧光、逆光、顶光和高光。合影看整组光差，忽略未选中的路人。
+- **机位**　对齐时看简短的机位提示，手动拍或自动拍完后可看具体建议。近景参考眼高，半身可在胸口至眼睛之间，全身需要看见膝、踝和脚。广角合影会留意边缘的人。
+
+这些判断在端侧运行。画面证据不足时可能没有提示。机位和用光建议不会锁住手动快门，也不要求按建议移动才能自动拍照。云端精修需要自行配置兼容的视觉模型。
+
 ## 为什么做 Lumi？
 
 市面上的大多数相机应用都在卷 **拍后修图** —— 上百款滤镜、重度磨皮美颜，或者把没构好图的废片送到云端重绘精修。
@@ -98,7 +110,12 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 ./gradlew :app:installDebug
 ```
 
-构建产物位于 `app/build/outputs/apk/debug/app-debug.apk`。
+各架构的调试包位于 `app/build/outputs/apk/debug/`。配置本地签名后，分两次构建并校验发布产物。
+
+```bash
+./gradlew :app:assembleRelease
+./gradlew :app:bundleRelease :app:verifyReleaseArtifacts
+```
 
 ---
 
@@ -174,6 +191,13 @@ Lumi/
 ---
 
 ## 端侧模型与开源许可说明
+
+以下两个模型随应用分发。原文件可从 Google 下载，校验值按 SHA-256 计算。
+
+| 本地用途 | 模型原文件 | SHA-256 |
+| --- | --- | --- |
+| [人物和物体候选](https://ai.google.dev/edge/mediapipe/solutions/vision/object_detector) | [EfficientDet Lite0 INT8 v1](https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite) | `0720bf247bd76e6594ea28fa9c6f7c5242be774818997dbbeffc4da460c723bb` |
+| [全身关键点](https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker) | [Pose Landmarker Lite FP16 v1](https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task) | `59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a` |
 
 前景主体分割完全在手机本地运行，基于 **MediaPipe Tasks Vision 0.10.35** 及随应用打包的 **Google Magic Touch v1** 模型：
 

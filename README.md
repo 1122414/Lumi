@@ -22,6 +22,18 @@
 
 ---
 
+## Try 0.4.0
+
+Download a signed APK from the [GitHub release](https://github.com/1122414/Lumi/releases/tag/v0.4.0). Most recent phones use `arm64-v8a`. Choose `armeabi-v7a` for 32-bit ARM devices or `x86_64` for compatible devices and emulators. Check the file against `SHA256SUMS.txt` on the release page.
+
+Use the rear camera, select Smart (智能) and tap AI Composition (AI 构图). Long-press to pick one person in a crowd. Turn off auto-shoot to explore the suggestions at your own pace.
+
+- **Environmental portraits** keep a small subject in context when a clear horizon sits above the head and both sides show detail. For intentional negative space, select Scenic (人景).
+- **Lighting** follows the selected faces. Lumi checks side light, backlight, overhead shadows and bright highlights. Group guidance considers the spread of light across the group.
+- **Camera position** uses the viewing angle to the subject. Look for an eye-level suggestion on close-ups, a waist-level cue for a confirmed full-length portrait or an edge warning on wide group shots. Detailed tips appear when aligned in manual mode or after an auto shot.
+
+These cues work on device and depend on visible evidence. They leave both shutter modes available. Cloud refinement requires a compatible vision model configured separately.
+
 ## Why Lumi?
 
 Most camera apps focus on **post-processing** — endless filter packs, heavy beauty smoothing, or cloud retouching *after* a mediocre photo has already been taken.
@@ -98,7 +110,12 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 ./gradlew :app:installDebug
 ```
 
-The debug APK is generated at `app/build/outputs/apk/debug/app-debug.apk`.
+The per-ABI debug APKs are in `app/build/outputs/apk/debug/`. With local signing configured, build the two release channels separately and verify the actual files.
+
+```bash
+./gradlew :app:assembleRelease
+./gradlew :app:bundleRelease :app:verifyReleaseArtifacts
+```
 
 ---
 
@@ -174,6 +191,13 @@ Lumi/
 ---
 
 ## On-Device Models & Attribution
+
+The app includes the following Google models. The hashes refer to the original downloads.
+
+| On-device use | Original file | SHA-256 |
+| --- | --- | --- |
+| [Person and object candidates](https://ai.google.dev/edge/mediapipe/solutions/vision/object_detector) | [EfficientDet Lite0 INT8 v1](https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite) | `0720bf247bd76e6594ea28fa9c6f7c5242be774818997dbbeffc4da460c723bb` |
+| [Full-body landmarks](https://ai.google.dev/edge/mediapipe/solutions/vision/pose_landmarker) | [Pose Landmarker Lite FP16 v1](https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task) | `59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a` |
 
 Foreground subject segmentation runs fully on-device using **MediaPipe Tasks Vision 0.10.35** with the bundled **Google Magic Touch v1** model:
 
