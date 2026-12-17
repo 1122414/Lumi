@@ -2,7 +2,10 @@ package com.lumi.camera.camera
 
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.ColorSpaceTransform
+import android.hardware.camera2.params.RggbChannelVector
 import android.util.Log
+import java.util.concurrent.Executor
+import com.google.common.util.concurrent.ListenableFuture
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
@@ -27,6 +30,7 @@ internal class ExposureHardwareController(
     var nativeProcessingMode: NativeProcessingMode = initialNativeProcessing
         private set
     var capabilities: CameraCapabilities = CameraCapabilities()
+    var actualExtensionMode: Int? = null
     var nativeCapability: NativeProcessingCapability = NativeProcessingCapability()
     var manualExposure: ManualExposureSettings = ManualExposureSettings()
         private set
@@ -39,12 +43,34 @@ internal class ExposureHardwareController(
     var quickEvSteps: Float = 0f
         private set
 
+    private data class AppliedSettings(
+        val mode: ExposureControlMode = ExposureControlMode.AUTO,
+        val manual: ManualExposureSettings = ManualExposureSettings(),
+        val ev: Float = 0f,
+        val ai: AiExposureSuggestion? = null,
+    )
+    private var confirmed = AppliedSettings()
+    private val operations = HardwareRequests()
+    private var meterBaseline: ExposureBaseline? = null
+    var waitingForMeter = false
+        private set
+
+    private var whiteBalanceLens: Long? = null
+    private var waitingForWhiteBalance = false
+
+    fun needsMeterUpdate(readings: FocalReadings): Boolean {
+        val wb = readings.meteredWhiteBalance
+        return (waitingForMeter && readings.lastAutoExposure().iso != null) ||
+            (whiteBalanceLens != null && whiteBalanceLens != wb.lensGeneration) ||
+            (waitingForWhiteBalance && wb.forCamera(capabilities) != null)
+    }
+
     fun resolveProcessingPlan(): ResolvedProcessingPlan =
         NativeProcessingPolicy.resolve(nativeProcessingMode, exposureMode, nativeCapability)
 
     fun publishNativeProcessing() {
         onNativeProcessingState(
-            NativeProcessingPolicy.uiState(nativeProcessingMode, exposureMode, nativeCapability),
+            NativeProcessingPolicy.uiState(nativeProcessingMode, exposureMode, nativeCapability, actualExtensionMode),
         )
     }
 
@@ -77,6 +103,7 @@ internal class ExposureHardwareController(
                 capabilities = capabilities,
                 telemetry = telemetry,
                 manual = manualExposure,
+                meterBaseline = meterBaseline,
                 pendingAiSuggestion = pendingAiExposure,
                 appliedAiSuggestion = appliedAiExposure,
                 latestAiSuggestion = latestAiExposure,
@@ -149,10 +176,6 @@ internal class ExposureHardwareController(
         return true
     }
 
-    fun resetQuickEv() {
-        quickEvSteps = 0f
-    }
-
     fun onAiExposureReceived(suggestion: AiExposureSuggestion?, proactivityMode: ProactivityMode): Boolean {
         if (suggestion != null) {
             latestAiExposure = suggestion
@@ -182,7 +205,7 @@ internal class ExposureHardwareController(
         val suggestion = pendingAiExposure ?: return null
         pendingAiExposure = null
         appliedAiExposure = suggestion
-        onMessage("已应用 AI 光影参数：${suggestion.summaryLabel()}")
+        onMessage("正在应用 AI 光影参数：${suggestion.summaryLabel()}")
         return suggestion
     }
 
@@ -210,14 +233,25 @@ internal class ExposureHardwareController(
         pendingAiExposure = null
     }
 
-    fun clearTransientAiState() {
-        pendingAiExposure = null
-        appliedAiExposure = null
-        quickEvSteps = 0f
+    fun releaseHardware(preserveExposure: Boolean) {
+        actualExtensionMode = null
+        publishNativeProcessing()
+        operations.invalidate()
+        whiteBalanceLens = null
+        waitingForWhiteBalance = false
+        meterBaseline = null
+        waitingForMeter = false
+        if (!preserveExposure) {
+            pendingAiExposure = null
+            appliedAiExposure = null
+            quickEvSteps = 0f
+            confirmed = AppliedSettings()
+        }
     }
 
     @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
-    fun applyToHardware(camera: Camera?, readings: FocalReadings) {
+    fun applyToHardware(camera: Camera?, readings: FocalReadings, main: Executor,
+        onRollback: (needsRebind: Boolean) -> Unit, recovering: Boolean = false) {
         val cam = camera ?: return
         val effectiveSettings = when (exposureMode) {
             ExposureControlMode.AUTO -> ManualExposureSettings(evSteps = quickEvSteps)
@@ -225,24 +259,32 @@ internal class ExposureHardwareController(
             ExposureControlMode.AI_AUTO -> appliedAiExposure?.let { ExposureSolver.fromAiSuggestion(it, capabilities) }
                 ?: ManualExposureSettings(evSteps = quickEvSteps)
         }
-        val baseline = readings.lastAutoExposure().takeIf { it.iso != null && it.shutterNs != null }
-            ?: readings.latestExposure()
-        val resolved = ExposureSolver.resolve(effectiveSettings, capabilities, baseline)
-
+        val baseline = readings.lastAutoExposure()
+        val singleLock = capabilities.supportsManualSensor && effectiveSettings.oneSensorValueLocked
+        meterBaseline = baseline.takeIf { singleLock && it.iso != null && it.shutterNs != null }
+        // On a fresh lens leave AE running until this binding supplies an actual metering result.
+        waitingForMeter = singleLock && meterBaseline == null
+        val settings = if (waitingForMeter) effectiveSettings.copy(iso = null, shutterNs = null) else effectiveSettings
+        val resolved = ExposureSolver.resolve(settings, capabilities, meterBaseline ?: baseline)
+        val requested = AppliedSettings(exposureMode, manualExposure, quickEvSteps, appliedAiExposure)
         val options = CaptureRequestOptions.Builder()
         if (resolved.aeAuto) {
             // Clear AE_MODE override so CameraX ImageCapture owns ON / ON_AUTO_FLASH / ON_ALWAYS_FLASH.
             options.clearCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE)
             options.clearCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY)
             options.clearCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME)
-            runCatching { cam.cameraControl.setExposureCompensationIndex(resolved.evIndex) }
         } else {
             options.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
             resolved.manualIso?.let { options.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, it) }
             resolved.manualShutterNs?.let { options.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, it) }
         }
 
-        if (resolved.wbKelvin != null) {
+        val meteredWb = readings.meteredWhiteBalance
+        whiteBalanceLens = resolved.wbKelvin?.let { meteredWb.lensGeneration }
+        val calibration = meteredWb.forCamera(capabilities)
+        val wb = ExposureSolver.manualWhiteBalance(resolved.wbKelvin, calibration)
+        waitingForWhiteBalance = resolved.wbKelvin != null && calibration == null
+        if (wb != null) {
             options.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
             options.setCaptureRequestOption(
                 CaptureRequest.COLOR_CORRECTION_MODE,
@@ -250,11 +292,11 @@ internal class ExposureHardwareController(
             )
             options.setCaptureRequestOption(
                 CaptureRequest.COLOR_CORRECTION_TRANSFORM,
-                IDENTITY_COLOR_TRANSFORM,
+                ColorSpaceTransform(wb.transform.toIntArray()),
             )
             options.setCaptureRequestOption(
                 CaptureRequest.COLOR_CORRECTION_GAINS,
-                ExposureSolver.kelvinToRggbVector(resolved.wbKelvin),
+                RggbChannelVector(wb.red, wb.greenEven, wb.greenOdd, wb.blue),
             )
         } else {
             options.clearCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE)
@@ -286,20 +328,32 @@ internal class ExposureHardwareController(
             options.clearCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE)
         }
 
-        runCatching {
-            Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(options.build())
-        }.onFailure { e ->
-            Log.w("LumiCamera", "Unable to apply Camera2 exposure options", e)
-        }
+        operations.apply(main, submit = {
+            buildList<ListenableFuture<*>> {
+                add(Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(options.build()))
+                if (resolved.aeAuto && cam.cameraInfo.exposureState.isExposureCompensationSupported) {
+                    add(cam.cameraControl.setExposureCompensationIndex(resolved.evIndex))
+                }
+            }
+        }, confirmed = {
+            if (!waitingForMeter) confirmed = requested
+        }, rejected = { error ->
+            val revision = operations.generation
+            Log.w("LumiCamera", "Exposure change rejected", error)
+            val previousPlan = resolveProcessingPlan()
+            exposureMode = confirmed.mode
+            manualExposure = confirmed.manual
+            quickEvSteps = confirmed.ev
+            if (requested.ai != null && requested.ai != confirmed.ai) pendingAiExposure = requested.ai
+            appliedAiExposure = confirmed.ai
+            waitingForMeter = false
+            onMessage(if (recovering) "相机未能确认曝光参数，请重试。" else "曝光设置失败，已恢复上次确认的设置。")
+            publishNativeProcessing()
+            onRollback(previousPlan.extensionMode != resolveProcessingPlan().extensionMode)
+            if (!recovering && operations.generation == revision) {
+                applyToHardware(cam, readings, main, onRollback, recovering = true)
+            }
+        })
     }
 
-    companion object {
-        private val IDENTITY_COLOR_TRANSFORM = ColorSpaceTransform(
-            intArrayOf(
-                1, 1, 0, 1, 0, 1,
-                0, 1, 1, 1, 0, 1,
-                0, 1, 0, 1, 1, 1,
-            ),
-        )
-    }
 }

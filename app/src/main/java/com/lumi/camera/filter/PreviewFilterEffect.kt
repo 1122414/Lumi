@@ -49,11 +49,9 @@ internal class PreviewFilterEffect(
     private val rawMatrix = FloatArray(16)
     private val outputMatrix = FloatArray(16)
 
-    @Volatile private var targetGrade: FilterGrade = FilterGrade.IDENTITY
-    private var startGrade: FilterGrade = FilterGrade.IDENTITY
-    private var currentGrade: FilterGrade = FilterGrade.IDENTITY
-    private var lastTarget: FilterGrade = FilterGrade.IDENTITY
-    private var transitionStartMs: Long = 0L
+    private val transition = PreviewGradeTransition()
+    fun shutterFrame() = transition.presented
+
     private var frameCounter: Int = 0
 
     val cameraEffect: CameraEffect = object : CameraEffect(
@@ -73,7 +71,7 @@ internal class PreviewFilterEffect(
     }
 
     fun updateGrade(next: FilterGrade) {
-        targetGrade = next.clamped()
+        transition.target = next.clamped()
     }
 
     override fun onInputSurface(request: SurfaceRequest) {
@@ -145,7 +143,7 @@ internal class PreviewFilterEffect(
             val timestampNs = tex.timestamp
             if (outputSurfaces.isEmpty()) return
 
-            val grade = stepGrade()
+            val grade = transition.nextFrame(SystemClock.elapsedRealtime())
             frameCounter = (frameCounter + 1) and 0x3FFF
             val seed = (frameCounter % 60).toFloat()
 
@@ -156,14 +154,16 @@ internal class PreviewFilterEffect(
                 GLES20.glViewport(0, 0, size.width, size.height)
                 prog.draw(
                     textureId = externalTextureId,
-                    texMatrix = outputMatrix,
+                    sampleMatrix = outputMatrix,
                     grade = grade,
                     width = size.width,
                     height = size.height,
                     seed = seed,
                 )
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, timestampNs)
-                if (!EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
+                if (EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
+                    transition.presented = PresentedFilterFrame(grade, seed)
+                } else {
                     val err = EGL14.eglGetError()
                     Log.w("LumiFilter", "eglSwapBuffers failed: 0x${err.toString(16)}")
                     if (err == EGL14.EGL_CONTEXT_LOST || err == EGL14.EGL_BAD_SURFACE || err == EGL14.EGL_BAD_ALLOC) {
@@ -176,19 +176,6 @@ internal class PreviewFilterEffect(
             Log.w("LumiFilter", "GL preview draw error", t)
             notifyFatalError()
         }
-    }
-
-    private fun stepGrade(): FilterGrade {
-        val next = targetGrade
-        val nowMs = SystemClock.elapsedRealtime()
-        if (next != lastTarget) {
-            startGrade = currentGrade
-            lastTarget = next
-            transitionStartMs = nowMs
-        }
-        val t = ((nowMs - transitionStartMs).toFloat() / TRANSITION_MS).coerceIn(0f, 1f)
-        currentGrade = if (t >= 1f) next else startGrade.lerp(next, t)
-        return currentGrade
     }
 
     private fun ensureGlReady() {
@@ -324,7 +311,25 @@ internal class PreviewFilterEffect(
         }
     }
 
-    companion object {
-        private const val TRANSITION_MS = 220f
+}
+
+internal data class PresentedFilterFrame(val grade: FilterGrade = FilterGrade.IDENTITY, val grainSeed: Float = 0f)
+
+internal class PreviewGradeTransition {
+    @Volatile var target = FilterGrade.IDENTITY
+    @Volatile var presented = PresentedFilterFrame()
+    private var startGrade = FilterGrade.IDENTITY
+    private var lastTarget = FilterGrade.IDENTITY
+    private var transitionStartMs = 0L
+
+    fun nextFrame(nowMs: Long): FilterGrade {
+        val next = target
+        if (next != lastTarget) {
+            startGrade = presented.grade
+            lastTarget = next
+            transitionStartMs = nowMs
+        }
+        val t = ((nowMs - transitionStartMs).toFloat() / 220f).coerceIn(0f, 1f)
+        return if (t >= 1f) next else startGrade.lerp(next, t)
     }
 }

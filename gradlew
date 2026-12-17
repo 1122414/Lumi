@@ -89,6 +89,35 @@ APP_BASE_NAME=${0##*/}
 APP_HOME=$( cd -P "${APP_HOME:-./}" > /dev/null && printf '%s
 ' "$PWD" ) || exit
 
+# AGP uses different manifest configurations for ABI APKs and app bundles.
+# For a mixed task list, finish the APK graph before reconfiguring for the AAB.
+# Keep Gradle's normal argument parsing for invocations with options.
+lumi_assemble=false
+lumi_bundle=false
+lumi_verify=false
+lumi_tasks_only=true
+for lumi_task do
+    case "$lumi_task" in
+        :app:assembleRelease) lumi_assemble=true ;;
+        :app:bundleRelease) lumi_bundle=true ;;
+        :app:verifyReleaseArtifacts) lumi_verify=true ;;
+        :app:*) ;;
+        *) lumi_tasks_only=false ;;
+    esac
+done
+if "$lumi_tasks_only" && "$lumi_assemble" && "$lumi_bundle"; then
+    for lumi_task do
+        shift
+        case "$lumi_task" in
+            :app:bundleRelease|:app:verifyReleaseArtifacts) ;;
+            *) set -- "$@" "$lumi_task" ;;
+        esac
+    done
+    "$APP_HOME/gradlew" "$@" || exit $?
+    set -- :app:bundleRelease
+    if "$lumi_verify"; then set -- "$@" :app:verifyReleaseArtifacts; fi
+fi
+
 # Use the maximum available, or set MAX_FD != -1 to use that value.
 MAX_FD=maximum
 

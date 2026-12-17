@@ -32,11 +32,12 @@ internal data class NativeProcessingCapability(
         get() = when {
             ExtensionMode.AUTO in supportedExtensions -> ExtensionMode.AUTO
             ExtensionMode.HDR in supportedExtensions -> ExtensionMode.HDR
+            ExtensionMode.NIGHT in supportedExtensions -> ExtensionMode.NIGHT
             else -> null
         }
 
     val hasVendorExtension: Boolean
-        get() = preferredExtensionMode != null
+        get() = supportedExtensions.isNotEmpty()
 }
 
 internal data class ResolvedProcessingPlan(
@@ -108,9 +109,10 @@ internal object NativeProcessingPolicy {
         mode: NativeProcessingMode,
         exposureMode: ExposureControlMode,
         capability: NativeProcessingCapability,
+        actualExtensionMode: Int? = null,
     ): NativeProcessingUiState {
         val plan = resolve(mode, exposureMode, capability)
-        val extLabel = plan.extensionMode?.let(::extensionLabel)
+        val extLabel = actualExtensionMode?.let(::extensionLabel)
         val summary = when {
             mode == NativeProcessingMode.PURE ->
                 "已关闭厂商 AI 扩展并弱化锐化涂抹，适合搭配 Lumi 滤镜"
@@ -118,6 +120,8 @@ internal object NativeProcessingPolicy {
                 "M 手动挡生效中，已临时避让厂商扩展以保留手动参数"
             extLabel != null ->
                 "已开启本机厂商优化（$extLabel）"
+            capability.hasVendorExtension ->
+                "本次使用系统默认成像，厂商扩展未启用"
             else ->
                 "当前镜头未向第三方开放厂商扩展，使用系统默认成像"
         }
@@ -128,6 +132,14 @@ internal object NativeProcessingPolicy {
             bypassedForManual = plan.bypassedForManual,
             statusSummary = summary,
         )
+    }
+
+    fun <T : Any> selectExtension(base: T, requested: Int?, extend: (Int) -> T?): Pair<T, Int?> {
+        if (requested != null) {
+            val selector = try { extend(requested) } catch (_: RuntimeException) { null }
+            if (selector != null && selector !== base) return selector to requested
+        }
+        return base to null
     }
 
     fun extensionLabel(mode: Int): String = when (mode) {

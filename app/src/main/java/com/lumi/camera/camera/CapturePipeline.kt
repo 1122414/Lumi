@@ -28,19 +28,37 @@ internal class CapturePipeline(
 
     val pendingCount: Int get() = pending.get()
 
-    fun <T> submit(
-        work: () -> T?,
-        onComplete: (T?) -> Unit,
-    ): Boolean {
-        if (closed) return false
+    /** Reserve at shutter time, before CameraX owns a JPEG. The UI can disappear after this. */
+    fun reserve(): Reservation? {
+        if (closed) return null
         while (true) {
             val cur = pending.get()
-            if (cur >= maxPending) return false
+            if (cur >= maxPending) return null
             if (pending.compareAndSet(cur, cur + 1)) {
-                publish(cur + 1)
-                break
+                publish()
+                return Reservation()
             }
         }
+    }
+
+    inner class Reservation internal constructor() {
+        private val claimed = java.util.concurrent.atomic.AtomicBoolean()
+
+        fun cancel() {
+            if (claimed.compareAndSet(false, true)) {
+                pending.decrementAndGet()
+                publish()
+            }
+        }
+
+        fun <T> save(work: () -> T?, onComplete: (T?) -> Unit): Boolean =
+            claimed.compareAndSet(false, true) && enqueue(work, onComplete)
+    }
+
+    fun <T> submit(work: () -> T?, onComplete: (T?) -> Unit): Boolean =
+        reserve()?.save(work, onComplete) == true
+
+    private fun <T> enqueue(work: () -> T?, onComplete: (T?) -> Unit): Boolean {
         return try {
             processorExecutor.execute {
                 val result = try {
@@ -49,8 +67,8 @@ internal class CapturePipeline(
                     runCatching { onError(t) }
                     null
                 } finally {
-                    val remaining = pending.decrementAndGet().coerceAtLeast(0)
-                    publish(remaining)
+                    pending.decrementAndGet()
+                    publish()
                 }
                 if (!closed) {
                     callbackExecutor.execute {
@@ -60,8 +78,8 @@ internal class CapturePipeline(
             }
             true
         } catch (_: RuntimeException) {
-            val remaining = pending.decrementAndGet().coerceAtLeast(0)
-            publish(remaining)
+            pending.decrementAndGet()
+            publish()
             false
         }
     }
@@ -71,10 +89,10 @@ internal class CapturePipeline(
         processorExecutor.shutdown()
     }
 
-    private fun publish(count: Int) {
+    private fun publish() {
         if (closed) return
         callbackExecutor.execute {
-            if (!closed) onStateChanged(CaptureQueueState(pendingCount = count))
+            if (!closed) onStateChanged(CaptureQueueState(pendingCount = pendingCount))
         }
     }
 }

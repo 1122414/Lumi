@@ -10,6 +10,23 @@ import org.junit.Test
 
 class S6NativeProcessingTest {
 
+    @Test fun nightOnlyHardwareIsReportedSeparatelyFromSelectionAndBinding() {
+        val mode = NativeProcessingMode.NATIVE_AI
+        val exposure = ExposureControlMode.AUTO
+        val cap = NativeProcessingCapability(setOf(ExtensionMode.NIGHT))
+        val plan = NativeProcessingPolicy.resolve(mode, exposure, cap)
+        assertTrue(cap.hasVendorExtension)
+        assertEquals(ExtensionMode.NIGHT, plan.extensionMode)
+        val base = Any()
+        val fallback = NativeProcessingPolicy.selectExtension(base, plan.extensionMode) { error("unavailable") }
+        assertEquals(base to null, fallback)
+        val ui = NativeProcessingPolicy.uiState(mode, exposure, cap, fallback.second)
+        assertTrue(ui.hasVendorExtension)
+        assertNull(ui.activeExtensionLabel)
+        val selected = NativeProcessingPolicy.selectExtension(base, plan.extensionMode) { Any() }
+        assertEquals("夜景", NativeProcessingPolicy.uiState(mode, exposure, cap, selected.second).activeExtensionLabel)
+    }
+
     @Test
     fun `native ai picks AUTO over HDR when supported`() {
         val cap = NativeProcessingCapability(

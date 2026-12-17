@@ -4,6 +4,16 @@ import android.os.SystemClock
 import java.util.Locale
 import kotlin.math.roundToInt
 
+internal enum class DiscomfortTag(val id: String, val label: String) {
+    WRONG_SUBJECT("wrong_subject", "选错主体"),
+    BAD_BOX("bad_box", "框不准"),
+    RING_DRIFT("ring_drift", "绿环飘或丢"),
+    TOO_SLOW("too_slow", "等太久"),
+    TIRING_OR_NOISY("tiring_or_noisy", "追环太累或打扰"),
+    IMAGE_QUALITY("image_quality", "画质不如自带"),
+    OTHER("other", "其他"),
+}
+
 internal data class TelemetrySnapshot(
     val coldStartToFirstFrameMs: Long?,
     val avgShutterLatencyMs: Long?,
@@ -14,6 +24,15 @@ internal data class TelemetrySnapshot(
     val cloudFailureCount: Int,
     val cloudLatencyP50Ms: Long?,
     val cloudLatencyP95Ms: Long?,
+    val firstAdviceP50Ms: Long?,
+    val firstAdviceP95Ms: Long?,
+    val analysisFrameP50Ms: Long?,
+    val analysisFrameP95Ms: Long?,
+    val subjectReselectCount: Int,
+    val trackingLostCount: Int,
+    val guidanceActiveMs: Long,
+    val aiAbandonedCount: Int,
+    val discomfortCounts: Map<DiscomfortTag, Int>,
     val guidanceReadyCount: Int,
     val readyShutterCount: Int,
     val totalCaptures: Int,
@@ -28,12 +47,28 @@ internal data class TelemetrySnapshot(
         get() = if (guidanceReadyCount == 0) null
         else ((readyShutterCount * 100.0) / guidanceReadyCount).roundToInt().coerceAtMost(100)
 
+    val subjectReselectRatePct: Int?
+        get() = if (aiTriggeredCount == 0) null
+        else ((subjectReselectCount * 100.0) / aiTriggeredCount).roundToInt().coerceAtMost(100)
+
+    val aiAbandonRatePct: Int?
+        get() = if (aiTriggeredCount == 0) null
+        else ((aiAbandonedCount * 100.0) / aiTriggeredCount).roundToInt().coerceAtMost(100)
+
+    val trackingLostPerMin: Double?
+        get() = if (guidanceActiveMs < 10_000L) null
+        else trackingLostCount * 60_000.0 / guidanceActiveMs
+
+    val totalDiscomfortCount: Int
+        get() = discomfortCounts.values.sum()
+
     fun compactSummary(): String {
         val parts = mutableListOf<String>()
         coldStartToFirstFrameMs?.let { parts += "首帧 ${it}ms" }
-        cloudLatencyP50Ms?.let { parts += "AI P50 ${it}ms" }
-        cloudSuccessRatePct?.let { parts += "云端成功率 ${it}%" }
-        avgFilterSaveMs?.let { parts += "滤镜出图 ${it}ms" }
+        firstAdviceP50Ms?.let { parts += "首建议 ${it}ms" }
+        cloudLatencyP50Ms?.let { parts += "云端 P50 ${it}ms" }
+        analysisFrameP95Ms?.let { parts += "分析 P95 ${it}ms" }
+        subjectReselectRatePct?.let { parts += "改选率 ${it}%" }
         if (totalCaptures > 0) parts += "本次拍摄 ${totalCaptures} 张"
         readyConversionPct?.let { parts += "绿环成片率 ${it}%" }
         return if (parts.isEmpty()) "本次会话尚无拍摄打点" else parts.joinToString(" · ")
@@ -41,12 +76,25 @@ internal data class TelemetrySnapshot(
 
     fun detailedReport(): String = buildString {
         appendLine("冷启动首帧：${coldStartToFirstFrameMs?.let { "${it} ms" } ?: "—"}")
+        appendLine("分析帧耗时：P50 ${analysisFrameP50Ms?.let { "${it} ms" } ?: "—"} / P95 ${analysisFrameP95Ms?.let { "${it} ms" } ?: "—"}")
         appendLine("快门落盘均值：${avgShutterLatencyMs?.let { "${it} ms" } ?: "—"}")
         appendLine("滤镜异步渲染均值：${avgFilterSaveMs?.let { "${it} ms" } ?: "—"}")
         appendLine("AI 构图触发：${aiTriggeredCount} 次（端侧瞬时 ${offlineBaselineCount} 次）")
+        appendLine("首个建议耗时：P50 ${firstAdviceP50Ms?.let { "${it} ms" } ?: "—"} / P95 ${firstAdviceP95Ms?.let { "${it} ms" } ?: "—"}")
         val cloudRate = cloudSuccessRatePct?.let { "$it%" } ?: "—"
         appendLine("云端导演：成功 $cloudSuccessCount / 失败 $cloudFailureCount（$cloudRate）")
         appendLine("云端耗时：P50 ${cloudLatencyP50Ms?.let { "${it} ms" } ?: "—"} / P95 ${cloudLatencyP95Ms?.let { "${it} ms" } ?: "—"}")
+        val reselect = subjectReselectRatePct?.let { "$it%" } ?: "—"
+        val abandon = aiAbandonRatePct?.let { "$it%" } ?: "—"
+        val lostRate = trackingLostPerMin?.let { String.format(Locale.ROOT, "%.1f 次/分", it) } ?: "—"
+        appendLine("信任质量：改选 $subjectReselectCount 次（$reselect） · 丢跟 $trackingLostCount 次（$lostRate） · 放弃 $aiAbandonedCount 次（$abandon）")
+        if (totalDiscomfortCount > 0) {
+            val topTags = discomfortCounts.entries
+                .filter { it.value > 0 }
+                .sortedByDescending { it.value }
+                .joinToString(" / ") { "${it.key.label}:${it.value}" }
+            appendLine("不爽标记（共 $totalDiscomfortCount 次）：$topTags")
+        }
         val conv = readyConversionPct?.let { "$it%" } ?: "—"
         append(
             String.format(
@@ -75,11 +123,18 @@ internal object LumiTelemetry {
     private val shutterLatencies = ArrayDeque<Long>()
     private val filterSaveLatencies = ArrayDeque<Long>()
     private val cloudLatencies = ArrayDeque<Long>()
+    private val firstAdviceLatencies = ArrayDeque<Long>()
+    private val analysisFrameLatencies = ArrayDeque<Long>()
 
     private var aiTriggeredCount = 0
     private var offlineBaselineCount = 0
     private var cloudSuccessCount = 0
     private var cloudFailureCount = 0
+    private var subjectReselectCount = 0
+    private var trackingLostCount = 0
+    private var guidanceActiveMs = 0L
+    private var aiAbandonedCount = 0
+    private val discomfortCounts = mutableMapOf<DiscomfortTag, Int>()
     private var guidanceReadyCount = 0
     private var readyShutterCount = 0
     private var totalCaptures = 0
@@ -103,6 +158,40 @@ internal object LumiTelemetry {
     fun recordAiTriggered(launchedOfflineBaseline: Boolean) = synchronized(lock) {
         aiTriggeredCount++
         if (launchedOfflineBaseline) offlineBaselineCount++
+    }
+
+    fun recordFirstAdviceLatency(latencyMs: Long) = synchronized(lock) {
+        if (latencyMs in 0..30_000L) {
+            addBounded(firstAdviceLatencies, latencyMs)
+        }
+    }
+
+    fun recordAnalysisFrameLatency(latencyMs: Long) = synchronized(lock) {
+        if (latencyMs in 0..5_000L) {
+            addBounded(analysisFrameLatencies, latencyMs)
+        }
+    }
+
+    fun recordSubjectReselected() = synchronized(lock) {
+        subjectReselectCount++
+    }
+
+    fun recordTrackingLost() = synchronized(lock) {
+        trackingLostCount++
+    }
+
+    fun addGuidanceActiveDuration(durationMs: Long) = synchronized(lock) {
+        if (durationMs in 1..600_000L) {
+            guidanceActiveMs += durationMs
+        }
+    }
+
+    fun recordAiAbandoned() = synchronized(lock) {
+        aiAbandonedCount++
+    }
+
+    fun recordDiscomfort(tag: DiscomfortTag) = synchronized(lock) {
+        discomfortCounts[tag] = (discomfortCounts[tag] ?: 0) + 1
     }
 
     fun recordCloudOutcome(succeeded: Boolean, latencyMs: Long? = null) = synchronized(lock) {
@@ -142,6 +231,15 @@ internal object LumiTelemetry {
             cloudFailureCount = cloudFailureCount,
             cloudLatencyP50Ms = percentile(cloudLatencies, 0.50),
             cloudLatencyP95Ms = percentile(cloudLatencies, 0.95),
+            firstAdviceP50Ms = percentile(firstAdviceLatencies, 0.50),
+            firstAdviceP95Ms = percentile(firstAdviceLatencies, 0.95),
+            analysisFrameP50Ms = percentile(analysisFrameLatencies, 0.50),
+            analysisFrameP95Ms = percentile(analysisFrameLatencies, 0.95),
+            subjectReselectCount = subjectReselectCount,
+            trackingLostCount = trackingLostCount,
+            guidanceActiveMs = guidanceActiveMs,
+            aiAbandonedCount = aiAbandonedCount,
+            discomfortCounts = discomfortCounts.toMap(),
             guidanceReadyCount = guidanceReadyCount,
             readyShutterCount = readyShutterCount,
             totalCaptures = totalCaptures,
@@ -154,10 +252,17 @@ internal object LumiTelemetry {
         shutterLatencies.clear()
         filterSaveLatencies.clear()
         cloudLatencies.clear()
+        firstAdviceLatencies.clear()
+        analysisFrameLatencies.clear()
         aiTriggeredCount = 0
         offlineBaselineCount = 0
         cloudSuccessCount = 0
         cloudFailureCount = 0
+        subjectReselectCount = 0
+        trackingLostCount = 0
+        guidanceActiveMs = 0L
+        aiAbandonedCount = 0
+        discomfortCounts.clear()
         guidanceReadyCount = 0
         readyShutterCount = 0
         totalCaptures = 0

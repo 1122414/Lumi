@@ -36,6 +36,7 @@ internal data class DiagnosticInput(
     val outlineAttempt: OutlineAttempt?,
     val candidateCount: Int = 0,
     val userTapped: Boolean = false,
+    val axes: com.lumi.camera.vision.CaptureAxes = com.lumi.camera.vision.CaptureAxes(),
 )
 
 internal object CompositionDiagnostic {
@@ -103,7 +104,7 @@ internal object CompositionDiagnostic {
         val canvas = Canvas(bitmap)
         val w = bitmap.width.toFloat()
         val h = bitmap.height.toFloat()
-        fun px(uv: Uv) = (uv.x * w).toFloat() to (uv.y * h).toFloat()
+        fun px(uv: Uv) = input.axes.point(uv).let { (it.x * w).toFloat() to (it.y * h).toFloat() }
 
         val subject = input.reply?.subject
         // 1. Model subject box/polygon (yellow)
@@ -164,7 +165,10 @@ internal object CompositionDiagnostic {
         if (aim != null && aim.x in 0.0..1.0 && aim.y in 0.0..1.0) {
             if (source != null) {
                 val targetPose = source.pose * (source.lens.lookAt(aim) * source.lens.lookAt(Uv.CENTER).inverse())
-                val target = source.copy(pose = targetPose)
+                val target = resolvedPlan?.let { plan ->
+                    val box = input.outlineAttempt?.outline?.bounds ?: plan.subject.bounds
+                    plan.framing.target(source,box,plan.choice,(plan.suggestedZoom ?: input.zoomRatio)/input.zoomRatio.toDouble(),aim)
+                } ?: source.copy(pose = targetPose)
                 val toSource = RotationProjection(target, source)
                 val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = Color.parseColor("#38DF85")

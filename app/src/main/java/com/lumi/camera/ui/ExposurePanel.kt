@@ -32,6 +32,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lumi.camera.camera.CameraCapabilities
+import com.lumi.camera.camera.ExposureBaseline
 import com.lumi.camera.camera.ExposureControlMode
 import com.lumi.camera.camera.ExposureSolver
 import com.lumi.camera.camera.LiveTelemetry
@@ -49,6 +50,7 @@ internal data class ExposureUiState(
     val pendingAiSuggestion: AiExposureSuggestion? = null,
     val appliedAiSuggestion: AiExposureSuggestion? = null,
     val latestAiSuggestion: AiExposureSuggestion? = null,
+    val meterBaseline: ExposureBaseline? = null,
 )
 
 private enum class ManualParamTab(val label: String) {
@@ -198,6 +200,16 @@ internal fun ManualExposurePanel(
             return
         }
 
+        val bothLocked = caps.supportsManualSensor && manual.bothSensorValuesLocked
+        if (bothLocked) {
+            Text("ISO 与快门已双锁，EV 不可调", color = LumiColors.TextMuted, fontSize = 11.sp)
+        } else if (caps.supportsManualSensor && manual.oneSensorValueLocked) {
+            val base = state.meterBaseline
+            val hint = if (base?.iso != null && base.shutterNs != null)
+                "AUTO 按测光基准锁定（ISO ${base.iso} · ${ExposureSolver.formatShutter(base.shutterNs)}），随场景变化可切回全 AUTO 重新测光"
+                else "等待当前镜头测光"
+            Text(hint, color = LumiColors.TextMuted, fontSize = 11.sp)
+        }
         Row(
             Modifier
                 .fillMaxWidth()
@@ -206,7 +218,8 @@ internal fun ManualExposurePanel(
         ) {
             ParamTabChip(
                 title = "EV",
-                value = if (abs(manual.evSteps) < 0.05f) "0.0" else String.format(Locale.ROOT, "%+.1f", manual.evSteps),
+                enabled = !bothLocked,
+                value = if (bothLocked) "双锁" else if (abs(manual.evSteps) < 0.05f) "0.0" else String.format(Locale.ROOT, "%+.1f", manual.evSteps),
                 selected = activeTab == ManualParamTab.EV,
                 locked = abs(manual.evSteps) >= 0.05f,
                 onClick = { activeTab = ManualParamTab.EV },
@@ -258,10 +271,11 @@ internal fun ManualExposurePanel(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    AutoToggleChip(active = abs(manual.evSteps) < 0.05f) {
+                    if (!bothLocked) AutoToggleChip(active = abs(manual.evSteps) < 0.05f) {
                         onUpdateManual(manual.copy(evSteps = 0f))
                     }
                     Slider(
+                        enabled = !bothLocked,
                         value = manual.evSteps.coerceIn(minEv, maxEv),
                         onValueChange = { raw ->
                             val snapped = (raw * 10f).roundToInt() / 10f

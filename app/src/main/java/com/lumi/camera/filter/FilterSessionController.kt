@@ -22,6 +22,12 @@ internal class FilterSessionController(
         private set
     var aiSuggestion: AiFilterSuggestion? = null
         private set
+    data class AdviceRequest(val revision: Long, val scene: LiveTelemetry)
+
+    private var adviceRevision = 0L
+    fun adviceRequest(scene: LiveTelemetry) = AdviceRequest(adviceRevision, scene)
+
+    private var suggestionScene: LiveTelemetry? = null
     var previewRequested: Boolean = false
         private set
 
@@ -43,6 +49,7 @@ internal class FilterSessionController(
         get() = if (mode == FilterSelectionMode.MANUAL) preset else null
 
     fun refresh(telemetry: LiveTelemetry, previewEffect: PreviewFilterEffect?): FilterUiState {
+        if (suggestionScene?.let { !sameScene(it, telemetry) } == true) discardAdvice()
         val next = FilterAdjuster.resolve(
             mode = mode,
             selectedPreset = preset,
@@ -58,17 +65,15 @@ internal class FilterSessionController(
     }
 
     fun selectAiSmart(telemetry: LiveTelemetry, previewEffect: PreviewFilterEffect?) {
+        if (mode != FilterSelectionMode.AI_SMART) discardAdvice()
         mode = FilterSelectionMode.AI_SMART
-        if (intensity <= 0.05f) intensity = FilterAdjuster.DEFAULT_INTENSITY
         refresh(telemetry, previewEffect)
     }
 
     fun selectPreset(nextPreset: FilterPreset, telemetry: LiveTelemetry, previewEffect: PreviewFilterEffect?) {
+        if (mode != FilterSelectionMode.MANUAL || preset != nextPreset) discardAdvice()
         mode = FilterSelectionMode.MANUAL
         preset = nextPreset
-        if (nextPreset != FilterPreset.ORIGINAL && intensity <= 0.05f) {
-            intensity = FilterAdjuster.DEFAULT_INTENSITY
-        }
         refresh(telemetry, previewEffect)
     }
 
@@ -79,6 +84,7 @@ internal class FilterSessionController(
 
     fun setAiAdaptive(enabled: Boolean, telemetry: LiveTelemetry, previewEffect: PreviewFilterEffect?) {
         if (aiAdaptive == enabled) return
+        discardAdvice()
         aiAdaptive = enabled
         refresh(telemetry, previewEffect)
     }
@@ -87,9 +93,32 @@ internal class FilterSessionController(
         suggestion: AiFilterSuggestion,
         telemetry: LiveTelemetry,
         previewEffect: PreviewFilterEffect?,
+        request: AdviceRequest = adviceRequest(telemetry),
     ) {
+        if (request.revision != adviceRevision || !sameScene(request.scene, telemetry)) return
+        if (!shouldRequestAiFilterAdvice || (mode == FilterSelectionMode.MANUAL && suggestion.preset != preset)) return
+        suggestionScene = telemetry
         aiSuggestion = suggestion
         refresh(telemetry, previewEffect)
+    }
+
+    fun invalidateScene(telemetry: LiveTelemetry, previewEffect: PreviewFilterEffect?) {
+        discardAdvice()
+        refresh(telemetry, previewEffect)
+    }
+
+    private fun discardAdvice() {
+        adviceRevision++
+        aiSuggestion = null
+        suggestionScene = null
+    }
+
+    private fun sameScene(source: LiveTelemetry, current: LiveTelemetry): Boolean {
+        if (source.hasPerson != current.hasPerson) return false
+        val a = source.ambientLux ?: return true
+        val b = current.ambientLux ?: return true
+        // Crossing from dim indoor light to daylight invalidates the previous white balance.
+        return !(minOf(a, b) < 100f && maxOf(a, b) > 500f)
     }
 
     fun setPreviewRequested(enabled: Boolean) {

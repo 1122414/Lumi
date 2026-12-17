@@ -54,6 +54,9 @@ internal enum class CompositionChoice(val wireName: String, val label: String) {
     DIAGONAL("diagonal", "对角线延展"),
     LOW_ANGLE_TALL("low_angle_tall", "贴底显高仰拍");
 
+    fun withBodyEvidence(person: Boolean, fullBody: Boolean): CompositionChoice =
+        if (this == LOW_ANGLE_TALL && (!person || !fullBody)) CENTER else this
+
     companion object {
         fun parse(raw: Any?): CompositionChoice? {
             val text = (raw as? String)?.trim()?.lowercase() ?: return null
@@ -62,10 +65,23 @@ internal enum class CompositionChoice(val wireName: String, val label: String) {
 
         // Convert a semantic framing choice into the camera aimPoint in current upright UV coordinates.
         // Moving the camera toward aimPoint = 0.5 + (current - desired) places the subject at desired.
-        fun aimPointFor(box: FaceBox, choice: CompositionChoice): Uv {
-            if (choice == KEEP) return Uv.CENTER
-            val w = (box.right - box.left).coerceIn(0.01, 1.0)
-            val h = (box.bottom - box.top).coerceIn(0.01, 1.0)
+        fun aimPointFor(box: FaceBox, choice: CompositionChoice, anchors: FramingAnchors? = null): Uv {
+            val desired = desiredCenterFor(box, choice, anchors = anchors)
+            return Uv(0.5 + ((box.left + box.right) / 2 - desired.x),
+                0.5 + ((box.top + box.bottom) / 2 - desired.y))
+        }
+
+        // The capture box fixes the chosen side/headroom. Zoom changes only the live dimensions.
+        fun desiredCenterFor(
+            box: FaceBox,
+            choice: CompositionChoice?,
+            liveWidth: Double = box.right - box.left,
+            liveHeight: Double = box.bottom - box.top,
+            legacyCenter: Uv? = null,
+            anchors: FramingAnchors? = null,
+        ): Uv {
+            val w = liveWidth.coerceIn(0.01, 1.0)
+            val h = liveHeight.coerceIn(0.01, 1.0)
             val cx = (box.left + box.right) / 2.0
             val cy = (box.top + box.bottom) / 2.0
 
@@ -82,7 +98,12 @@ internal enum class CompositionChoice(val wireName: String, val label: String) {
             val desiredX: Double
             val desiredY: Double
             when (choice) {
-                KEEP -> return Uv.CENTER
+                KEEP -> return keptCenter(box, legacyCenter ?: Uv(cx, cy), w, h, anchors?.required.orEmpty())
+                null -> {
+                    val center = legacyCenter ?: Uv(cx, cy)
+                    desiredX = clampX(center.x)
+                    desiredY = clampY(center.y)
+                }
                 CENTER -> {
                     desiredX = clampX(0.50)
                     desiredY = clampY(0.50)
@@ -143,10 +164,10 @@ internal enum class CompositionChoice(val wireName: String, val label: String) {
                     desiredY = clampY(cy.coerceIn(0.42, 0.58))
                 }
                 DIAGONAL -> {
-                    // Place subject on a golden diagonal anchor so limbs/lines sweep across the opposite corner.
-                    val anchorLeft = cx <= 0.50
-                    desiredX = clampX(if (anchorLeft) 0.35 else 0.65)
-                    desiredY = clampY(if (cy <= 0.50) 0.38 else 0.62)
+                    // A slight left bias breaks a perfectly centered tie. The ramp spans .10W.
+                    val t = ((cx - 0.47) / 0.10).coerceIn(0.0, 1.0)
+                    desiredX = clampX(0.35 + 0.30 * t)
+                    desiredY = clampY(0.38 + 0.24 * ((cy - 0.47) / 0.10).coerceIn(0.0, 1.0))
                 }
                 LOW_ANGLE_TALL -> {
                     // Anchor subject feet near lower 92% safety line with airy headroom above for tall proportions.
@@ -156,45 +177,33 @@ internal enum class CompositionChoice(val wireName: String, val label: String) {
                 }
             }
 
-            // To move subject from (cx, cy) to (desiredX, desiredY), aim camera at 0.5 + (current - desired).
-            val aimX = (0.5 + (cx - desiredX)).coerceIn(0.05, 0.95)
-            val aimY = (0.5 + (cy - desiredY)).coerceIn(0.05, 0.95)
-            return if (hypot(aimX - 0.5, aimY - 0.5) < 0.02) Uv.CENTER else Uv(aimX, aimY)
-        }
-
-        // Adapt the capture-time desired subject center to live zoomed subject dimensions.
-        fun desiredCenterFor(desired0: Uv, captureHeight: Double, liveWidth: Double, liveHeight: Double, choice: CompositionChoice?): Uv {
-            val w = liveWidth.coerceIn(0.01, 1.0)
-            val h = liveHeight.coerceIn(0.01, 1.0)
-            val safeMarginX = minOf(0.08, ((1.0 - w) / 2.0).coerceAtLeast(0.0))
-            val safeMarginY = minOf(0.08, ((1.0 - h) / 2.0).coerceAtLeast(0.0))
-            val minCx = safeMarginX + w / 2.0
-            val maxCx = 1.0 - safeMarginX - w / 2.0
-            val minCy = safeMarginY + h / 2.0
-            val maxCy = 1.0 - safeMarginY - h / 2.0
-            fun clampX(x: Double) = x.coerceIn(minOf(minCx, maxCx), maxOf(minCx, maxCx))
-            fun clampY(y: Double) = y.coerceIn(minOf(minCy, maxCy), maxOf(minCy, maxCy))
-            return when (choice) {
-                CENTER, LEADING_FRAME -> Uv(clampX(0.50), clampY(0.50))
-                LEFT_THIRD -> Uv(clampX(0.36), clampY(desired0.y))
-                RIGHT_THIRD -> Uv(clampX(0.64), clampY(desired0.y))
-                LOWER_THIRD -> Uv(clampX(desired0.x.coerceIn(0.36, 0.64)), clampY(0.66))
-                GROUP_BALANCE -> Uv(clampX(0.50), clampY(desired0.y))
-                SCENIC_PORTRAIT -> Uv(clampX(if (desired0.x <= 0.50) 0.36 else 0.64), clampY(0.64))
-                DIAGONAL -> Uv(
-                    clampX(if (desired0.x <= 0.50) 0.35 else 0.65),
-                    clampY(if (desired0.y <= 0.50) 0.38 else 0.62),
-                )
-                LOW_ANGLE_TALL -> Uv(
-                    clampX(desired0.x.coerceIn(0.38, 0.62)),
-                    clampY((0.92 - h / 2.0).coerceAtLeast(0.46)),
-                )
-                TIGHT_TOP, MORE_HEADROOM -> {
-                    val targetTop = desired0.y - captureHeight.coerceIn(0.01, 1.0) / 2.0
-                    Uv(clampX(desired0.x.coerceIn(0.34, 0.66)), clampY(targetTop + h / 2.0))
-                }
-                KEEP, PULL_IN, null -> Uv(clampX(desired0.x), clampY(desired0.y))
+            val sy = h / (box.bottom - box.top).coerceAtLeast(0.001)
+            val sx = w / (box.right - box.left).coerceAtLeast(0.001)
+            fun protect(value: Double, minOffset: Double, maxOffset: Double): Double {
+                val margin = minOf(0.04, ((1 - (maxOffset - minOffset)) / 2).coerceAtLeast(0.0))
+                val low = margin - minOffset
+                val high = 1 - margin - maxOffset
+                return if (low <= high) value.coerceIn(low, high) else (low + high) / 2
             }
+            val eye = anchors?.eyeY
+            val ideal = when {
+                eye != null && anchors.scale in setOf(ShotScale.CLOSEUP, ShotScale.HALF_BODY) &&
+                    choice !in setOf(KEEP, SCENIC_PORTRAIT, LOWER_THIRD) -> 0.34 - (eye - cy) * sy
+                anchors?.focalPoint != null && choice != KEEP -> {
+                    val y = if (anchors.scale == ShotScale.SCENERY)
+                        (if (anchors.focalPoint.y < .5) 1/3.0 else 2/3.0) else desiredY
+                    y - (anchors.focalPoint.y - cy) * sy
+                }
+                else -> desiredY
+            }
+            val required = listOf(box) + anchors?.required.orEmpty()
+            val y = if (anchors == null) ideal else protect(ideal,
+                (required.minOf { it.top } - cy)*sy, (required.maxOf { it.bottom } - cy)*sy)
+            val x = if (anchors == null) desiredX else protect(desiredX - ((anchors.focalPoint?.x ?: cx)-cx)*sx,
+                (required.minOf { it.left }-cx)*sx, (required.maxOf { it.right }-cx)*sx)
+            val dy = (y - cy).coerceIn(-0.45, 0.45)
+            val dx = (x - cx).coerceIn(-0.45, 0.45)
+            return if (anchors == null && choice != DIAGONAL && hypot(dx, dy) < 0.02) Uv(cx, cy) else Uv(cx + dx, cy + dy)
         }
     }
 }

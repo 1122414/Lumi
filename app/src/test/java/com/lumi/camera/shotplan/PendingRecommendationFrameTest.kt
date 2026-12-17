@@ -16,6 +16,25 @@ class PendingRecommendationFrameTest {
         assertFalse(pending.claim(token, next, next + 10_000_000))
     }
 
+    @Test fun claimedSnapshotStillDeliversStaticAdviceAt251And500Milliseconds() {
+        val requests = RecommendationRequests()
+        val pending = PendingRecommendationFrame()
+        for (latency in listOf(251_000_000L, 500_000_000L)) {
+            val token = requests.begin(1_000_000_000L)
+            pending.await(token)
+            assertTrue(pending.claim(token, token.startedNs, token.startedNs + 5_000_000L))
+            val completed = token.startedNs + latency
+            assertTrue(requests.acceptsSnapshot(token, token.startedNs, completed))
+            assertNull(pending.forCapture(completed))
+            assertFalse(requests.acceptsSnapshot(token, token.startedNs, token.deadlineNs))
+            requests.cancel()
+            pending.await(null)
+            pending.retry(token)
+            assertNull(pending.forCapture(completed))
+            assertFalse(requests.acceptsSnapshot(token, token.startedNs, completed))
+        }
+    }
+
     @Test fun replacingCancellingOrExpiringTheRequestDiscardsFramesInFlight() {
         val pending = PendingRecommendationFrame()
         val requests = RecommendationRequests()

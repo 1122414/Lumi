@@ -17,6 +17,20 @@ import kotlin.math.sin
 
 class Phase2CompositionAndRecropTest {
 
+    @Test fun everySourceAndOutputAspectFitsWithOrWithoutFace() {
+        val sources = listOf(9f/20, 9f/16, 3f/4, 1f, 4f/3, 16f/9, 8f, 1f/8)
+        val faces = listOf(null, FaceBox(0.44, 0.26, 0.54, 0.37), FaceBox(0.66, 0.4, 0.99, 0.88))
+        for (source in sources) for (aspect in RecropAspect.entries) for (face in faces) {
+            val proposals = PostShotRecrop.generateProposals(face, face, source, aspect)
+            val crops = proposals.map { it.crop } + PostShotRecrop.cropForAspect(face, face, source, aspect)
+            for (crop in crops) {
+                assertTrue("source=$source aspect=$aspect crop=$crop", crop.left >= 0f && crop.top >= 0f &&
+                    crop.right <= 1f && crop.bottom <= 1f && crop.width > 0f && crop.height > 0f)
+                assertEquals(aspect.ratioWOverH ?: source, source * crop.width / crop.height, 1e-4f)
+            }
+        }
+    }
+
     @Test
     fun allSevenPresetsResolveToExpectedChoices() {
         assertEquals(7, CompositionPreset.entries.size)
@@ -90,6 +104,8 @@ class Phase2CompositionAndRecropTest {
         val aspects = listOf(
             3000f to 4000f,
             4000f to 3000f,
+            8000f to 1000f,
+            1000f to 8000f,
             3000f to 3000f,
             2160f to 3840f,
             3840f to 2160f,

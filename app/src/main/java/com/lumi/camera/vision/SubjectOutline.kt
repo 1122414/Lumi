@@ -14,18 +14,48 @@ internal data class SeenOutline(val mask: ForegroundMask, val position: SubjectP
 }
 internal typealias SegmentAt = (SubjectPixels, Uv) -> ForegroundMask?
 
+// Shared by the request-frame probe and subsequent refinement of that same capture.
+internal class RequestSegmentation {
+    var remaining = 2
+        private set
+
+    fun run(image: SubjectPixels, seed: Uv, segment: SegmentAt): ForegroundMask? {
+        if (remaining == 0) return null
+        remaining--
+        return segment(image, seed)
+    }
+}
+
 internal data class OutlineAttempt(val outline: SubjectOutline?, val status: String, val usedSeed: Uv? = null)
 
 // The source appearance is immutable. Matching locates a prompt inside the same instance;
 // it never supplies vertices for drawing. All blue pixels come from the current mask.
 internal class SubjectOutline private constructor(private val source: Observation, private val seed: Uv,
-    private val original: ForegroundMask, private val sourceRegion: FaceBox, private val selection: List<Uv>, private val referenceComplete: Boolean, private val samples: List<Sample>, private val segment: SegmentAt, val person: Boolean) {
+    private val original: ForegroundMask, private val sourceRegion: FaceBox, private val selection: List<Uv>, private val referenceComplete: Boolean, private val samples: List<Sample>, private val segment: SegmentAt, val person: Boolean, private val measured: Boolean = true) {
     private data class Sample(val p: Uv, val color: Int)
     val bounds get() = original.bounds
+    val measuredCentroid: Uv? by lazy {
+        if (!measured) null else original.interiorSamples(256).let { points ->
+            Uv(points.sumOf { it.x } / points.size, points.sumOf { it.y } / points.size)
+        }
+    }
     val capturePoints: List<Uv?> get() = original.points
     val sourceObservation: Observation get() = source
     val hasFullCaptureContour = referenceComplete && original.points.none { it == null }
     fun containsAtCapture(p: Uv) = original.contains(p)
+    fun confirmsFreeSubject(selected: SelectedSubject, frame: SceneFrame): Boolean {
+        val at = selected.seed ?: seed
+        if (measured && original.contains(at)) return true
+        val b = selected.bounds
+        val detected = frame.detectedObjects.filter { it.isPerson == selected.person && it.score >= .50f }.map { it.box } +
+            (if (selected.person) frame.faces else emptyList())
+        return detected.any { d ->
+            val overlap = (minOf(b.right,d.right)-maxOf(b.left,d.left)).coerceAtLeast(0.0) *
+                (minOf(b.bottom,d.bottom)-maxOf(b.top,d.top)).coerceAtLeast(0.0)
+            at.x in d.left..d.right && at.y in d.top..d.bottom &&
+                overlap >= .55 * maxOf((b.right-b.left)*(b.bottom-b.top), (d.right-d.left)*(d.bottom-d.top))
+        }
+    }
     private var lastSeed = seed
     private var lastScale = 1.0
     private val distinctive = samples.any { a -> samples.count { colorError(a.color,it.color)>52 } >= samples.size/3 }
@@ -189,6 +219,8 @@ internal class SubjectOutline private constructor(private val source: Observatio
             image: SubjectPixels,
             segment: SegmentAt,
             allowBoxFallback: Boolean = false,
+            budget: RequestSegmentation = RequestSegmentation(),
+            measured: ForegroundMask? = null,
         ): OutlineAttempt {
             val box = selected.bounds
             val center = Uv((box.left+box.right)/2, (box.top+box.bottom)/2)
@@ -213,20 +245,22 @@ internal class SubjectOutline private constructor(private val source: Observatio
                 add(primary)
                 for (p in fallbackPool) {
                     if (none { it.distance(p) < 0.025 }) add(p)
-                    if (size >= 4) break
+                    if (size >= 2) break
                 }
             }
             var lastReason = "SEGMENT_EMPTY"
             for ((index, seed) in seeds.withIndex()) {
-                val region = within(image, seed, box, segment)
+                val cached = measured?.takeIf { index == 0 && it.contains(seed) && it.bounds == box }
+                if (cached == null && budget.remaining == 0) break
+                val region = cached ?: within(image, seed, box) { pixels, point -> budget.run(pixels, point, segment) }
                 if (region == null) { lastReason = "SEGMENT_EMPTY"; continue }
-                val baseMask = region.constrained(selected.outline, seed, minRetention = 0.35)
+                val baseMask = cached ?: region.constrained(selected.outline, seed, minRetention = 0.35)
                 if (baseMask == null) { lastReason = "CONSTRAINED_TOO_SMALL"; continue }
                 // Multi-colored objects (e.g. hat+head vs overalls) can split across a collar;
                 // if the first click misses a large vertical/horizontal portion of the box, probe once more and merge.
                 var mask = baseMask
                 val mb = mask.bounds
-                if (bh > 0.12 && (mb.bottom - mb.top) < bh * 0.68) {
+                if (budget.remaining > 0 && bh > 0.12 && (mb.bottom - mb.top) < bh * 0.68) {
                     val missedTop = (mb.top - box.top) > (box.bottom - mb.bottom)
                     // For portraits, only probe upward (e.g. missed head/hair); never probe downward into tables or trays.
                     val probeY = when {
@@ -236,7 +270,7 @@ internal class SubjectOutline private constructor(private val source: Observatio
                     }
                     val probe = probeY?.let { Uv((box.left + box.right) / 2.0, it) }
                     if (probe != null && selected.contains(probe) && !mask.contains(probe)) {
-                        val extraRaw = within(image, probe, box, segment)
+                        val extraRaw = within(image, probe, box) { pixels, point -> budget.run(pixels, point, segment) }
                         val extra = extraRaw?.constrained(selected.outline, probe, minRetention = 0.35)
                         if (extra != null) {
                             mask = mask.mergeWith(extra, seed) ?: mask
@@ -244,9 +278,23 @@ internal class SubjectOutline private constructor(private val source: Observatio
                     }
                 }
                 // A partially occluded instance may still have a traceable visible component.
-                // Full-subject eligibility is checked separately against the extent of the selection.
-                if (candidates.count(mask::contains) < candidates.size*0.20) { lastReason = "LOW_COVERAGE"; continue }
+                // When boxFallback is permitted (verified candidate or guarded candidate=0 box), reject tiny
+                // fragmented pieces (<35% of box area) so multi-colored subjects aren't sliced in half.
+                val minCoverage = if (allowBoxFallback) 0.35 else 0.20
                 val b = mask.bounds
+                val w = b.right - b.left
+                val h = b.bottom - b.top
+                val pixelW = w * mask.width
+                val pixelH = h * mask.height
+                val density = mask.area / (pixelW * pixelH)
+                val spansSelection = w >= 0.75 * bw && h >= 0.75 * bh
+                val slender = (pixelH >= 4 * pixelW && h >= 0.75 * bh ||
+                    pixelW >= 4 * pixelH && w >= 0.75 * bw) && density >= 0.45
+                if (!slender && !(spansSelection && density >= 0.035) &&
+                    candidates.count(mask::contains) < candidates.size * minCoverage) {
+                    lastReason = "LOW_COVERAGE"
+                    continue
+                }
                 val overlap = (minOf(b.right,box.right)-maxOf(b.left,box.left)).coerceAtLeast(0.0) *
                     (minOf(b.bottom,box.bottom)-maxOf(b.top,box.top)).coerceAtLeast(0.0)
                 if (overlap < (b.right-b.left)*(b.bottom-b.top)*0.35) { lastReason = "LOW_OVERLAP"; continue }
@@ -256,6 +304,13 @@ internal class SubjectOutline private constructor(private val source: Observatio
                     val y = ((b.top+(row+0.5)*(b.bottom-b.top)/9)*image.height).toInt()
                     val p = Uv((x+0.5)/image.width, (y+0.5)/image.height)
                     if (mask.contains(p)) image.at(p.x,p.y)?.let { samples.add(Sample(p,it)) }
+                }
+                if (samples.size < 6) {
+                    // A sparse grid can miss the entire interior of a bent wire or a thin rim.
+                    samples.clear()
+                    for (point in mask.interiorSamples(32)) {
+                        image.at(point.x, point.y)?.let { samples += Sample(point, it) }
+                    }
                 }
                 if (samples.size < 6) { lastReason = "TOO_FEW_SAMPLES"; continue }
                 val complete = b.right-b.left >= 0.78*(box.right-box.left) && b.bottom-b.top >= 0.78*(box.bottom-box.top) &&
@@ -303,7 +358,7 @@ internal class SubjectOutline private constructor(private val source: Observatio
                 if (mask.contains(p)) image.at(p.x, p.y)?.let { samples.add(Sample(p, it)) }
             }
             if (samples.size < 6) return null
-            val outline = SubjectOutline(source, seed, mask, b, selected.outline, referenceComplete = false, samples, segment, selected.person)
+            val outline = SubjectOutline(source, seed, mask, b, selected.outline, referenceComplete = false, samples, segment, selected.person, measured = false)
             return OutlineAttempt(outline, "OK_BOX_FALLBACK", seed)
         }
     }

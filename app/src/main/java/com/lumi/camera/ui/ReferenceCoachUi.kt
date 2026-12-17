@@ -1,6 +1,12 @@
 package com.lumi.camera.ui
 
 import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.graphics.Paint
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.nativeCanvas
+import com.lumi.camera.guidance.Uv
+import com.lumi.camera.vision.CaptureAxes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -29,7 +35,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -46,6 +51,7 @@ import kotlin.math.roundToInt
 
 internal data class ReferenceUiState(
     val previewBitmap: Bitmap? = null,
+    val axes: CaptureAxes = CaptureAxes(),
     val overlayEnabled: Boolean = false,
     val overlayAlpha: Float = 0.25f,
     val analyzing: Boolean = false,
@@ -62,15 +68,20 @@ internal fun ReferenceOverlayLayer(
 ) {
     val bmp = state.previewBitmap ?: return
     if (!state.overlayEnabled) return
-    val imageBitmap = remember(bmp) { bmp.asImageBitmap() }
-    Image(
-        bitmap = imageBitmap,
-        contentDescription = null,
-        contentScale = ContentScale.Crop,
-        modifier = modifier
-            .fillMaxSize()
-            .alpha(state.overlayAlpha.coerceIn(0.10f, 0.50f)),
-    )
+    Box(modifier.fillMaxSize().drawWithCache {
+        val anchors = listOf(Uv(0.0, 0.0), Uv(1.0, 0.0), Uv(0.0, 1.0))
+        val dest = FloatArray(6)
+        anchors.forEachIndexed { i, uv ->
+            val p = state.axes.previewPoint(uv, size.width, size.height)
+            dest[2 * i] = p.x
+            dest[2 * i + 1] = p.y
+        }
+        val matrix = Matrix().apply {
+            setPolyToPoly(floatArrayOf(0f, 0f, bmp.width.toFloat(), 0f, 0f, bmp.height.toFloat()), 0, dest, 0, 3)
+        }
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply { alpha = (255 * state.overlayAlpha).roundToInt().coerceIn(0, 255) }
+        onDrawBehind { drawContext.canvas.nativeCanvas.drawBitmap(bmp, matrix, paint) }
+    })
 }
 
 @Composable

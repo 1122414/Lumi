@@ -34,6 +34,11 @@ internal data class Pose(val w: Double, val x: Double, val y: Double, val z: Dou
         return Math.toDegrees(kotlin.math.asin(forwardZ))
     }
 
+    // Pose samples are already expressed in display axes. Rotate only the level measurement
+    // into the saved photo's upright axes, keeping projection and tracking in preview space.
+    fun effectiveRollDeg(captureRotation: Int, displayRotation: Int): Double? =
+        forDisplay(captureRotation - displayRotation).horizonRollDeg()
+
     // Horizon tilt in upright screen coordinates (degrees).
     // Returns null when the phone is pitched steeply toward the floor or sky (> ~55°),
     // where a horizontal level line is undefined (e.g. flat-lay food or sky shots).
@@ -321,10 +326,11 @@ internal data class PoseGuide(
     val offscreen: Boolean = false,
     val angleDeg: Double = Double.POSITIVE_INFINITY,
     val rollDeg: Double? = null,
+    val settling: Boolean = false,
 )
 
 // Pure attitude + live-lens guidance (M3.1).
-// Display ring uses light exponential smoothing; readiness depends only on raw attitude & angular velocity.
+// Display ring uses light exponential smoothing; readiness uses the unsmoothed projection, attitude, level and hold interval.
 internal class PoseGuidance(private val target: Observation) {
     private var previousEdge = Uv(1.0, 0.5)
     private var lastDisplayNs: Long? = null
@@ -332,16 +338,19 @@ internal class PoseGuidance(private val target: Observation) {
     private var lastRelativePose: Pose? = null
     private var lastPoseNs: Long? = null
     private var holdSinceNs: Long? = null
+    private var wasReady = false
     private var lastGuide: PoseGuide? = null
 
     fun resetHold() {
         holdSinceNs = null
+        wasReady = false
         smoothedRing = null
         lastRelativePose = null
         lastPoseNs = null
     }
 
-    fun update(livePose: Pose, liveLens: Lens, nowNs: Long, activeTarget: Observation = target): PoseGuide {
+    fun update(livePose: Pose, liveLens: Lens, nowNs: Long, activeTarget: Observation = target,
+        rollDeg: Double? = livePose.horizonRollDeg()): PoseGuide {
         val lastNs = lastDisplayNs
         if (lastNs != null && nowNs <= lastNs) {
             return lastGuide ?: PoseGuide(null)
@@ -352,6 +361,7 @@ internal class PoseGuidance(private val target: Observation) {
         val offscreen = maxOf(abs(raw.x - 0.5), abs(raw.y - 0.5)) >= 0.499999
         if (offscreen) previousEdge = raw
 
+        val projectionError = raw.distance(Uv.CENTER)
         val angle = livePose.degreesTo(activeTarget.pose)
         val relativePose = livePose.inverse() * activeTarget.pose
         val prevRel = lastRelativePose
@@ -374,14 +384,27 @@ internal class PoseGuidance(private val target: Observation) {
             }
         }
 
-        val rollDeg = livePose.horizonRollDeg()
-        val rollOk = rollDeg == null || abs(rollDeg) <= READY_MAX_ROLL_DEG
-        if (angle <= READY_ANGLE_DEG && rollOk) {
-            if (holdSinceNs == null || !still) holdSinceNs = nowNs
+        // Hysteresis: tighter threshold to enter ready, slightly wider threshold to exit ready,
+        // eliminating flickering when hovering near the alignment boundary.
+        val ready = if (wasReady) {
+            val exitRollOk = rollDeg == null || abs(rollDeg) <= READY_EXIT_ROLL_DEG
+            val stayReady = angle <= READY_EXIT_ANGLE_DEG && projectionError <= EXIT_PROJECTION_ERROR && exitRollOk
+            if (!stayReady) {
+                holdSinceNs = null
+                wasReady = false
+            }
+            stayReady
         } else {
-            holdSinceNs = null
+            val enterRollOk = rollDeg == null || abs(rollDeg) <= READY_MAX_ROLL_DEG
+            if (angle <= READY_ANGLE_DEG && projectionError <= ENTER_PROJECTION_ERROR && enterRollOk) {
+                if (holdSinceNs == null || !still) holdSinceNs = nowNs
+            } else {
+                holdSinceNs = null
+            }
+            val entered = holdSinceNs?.let { nowNs - it >= READY_HOLD_NS } == true
+            if (entered) wasReady = true
+            entered
         }
-        val ready = holdSinceNs?.let { nowNs - it >= READY_HOLD_NS } == true
 
         val prevRing = smoothedRing
         val smoothDt = lastDisplayNs?.let { nowNs - it } ?: 0L
@@ -395,13 +418,18 @@ internal class PoseGuidance(private val target: Observation) {
         }
         smoothedRing = display
         lastDisplayNs = nowNs
-        return PoseGuide(display, ready = ready, offscreen = offscreen, angleDeg = angle, rollDeg = rollDeg).also { lastGuide = it }
+        return PoseGuide(display, ready = ready, offscreen = offscreen, angleDeg = angle, rollDeg = rollDeg,
+            settling = !ready && holdSinceNs != null).also { lastGuide = it }
     }
 
     companion object {
         // Temporary thresholds to be calibrated on real hardware.
         const val READY_ANGLE_DEG = 2.0
+        const val READY_EXIT_ANGLE_DEG = 3.0
+        private const val ENTER_PROJECTION_ERROR = 0.035
+        private const val EXIT_PROJECTION_ERROR = 0.055
         const val READY_MAX_ROLL_DEG = 2.5
+        const val READY_EXIT_ROLL_DEG = 3.8
         const val LEVEL_GREEN_DEG = 2.5
         const val READY_HOLD_NS = 600_000_000L
         const val READY_MAX_DEG_PER_SEC = 8.0

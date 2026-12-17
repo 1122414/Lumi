@@ -1,7 +1,7 @@
 package com.lumi.camera.camera
 
-import android.hardware.camera2.params.RggbChannelVector
 import com.lumi.camera.shotplan.AiExposureSuggestion
+import com.lumi.camera.vision.HeadLine
 import com.lumi.camera.vision.LightGuidance
 import java.util.Locale
 import kotlin.math.abs
@@ -35,6 +35,9 @@ internal data class CameraCapabilities(
     val apertures: List<Float> = emptyList(),
     val supportsManualSensor: Boolean = false,
     val supportsManualWb: Boolean = true,
+    val maxAfRegions: Int = 1,
+    val maxAeRegions: Int = 1,
+    val logicalMultiCamera: Boolean = false,
 ) {
     val hasVariableAperture: Boolean get() = apertures.size >= 2
     val primaryAperture: Float? get() = apertures.firstOrNull()
@@ -56,7 +59,10 @@ internal data class LumaStats(
     val shadowClipPct: Int,
     val subjectVsBgDiff: Int? = null,
     val lightGuidance: LightGuidance? = null,
-)
+    val headLine: HeadLine? = null,
+) {
+    val horizonCrossesHead get() = headLine != null
+}
 
 internal data class LiveTelemetry(
     val iso: Int? = null,
@@ -69,6 +75,7 @@ internal data class LiveTelemetry(
     val shadowClipPct: Int? = null,
     val subjectVsBgDiff: Int? = null,
     val lightGuidance: LightGuidance? = null,
+    val hasPerson: Boolean = subjectVsBgDiff != null,
 ) {
     fun hudSummary(): String {
         val parts = mutableListOf<String>()
@@ -126,6 +133,8 @@ internal data class ManualExposureSettings(
     val wbKelvin: Int? = null,     // null = AUTO
     val aperture: Float? = null,   // null = AUTO / fixed lens
 ) {
+    val bothSensorValuesLocked get() = iso != null && shutterNs != null
+    val oneSensorValueLocked get() = (iso == null) != (shutterNs == null)
     val isAllAuto: Boolean
         get() = abs(evSteps) < 0.05f && iso == null && shutterNs == null && wbKelvin == null && aperture == null
 
@@ -150,6 +159,27 @@ internal data class ResolvedCamera2Params(
     val wbKelvin: Int?,
     val aperture: Float?,
 )
+
+// Preserve the exact rational matrix supplied with the converged AWB gains.
+internal data class LensWhiteBalance(
+    val red: Float, val greenEven: Float, val greenOdd: Float, val blue: Float,
+    val transform: List<Int>,
+) {
+    fun isReliable(): Boolean {
+        if (transform.size != 18 || transform.chunked(2).any { it[1] == 0 } ||
+            listOf(red, greenEven, greenOdd, blue).any { !it.isFinite() || it <= 0f }) return false
+        val m = DoubleArray(9) { transform[it * 2].toDouble() / transform[it * 2 + 1] }
+        val determinant = m[0] * (m[4]*m[8] - m[5]*m[7]) - m[1] * (m[3]*m[8] - m[5]*m[6]) +
+            m[2] * (m[3]*m[7] - m[4]*m[6])
+        return abs(determinant) >= 1e-8
+    }
+
+    fun atKelvin(kelvin: Int): LensWhiteBalance? {
+        if (!isReliable()) return null
+        val (r, g, b) = ExposureSolver.kelvinToRgbGains(kelvin)
+        return copy(red = red * r, greenEven = greenEven * g, greenOdd = greenOdd * g, blue = blue * b)
+    }
+}
 
 internal object ExposureSolver {
     const val MIN_KELVIN = 2800
@@ -185,7 +215,9 @@ internal object ExposureSolver {
 
         val baseIso = (baseline.iso ?: 200).coerceIn(capabilities.isoRange)
         val baseShutter = (baseline.shutterNs ?: 16_666_667L).coerceIn(capabilities.shutterRangeNs)
-        val evFactor = 2.0.pow(settings.evSteps.toDouble().coerceIn(-3.0, 3.0))
+        val baselineEv = baseline.evIndex * evStep
+        val deltaEv = settings.evSteps.toDouble() - baselineEv
+        val evFactor = 2.0.pow(if (baseline.evIndex == 0) deltaEv.coerceIn(-3.0, 3.0) else deltaEv)
         val targetExposureProduct = baseIso.toDouble() * baseShutter.toDouble() * evFactor
         val safeMaxAutoShutter = minOf(capabilities.shutterRangeNs.last, 500_000_000L)
 
@@ -245,6 +277,9 @@ internal object ExposureSolver {
         )
     }
 
+    fun manualWhiteBalance(kelvin: Int?, baseline: LensWhiteBalance?): LensWhiteBalance? =
+        kelvin?.let { baseline?.atKelvin(it) }
+
     // Compute approximate white-balance RGB channel multipliers relative to neutral 5200K daylight.
     fun kelvinToRgbGains(kelvin: Int): Triple<Float, Float, Float> {
         val t = kelvin.coerceIn(MIN_KELVIN, MAX_KELVIN).toDouble() / 100.0
@@ -270,12 +305,8 @@ internal object ExposureSolver {
         // Invert source tint so setting 6500K compensates for cool ambient and yields warm tones, while 3200K cools warm tungsten.
         val rGain = ((r0 / g0) / (rT / gT)).toFloat().coerceIn(0.55f, 2.2f)
         val bGain = ((b0 / g0) / (bT / gT)).toFloat().coerceIn(0.55f, 2.2f)
-        return Triple(rGain, 1.0f, bGain)
-    }
-
-    fun kelvinToRggbVector(kelvin: Int): RggbChannelVector {
-        val (r, g, b) = kelvinToRgbGains(kelvin)
-        return RggbChannelVector(r, g, g, b)
+        val floor = minOf(rGain, 1.0f, bGain)
+        return Triple(rGain / floor, 1.0f / floor, bGain / floor)
     }
 
     fun formatShutter(ns: Long): String {

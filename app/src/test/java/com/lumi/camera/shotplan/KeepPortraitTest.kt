@@ -18,6 +18,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class KeepPortraitTest {
+    @Test fun keepAnAlreadyBalancedPortraitButLeaveSpaceInTheDirectionOfTheGaze() {
+        val front = FaceBox(.40, .23, .60, .46)
+        val body = FaceBox(.28, .14, .72, .85)
+        fun plan(yaw: Float, preset: CompositionPreset = CompositionPreset.AUTO): Recommendation {
+            val person = SubjectCandidate(1, "人物", true, body, Uv(.5,.32), associatedFace = front,
+                associatedTrackingId = 8, headEulerAngleY = yaw)
+            val scene = frame.copy(faces = listOf(front), box = front, trackedFaces = listOf(TrackedFace(8, front, yaw)))
+            return OnDeviceCompositionAdvisor.advise(scene, listOf(person), preset, 1f, listOf(1f,2f))!!
+        }
+        val centered = plan(0f)
+        assertEquals(CompositionChoice.KEEP, centered.choice)
+        assertEquals(Uv.CENTER, centered.aimPoint)
+        assertNull(centered.suggestedZoom)
+        assertEquals(CompositionChoice.LEFT_THIRD, plan(28f).choice)
+        assertEquals(CompositionChoice.RIGHT_THIRD, plan(-28f).choice)
+        assertEquals(CompositionChoice.LEFT_THIRD, plan(0f, CompositionPreset.RULE_OF_THIRDS).choice)
+    }
+
     private val lens = Lens(0.521, 0.391, .5, .5)
     private val pose = Pose(1.0, .0, .0, .0)
     private val source = Observation(0L, pose, lens, null)
@@ -58,6 +76,16 @@ class KeepPortraitTest {
             assertTrue("overshot target", lock.isViewpointDrifted(tilt(2 * angle), lens))
             assertTrue("start is still unaligned", start.pose.degreesTo(aim) > 12.0)
         }
+    }
+
+    @Test fun presetSwitchRetainsTheTwoLockedPoseAnchors() {
+        val pair = listOf(TrackedFace(7, face), TrackedFace(8, FaceBox(.36, .15, .45, .24)))
+        val group = locked(frame.copy(faces = pair.map { it.box }, trackedFaces = pair))
+        val preset = PresetSelection(CompositionPreset.SYMMETRY)
+        val switched = group.withPreset(preset, pose, lens, null)
+        assertEquals(setOf(7, 8), switched.groupFaceIds)
+        assertEquals(PoseSilhouette.COUPLE_GROUP, switched.poseSilhouette)
+        assertEquals(PoseSilhouette.CENTER_PORTRAIT, locked().withPreset(preset, pose, lens, null).poseSilhouette)
     }
 
     @Test fun onlySmallMotionOfTheIdentifiedPersonCanSettle() {

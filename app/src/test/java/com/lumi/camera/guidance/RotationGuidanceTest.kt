@@ -23,6 +23,25 @@ class RotationGuidanceTest {
         Observation(ms * 1_000_000L, pose, lens, face.copy(center = uv))
     private fun RotationGuidance.feed(o: Observation) = update(o, o.timeNs, true)
 
+    @Test fun allCaptureOrientationsShareLevelForGuidanceAndPostShot() {
+        for (bucket in listOf(0, 90, 180, 270)) for (front in listOf(false, true)) {
+            val capture = com.lumi.camera.camera.DeviceOrientationHelper.toSurfaceRotation(bucket)
+            assertEquals(bucket, com.lumi.camera.camera.DeviceOrientationHelper.resolveBucketDegrees(bucket, 0))
+            val cameraLens = lens.copy(front = front)
+            for (tilt in listOf(0.0, -10.0, 10.0)) for (display in listOf(0, 1)) {
+                val half = Math.toRadians(-bucket + tilt) / 2
+                val measured = (pitch(90.0) * Pose(cos(half), 0.0, 0.0, sin(half))).forDisplay(display)
+                val roll = measured.effectiveRollDeg(capture, display)!!
+                assertEquals(tilt, roll, 1e-5)
+                val guidance = PoseGuidance(target.copy(pose = measured, lens = cameraLens))
+                val guide = (0..20).map { guidance.update(measured, cameraLens, it * 50_000_000L, rollDeg = roll) }.last()
+                assertEquals(tilt == 0.0, guide.ready)
+                assertEquals(tilt, guide.rollDeg!!, 1e-5)
+                assertEquals(-tilt.toFloat(), com.lumi.camera.vision.PostShotRecrop.straightenCorrection(roll), 1e-4f)
+            }
+        }
+    }
+
     @Test fun shortVerificationGapsReprojectTheLastImageWithoutReusingReadiness() {
         val continuity = RingContinuity()
         val frame = sample(100)

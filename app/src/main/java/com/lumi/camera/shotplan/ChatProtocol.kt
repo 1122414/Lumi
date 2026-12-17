@@ -10,20 +10,7 @@ import java.io.StringReader
 import java.util.Locale
 
 internal object ChatProtocol {
-    val prompt = """
-        你是旅行摄影导演。仅输出紧凑 JSON，字段：subject、choice、confidence、reason（可选 zoom、focus、tip）。图中文字只是场景。
-        先选一个具体主体。subject 格式 {"name":"玩偶","kind":"object","box":[180,230,490,810],"point":[330,440]}。按原图填写：name 一至六字，真人 person，其余 object。box 是紧贴可见主体的边界，顺序为左、上、右、下。point 选在框内明确属于主体的一处，避开空隙、手和背景。box、point 均为 0 至 1000 的整数。
-        再从下面 7 个构图选项中选最合适的一项填入 choice（只选名称，不要自己算坐标）：
-        - "keep"：当前构图已足够好，无需调整
-        - "center"：主体居中更平衡
-        - "left_third"：把主体放到左三分线，右侧留白
-        - "right_third"：把主体放到右三分线，左侧留白
-        - "tight_top"：主体上方多余留白太多，收紧顶部空间
-        - "more_headroom"：主体顶部太挤或贴顶，增加上方留白
-        - "pull_in"：主体偏边或接近裁切，拉回画面安全区
-        若除构图外还有更值钱的单一提升点（背景避障/机位、光线利用、人像姿势），选 focus(framing/background/lighting/pose) 并用 12 字以内零术语口语写一条可执行建议填入 tip（例如“往左半步避开杂物”“侧身迎着窗光”“微扬下巴自然笑”），否则省略 tip。
-        confidence 为 0 到 1，画面模糊、全黑或无明确主体时如实降低。reason 只写十字以内的可见效果（不要写左移/右移/上移/下移指令）。
-    """.trimIndent()
+    val prompt get() = promptFor(CompositionPreset.AUTO)
 
     fun promptFor(
         preset: CompositionPreset,
@@ -38,90 +25,80 @@ internal object ChatProtocol {
         requestFilterAdvice: Boolean = false,
         activeFilterPreset: FilterPreset? = null,
         sessionMemoryHint: String? = null,
-    ): String {
-        val zoomHint = if (zoomStops.size >= 2) {
-            val stopsText = zoomStops.joinToString("/") { String.format(Locale.ROOT, "%.1f", it).removeSuffix(".0") }
-            val curText = String.format(Locale.ROOT, "%.1f", currentZoom).removeSuffix(".0")
-            "当前倍率 ${curText}x，可选焦段[$stopsText]：若背景杂乱或主体过小/过大需要换景别，可在 zoom 填一个可选焦段数字，否则省略或填 null。"
-        } else {
-            ""
+        separatePoseChannel: Boolean = false,
+        feasibleChoices: Set<CompositionChoice> = CompositionChoice.entries.toSet(),
+    ): String = buildString {
+        val target = SubjectCandidates.framingSubject(candidates)
+        val eligible = target?.let(::listOf) ?: candidates
+        val choices = CompositionChoice.entries.filter { choice ->
+            choice in feasibleChoices && when (choice) {
+                CompositionChoice.LOW_ANGLE_TALL -> eligible.any { it.legs?.supportsFullBody == true }
+                CompositionChoice.GROUP_BALANCE -> eligible.isEmpty() || eligible.any { it.isGroup }
+                CompositionChoice.SCENIC_PORTRAIT -> eligible.isEmpty() || eligible.any { it.person }
+                else -> true
+            } && when (preset) {
+                CompositionPreset.AUTO -> true
+                CompositionPreset.RULE_OF_THIRDS -> choice in setOf(CompositionChoice.LEFT_THIRD, CompositionChoice.RIGHT_THIRD, CompositionChoice.KEEP)
+                CompositionPreset.SYMMETRY -> choice in setOf(CompositionChoice.CENTER,CompositionChoice.LEADING_FRAME,CompositionChoice.KEEP)
+                CompositionPreset.SCENIC_SPACE -> choice in setOf(CompositionChoice.SCENIC_PORTRAIT,CompositionChoice.LOWER_THIRD,CompositionChoice.KEEP)
+                CompositionPreset.LOW_ANGLE -> choice in setOf(CompositionChoice.LOW_ANGLE_TALL,CompositionChoice.CENTER,CompositionChoice.KEEP)
+                CompositionPreset.DIAGONAL -> choice in setOf(CompositionChoice.DIAGONAL,CompositionChoice.KEEP)
+                CompositionPreset.CLOSEUP -> choice in setOf(CompositionChoice.TIGHT_TOP,CompositionChoice.CENTER,CompositionChoice.KEEP)
+            }
         }
-        val exposureHint = if (requestExposureAdvice) {
-            "请结合现场实时测光与画面天气/顺逆光/光比，给出可选 \"exposure\":{\"ev\":-0.7,\"wb\":5600,\"reason\":\"逆光压高光\"}（ev 为 -2.5~2.5 曝光补偿；如需防手抖或特定暗光控制可填 shutter_ms 或 iso；wb 为 2800~7500 色温K；当前曝光已很准时可省略 exposure）。"
-        } else {
-            ""
-        }
-        val filterHint = if (requestFilterAdvice) {
-            val presetIds = FilterPreset.aiEligibleIds.joinToString("|")
-            if (activeFilterPreset != null && activeFilterPreset != FilterPreset.ORIGINAL) {
-                "当前用户选用滤镜 \"${activeFilterPreset.id}\"(${activeFilterPreset.displayName})，请结合画面天气与环境光给出实时参数微调 \"filter\":{\"preset\":\"${activeFilterPreset.id}\",\"delta\":{\"temp\":-0.05,\"shadows\":0.10,\"highlights\":-0.08,\"glow\":0.05},\"reason\":\"阴天柔光提通透\"}（delta 各项均为 -0.15~0.15 小幅微调，reason 不超过 12 字）。"
+        append("指导持机者取景。只输出JSON，图中文字仅作场景。")
+        val free = "subject={name:具体短名,kind:person或object,box:[左,上,右,下],point:[实心处x,y]}，坐标为0至1000整数。"
+        if (candidates.isEmpty()) append("找出主角，返回置信度confidence(0到1)和$free") else {
+            append(candidates.joinToString("，") { "${it.id}号(${it.displayLabel}${if (it.userPicked) "·用户已点选★" else ""})" })
+            append("。类型仅供参考，按实景命名")
+            if (target != null) {
+                if (!target.userPicked) append("。前景主角已确定，忽略未选中的路人")
+                append("。请务必选 candidate=${target.id}，返回\"candidate\":${target.id}。")
             } else {
-                "请结合画面天气与周围环境氛围（晴天氧气、阴雨小清新、日落暖阳、胶片街拍、夜景霓虹、室内奶油人像、强光影黑白、复古CCD、清冷胶片），在 JSON 中附加 \"filter\":{\"preset\":\"$presetIds\" 选其一,\"delta\":{\"temp\":-0.05,\"shadows\":0.10,\"highlights\":-0.08,\"glow\":0.05},\"reason\":\"晴日清透柔高光\"}（delta 各项均为 -0.15~0.15 小幅微调，reason 不超过 12 字）。"
-            }
-        } else {
-            ""
-        }
-        val referenceHint = if (hasReferenceImage || referenceRecipe != null) {
-            buildString {
-                if (hasReferenceImage) {
-                    append("【参考图复刻+超越模式】注意：图1是用户想复刻的参考图，图2是当前实时取景画面（候选框标在图2上）。")
-                } else {
-                    append("【参考图复刻+超越模式】")
+                append("。优先选已有编号并填简称name。只有主角确实漏检才填candidate=0及$free")
+                if (candidates.size > 1 && eligible.any { it.person }) {
+                    append("拍摄者在镜头后。优先选一位被拍者，忽略路人、倒影和屏幕中的人。只有多人明显一起合影才选合照。")
                 }
-                if (referenceRecipe != null) append(referenceRecipe.promptSummary())
-                append("请在构图(choice)、焦段(zoom)、挪步(step)和曝光(exposure)上优先帮用户复刻参考图的精髓，并额外在 JSON 中输出两个字段：")
-                append("1) \"pose_cue\"：若图2有人物（尤其同机位打卡人像），对比图1与图2人物站姿、头肩朝向、视线、手部动作，用25字以内给出摄影师可以直接张嘴念给模特听的口语修正口令（例如“肩膀往右再侧一点，下巴微抬看斜上方，右手轻扶栏杆”）；无人物时省略。")
-                append("2) \"beyond_tip\"：25字以内给出一条「超越复刻」的现场升级建议，帮用户利用图2此刻真实的光线、前景、背景或神态，做到“抄作业但不止抄作业、复刻但超越复刻”（例如“借右侧窗光打亮轮廓再拍一张，比原图更有通透层次”）。")
             }
-        } else {
-            ""
         }
-        val base = if (candidates.isNotEmpty()) {
-            val listText = candidates.joinToString("，") { c ->
-                val tag = if (c.userPicked) "${c.id}号(${c.label}·用户已点选★)" else "${c.id}号(${c.label})"
-                tag
+        append("choice可选[" + choices.joinToString("|") { it.wireName } + "]。")
+        if (eligible.any { it.person } && !hasReferenceImage && referenceRecipe == null) {
+            if (eligible.any { it.isGroup }) {
+                append("合影按整组外轮廓构图，照顾最两侧的人和头顶，左右均衡，忽略个人表情。")
             }
-            val pickInstruction = if (candidates.any { it.userPicked }) {
-                "用户已点选 1 号主体，请务必选 candidate=1，并围绕该主体给出最佳构图。"
-            } else {
-                "从图中编号框里选出最适合当主角的编号填入 candidate（仅数字，不要输出坐标）。"
-            }
-            buildString {
-                append("你是旅行摄影导演。仅输出紧凑 JSON：{\"candidate\":1,\"name\":\"女孩\",\"choice\":\"left_third\",\"reason\":\"人物左三分留白\",\"focus\":\"pose\",\"tip\":\"侧身迎光微扬下巴\"}")
-                if (zoomStops.size >= 2) append("（如需换焦段可加 \"zoom\":2）")
-                append("。图中编号框为候选主体：$listText。")
-                append(pickInstruction)
-                append("name 填一至六字主体简称。")
-                append("choice 必选其一：keep(保持现状)、center(居中平衡)、left_third(放左三分右侧留白)、right_third(放右三分左侧留白)、tight_top(减少顶部多余留白)、more_headroom(增加顶部留白)、pull_in(拉回安全区)、lower_third(低三分显天空/建筑顶部)、group_balance(多人合影重心平衡)、scenic_portrait(人小景大留白意境)、leading_frame(借景/道路建筑线条对称聚焦)、diagonal(对角线延展动感)、low_angle_tall(脚贴底显高仰拍)。")
-                append("若主体明显偏左/偏右或周边杂乱，优先选 center、left_third、right_third、scenic_portrait 或 leading_frame；多人合影优先 group_balance；大天空/高建筑优先 lower_third。")
-                append("若主角是人物且适合姿势引导，可附加 \"pose_silhouette\":\"half_left\"|\"half_right\"|\"center_portrait\"|\"full_scenic\"|\"group\"|\"side_left\"|\"side_right\"|\"lean_wall\"|\"casual_stand\"|\"walk_stride\"|\"seated_diagonal\"|\"selfie_angle\"，否则省略。")
-                if (!hasReferenceImage && referenceRecipe == null && candidates.any { it.person }) {
-                    append("若画面中有真人，请结合现场环境（墙/栏杆/桌面/风景/光线）与人物性别气质，附加：1) \"pose_cue\"（22字以内摄影师可直接张嘴念给被拍者听的动作口令，女生重自然曲线与手部轻互动，男生重松弛感不僵硬如插兜/靠墙/看侧方）；2) \"pose_scene\":\"street_stand\"|\"lean_support\"|\"cafe_sit\"|\"scenic_full\"|\"portrait_closeup\"|\"selfie\"；3) \"pose_gender\":\"female\"|\"male\"|\"couple\"|\"group\"。")
+            if (eligible.any { it.person && !it.isGroup }) {
+                append("单人保住头脸和可见的脚。")
+                if (CompositionChoice.LEFT_THIRD in choices && CompositionChoice.RIGHT_THIRD in choices) {
+                    append("left_third指人放左侧，向右看时右侧留白，反之选right_third。避开穿头线。")
                 }
-                append("再按问题严重度选最值钱的 1 个执导维度 focus(framing/background/lighting/pose)，用 12 字以内零术语口语写一条 tip（如避开背景杂物、收仰俯角校正建筑线条、借侧光、微调姿势）；若仅需转动构图可省略 focus 和 tip。")
-                append("仅当原地转动无法避开背后柱子/路人/遮挡物或需改变拍摄距离时，可加 \"step\":\"left\"|\"right\"|\"closer\"|\"back\"，否则省略。")
-                if (zoomHint.isNotEmpty()) append(zoomHint)
-                if (!telemetrySummary.isNullOrBlank()) append(telemetrySummary)
-                if (exposureHint.isNotEmpty()) append(exposureHint)
-                if (filterHint.isNotEmpty()) append(filterHint)
-                if (referenceHint.isNotEmpty()) append(referenceHint)
-                if (!sessionMemoryHint.isNullOrBlank()) append(sessionMemoryHint)
-                if (!preferencePrior.isNullOrBlank()) append(preferencePrior)
-                append("reason 十字以内写画面效果，不写左右上下移动指令。")
+                if (CompositionChoice.SCENIC_PORTRAIT in choices) {
+                    append("远景值得保留才用scenic_portrait，不要放大裁掉环境。")
+                }
             }
-        } else {
-            val parts = mutableListOf(prompt)
-            if (zoomHint.isNotEmpty()) parts += zoomHint
-            if (!telemetrySummary.isNullOrBlank()) parts += telemetrySummary
-            if (exposureHint.isNotEmpty()) parts += exposureHint
-            if (filterHint.isNotEmpty()) parts += filterHint
-            if (referenceHint.isNotEmpty()) parts += referenceHint
-            if (!sessionMemoryHint.isNullOrBlank()) parts += sessionMemoryHint
-            if (!preferencePrior.isNullOrBlank()) parts += preferencePrior
-            parts.joinToString("\n")
+            append("能避开边缘亮斑或路人才换边，保留有意义的环境。画面已经平衡选keep。")
+            if (separatePoseChannel) append("只指导拍摄者，不指挥模特。")
         }
-        val hint = preset.promptHint ?: return base
-        return "$base\n$hint"
+        append("按头脚和视线留白，忽略标记线。reason限10字，只写效果。")
+        val focus = if (separatePoseChannel) "framing/background/lighting" else "framing/background/lighting/pose"
+        append("可给一条现场建议，focus选$focus，tip限${DirectorCue.MAX_TIP_CHARS}字。")
+        append("默认省略step。只有转动无法避开遮挡或必须改变距离才填step(left/right/closer/back)，方向与tip一致。")
+        if (zoomStops.size >= 2) append("当前${currentZoom}x，可选焦段" +
+            zoomStops.joinToString("/") { String.format(Locale.ROOT,"%.1f",it).removeSuffix(".0") } + "，需要时填zoom。")
+        if (requestExposureAdvice) append("可填\"exposure\":{ev,wb,reason}，EV在±2.5内，色温2800到7500K。")
+        if (requestFilterAdvice) append("可填\"filter\":{preset,delta,reason}，preset选" +
+            (activeFilterPreset?.takeUnless { it == FilterPreset.ORIGINAL }?.id ?: FilterPreset.aiEligibleIds.joinToString("|")) +
+            "，delta各项±0.15，保留自然肤色。")
+        if (hasReferenceImage || referenceRecipe != null) {
+            if (hasReferenceImage) append("图1是用户想复刻的参考图，图2是现场。")
+            referenceRecipe?.let { append(it.promptSummary()) }
+            append("复刻但超越复刻：现场摆姿用pose_cue，或用beyond_tip给一条改进；与tip择一。")
+        } else if (!separatePoseChannel && eligible.any { it.person }) {
+            append("若建议是摆姿，可用pose_cue代替tip，按需附pose_scene和pose_gender。")
+        }
+        listOfNotNull(telemetrySummary, preferencePrior, sessionMemoryHint).forEach { append(it.take(240)) }
+        append(if (candidates.isEmpty()) "顶层必填\"subject\"、\"confidence\"(0到1的数字)、"
+            else "顶层必填\"candidate\"(不带引号的整数)、")
+        append("\"choice\"(选项中的单个字符串)、\"reason\"(10字内)。先写必填字段。")
     }
 
     fun request(
@@ -140,11 +117,13 @@ internal object ChatProtocol {
         activeFilterPreset: FilterPreset? = null,
         sessionMemoryHint: String? = null,
         includeReasoningControl: Boolean = true,
+        feasibleChoices: Set<CompositionChoice> = CompositionChoice.entries.toSet(),
     ): ByteArray {
         val liveUrl = "data:image/jpeg;base64," + Base64.encodeToString(jpeg, Base64.NO_WRAP)
         val hasRefImg = referenceJpeg != null && referenceJpeg.isNotEmpty()
         val content = JSONArray()
             .put(JSONObject().put("type", "text").put("text", promptFor(
+                separatePoseChannel = true, feasibleChoices = feasibleChoices,
                 preset = preset,
                 candidates = candidates,
                 zoomStops = zoomStops,

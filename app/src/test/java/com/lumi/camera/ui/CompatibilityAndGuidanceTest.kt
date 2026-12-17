@@ -14,11 +14,13 @@ import com.lumi.camera.guidance.Uv
 import com.lumi.camera.observability.LumiCrashGuard
 import com.lumi.camera.shotplan.ChatProtocol
 import com.lumi.camera.shotplan.ConnectionResult
+import com.lumi.camera.shotplan.PoseSubjectGroup
 import com.lumi.camera.shotplan.ProactivityMode
 import com.lumi.camera.shotplan.SubjectCandidate
 import com.lumi.camera.shotplan.VisionChat
 import com.lumi.camera.vision.CloseupFraming
 import com.lumi.camera.vision.FaceBox
+import com.lumi.camera.vision.HeadLine
 import com.lumi.camera.vision.PostShotRecrop
 import com.lumi.camera.vision.SubjectPixels
 import org.junit.Assert.assertEquals
@@ -29,6 +31,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CompatibilityAndGuidanceTest {
+    @Test
+    fun suggestPickingAPoseFaceOnlyForAmbiguousSinglePortraits() {
+        for (group in PoseSubjectGroup.entries) {
+            val single = group == PoseSubjectGroup.FEMALE || group == PoseSubjectGroup.MALE
+            assertEquals(single, needsPoseFacePick(group, faces = 2, hasTarget = false, showSilhouette = true))
+            assertFalse(needsPoseFacePick(group, faces = 1, hasTarget = false, showSilhouette = true))
+            assertFalse(needsPoseFacePick(group, faces = 0, hasTarget = false, showSilhouette = true))
+            assertFalse(needsPoseFacePick(group, faces = 3, hasTarget = true, showSilhouette = true))
+            assertFalse(needsPoseFacePick(group, faces = 2, hasTarget = false, showSilhouette = false))
+        }
+    }
+
 
     @Test
     fun xiaomiMixFlipDisablesVendorExtensionsAndGlFilterPreview() {
@@ -136,6 +150,32 @@ class CompatibilityAndGuidanceTest {
         )
     }
 
+    @Test
+    fun showCaptureInProgressWithoutHidingLossOrClaimingSuccess() {
+        val waiting = Viewfinder(hasTarget = true, ready = true, autoShotPending = true)
+        assertEquals("正在拍摄 · 请稳住", stepBanner(waiting)?.text)
+        assertEquals("正在拍摄 · 请稳住", stepBanner(waiting.copy(ready = false))?.text)
+        assertEquals("未检测到主体", stepBanner(waiting.copy(subjectLost = true), "未检测到主体")?.text)
+        assertEquals("构图就绪 · 稳住自动拍", stepBanner(waiting.copy(autoShotPending = false))?.text)
+    }
+
+    @Test fun moveThePhoneNotTheModelAndRemoveHeightAdviceWhenClear() {
+        val f = Viewfinder(hasTarget = true, ring = Point(400f,350f), settling = true, headLine = HeadLine.RAISE)
+        val stabilizer = GuidanceBannerStabilizer()
+        val raise = stepBanner(f)!!
+        assertEquals(GuideAction.HEIGHT,raise.action)
+        assertTrue(raise.text.contains("抬高手机"))
+        assertEquals(raise,stabilizer.update(raise,0))
+        val lower = stepBanner(f.copy(headLine = HeadLine.LOWER),"正在云端精修构图…")!!
+        assertTrue(lower.text.contains("放低手机"))
+        assertEquals(lower,stabilizer.update(lower,250))
+        assertEquals(GuideAction.STEADY,stabilizer.update(stepBanner(f.copy(headLine = null)),260)?.action)
+        assertEquals("正在找回主体",stepBanner(f.copy(subjectLost = true))?.text)
+        assertEquals("正在拍摄 · 请稳住",stepBanner(f.copy(autoShotPending = true))?.text)
+        assertEquals("已对齐 · 正在确认主体",stepBanner(f.copy(alignedHint = "已对齐 · 正在确认主体"))?.text)
+        assertEquals(GuideAction.ZOOM,stepBanner(f.copy(suggestedZoom=2f))?.action)
+    }
+
     private fun stepBanner(frame: Viewfinder, status: String? = null, fired: Boolean = false) =
         resolveGuidanceBanner(
             frame = frame,
@@ -158,15 +198,16 @@ class CompatibilityAndGuidanceTest {
             if (direction == StepDirection.BACK) {
                 assertEquals("身后安全再退半步", pending.guidanceStep()?.direction?.label)
             }
-            assertEquals("先移步，再对准绿环", stepBanner(pending)?.text)
-            assertEquals("再拍时先移步，再对准绿环", stepBanner(pending, fired = true)?.text)
+            assertEquals(GuideAction.STEP, stepBanner(pending)?.action)
+            assertEquals(direction.label, stepBanner(pending)?.text)
+            assertEquals(direction.label, stepBanner(pending, fired = true)?.text)
             assertEquals(
-                "再拍时先移步，再对准绿环",
+                direction.label,
                 stepBanner(pending.copy(isOfflineBaseline = true), "正在云端精修构图…", fired = true)?.text,
             )
             assertNull(stepBanner(pending)?.subtitle)
-            assertEquals("往右移一点", stepBanner(pending.copy(stepProgress = progress.copy(satisfied = true)))?.text)
-            assertEquals("往左移一点", stepBanner(frame.copy(ring = Point(160f, 500f)))?.text)
+            assertEquals("镜头向右转一点", stepBanner(pending.copy(stepProgress = progress.copy(satisfied = true)))?.text)
+            assertEquals("镜头向左转一点", stepBanner(frame.copy(ring = Point(160f, 500f)))?.text)
         }
     }
 
@@ -175,6 +216,11 @@ class CompatibilityAndGuidanceTest {
         val step = StepProgress(StepDirection.RIGHT, .2f, satisfied = false)
         val frame = Viewfinder(hasTarget = true, ring = Point(180f, 500f), stepProgress = step)
         assertEquals(step, frame.guidanceStep())
+        val capturing = frame.copy(autoShotPending = true)
+        assertEquals("正在拍摄 · 请稳住", stepBanner(capturing)?.text)
+        assertNull(capturing.guidanceStep())
+        assertNull(capturing.copy(stepProgress = step.copy(satisfied = true)).guidanceStep())
+        assertEquals(step, capturing.copy(autoShotPending = false).guidanceStep())
         assertNull(frame.copy(suggestedZoom = 2f).guidanceStep())
         assertNull(frame.copy(subjectLost = true).guidanceStep())
         assertNull(frame.copy(viewpointDrifted = true).guidanceStep())
@@ -191,10 +237,47 @@ class CompatibilityAndGuidanceTest {
     }
 
     @Test
+    fun alignedAndCloudMessagesStayConsistentWithTheVisibleStep() {
+        val step = StepProgress(StepDirection.LEFT, .3f, satisfied = false)
+        val frame = Viewfinder(hasTarget = true, ring = Point(800f, 500f), stepProgress = step)
+        assertNull(frame.copy(confirmBackground = true).guidanceStep())
+        val hint = "已对齐 · 向左挪半步"
+        assertEquals(hint, stepBanner(frame.copy(alignedHint = hint))?.text)
+        assertEquals(step.direction.label, stepBanner(frame.copy(isOfflineBaseline = true), "正在云端精修构图…")?.text)
+    }
+
+    @Test fun lockedPortraitTakesPriorityOverOtherFacesAndModelPoseLabels() {
+        val frame = Viewfinder(liveFaceCount = 5, poseGender = PoseSubjectGroup.GROUP)
+        val preferred = PoseSubjectGroup.MALE
+        assertEquals(preferred, frame.copy(portraitCount = 1).poseGroupForTarget(preferred))
+        assertEquals(PoseSubjectGroup.COUPLE, frame.copy(portraitCount = 2).poseGroupForTarget(preferred))
+        assertEquals(PoseSubjectGroup.GROUP, frame.copy(liveFaceCount = 1, portraitCount = 3).poseGroupForTarget(preferred))
+        assertEquals(PoseSubjectGroup.GROUP, frame.poseGroupForTarget(preferred))
+    }
+
+    @Test fun oneInstructionAtATimeAndStopTurningAsSoonAsTheTargetIsReached() {
+        val f = Viewfinder(hasTarget = true, ring = Point(260f, 500f), reason = "主体放右三分")
+        val pan = stepBanner(f)!!
+        val other = stepBanner(f.copy(ring = Point(700f, 500f)))!!
+        assertNull(pan.subtitle)
+        assertEquals(GuideAction.PAN, pan.action)
+        val stable = GuidanceBannerStabilizer()
+        assertEquals(pan, stable.update(pan, 0))
+        assertEquals(pan, stable.update(other, 80))
+        assertEquals(other, stable.update(other, 240))
+        val hold = stepBanner(f.copy(settling = true))!!
+        assertEquals("位置合适，稳住手机", stable.update(hold, 250)?.text)
+        assertFalse(hold.ready)
+        val zoom = stepBanner(f.copy(settling = true, suggestedZoom = 2f))
+        assertEquals(GuideAction.ZOOM, stable.update(zoom, 260)?.action)
+        assertEquals("正在找回主体", stable.update(stepBanner(f.copy(subjectLost = true)), 270)?.text)
+    }
+
+    @Test
     fun guidanceBannerStabilizerHoldsDirectionalCueAndReportsRemainingHold() {
         val stabilizer = GuidanceBannerStabilizer()
-        val left = GuidanceBanner("往左移一点")
-        val right = GuidanceBanner("往右移一点")
+        val left = GuidanceBanner("镜头向左转一点")
+        val right = GuidanceBanner("镜头向右转一点")
         val ready = GuidanceBanner("稳住 · 可以拍", ready = true)
         val lost = GuidanceBanner("未检测到主体，移回画面或重新推荐")
 
@@ -273,16 +356,16 @@ class CompatibilityAndGuidanceTest {
             viewWidthPx = 1000f,
             viewHeightPx = 1333f,
         )
-        assertEquals("往右移一点", refiningBanner?.text)
+        assertEquals("镜头向右转一点", refiningBanner?.text)
         assertEquals("云端精修中…", refiningBanner?.subtitle)
     }
 
     @Test
     fun directionalMoveCueMapsRingOffsetToShortActionableText() {
-        assertEquals("往右移一点", directionalMoveCue(Point(750f, 500f), 1000f, 1000f))
-        assertEquals("往左移一点", directionalMoveCue(Point(250f, 500f), 1000f, 1000f))
-        assertEquals("稍微抬高一点", directionalMoveCue(Point(500f, 220f), 1000f, 1000f))
-        assertEquals("稍微放低一点", directionalMoveCue(Point(500f, 780f), 1000f, 1000f))
+        assertEquals("镜头向右转一点", directionalMoveCue(Point(750f, 500f), 1000f, 1000f))
+        assertEquals("镜头向左转一点", directionalMoveCue(Point(250f, 500f), 1000f, 1000f))
+        assertEquals("镜头向上抬一点", directionalMoveCue(Point(500f, 220f), 1000f, 1000f))
+        assertEquals("镜头向下压一点", directionalMoveCue(Point(500f, 780f), 1000f, 1000f))
         assertEquals("微调对准绿环", directionalMoveCue(Point(510f, 495f), 1000f, 1000f))
     }
 
@@ -302,21 +385,13 @@ class CompatibilityAndGuidanceTest {
         assertNotNull(pixels.at(0.5, 0.5))
 
         val portraitBox = FaceBox(0.2, 0.25, 0.6, 0.75)
-        val squareMapped = PostShotRecrop.mapPortraitBoxToSavedPhoto(
-            box = portraitBox,
-            surfaceRotation = Surface.ROTATION_0,
-            aspectRatio = CaptureAspectRatio.RATIO_1_1,
-        )
+        val squareMapped = com.lumi.camera.vision.ShotViewport(Surface.ROTATION_0, 1f).map(portraitBox)
         assertNotNull(squareMapped)
         assertEquals(0.2, squareMapped!!.left, 1e-3)
         assertEquals(0.6, squareMapped.right, 1e-3)
-        assertTrue(squareMapped.top < 0.25 && squareMapped.bottom > 0.75)
+        assertEquals(portraitBox, squareMapped)
 
-        val landscapeMapped = PostShotRecrop.mapPortraitBoxToSavedPhoto(
-            box = portraitBox,
-            surfaceRotation = Surface.ROTATION_90,
-            aspectRatio = CaptureAspectRatio.RATIO_3_4,
-        )
+        val landscapeMapped = com.lumi.camera.vision.ShotViewport(Surface.ROTATION_90, 4f / 3f).map(portraitBox)
         assertNotNull(landscapeMapped)
         assertEquals(0.25, landscapeMapped!!.left, 1e-6)
         assertEquals(0.4, landscapeMapped.top, 1e-6)

@@ -7,6 +7,37 @@ import org.junit.Test
 
 class OnboardingFlowTest {
 
+    @Test fun persistedFlowRestoresCompletedSkippedAndCelebratedSeparately() {
+        val disk = com.lumi.camera.TestPreferences()
+        fun restart(flow: OnboardingFlow): OnboardingFlow {
+            OnboardingStore.save(disk.prefs, flow)
+            disk.restart()
+            return OnboardingStore.load(disk.prefs)
+        }
+        val fresh = OnboardingStore.load(disk.prefs)
+        val waiting = restart(fresh.startGuide().next().next().next().next())
+        assertTrue(waiting.awaitingFirstShot)
+        assertFalse(waiting.explicitlySkipped)
+        val first = waiting.onPhotoCaptured()
+        assertEquals(OnboardingStep.FIRST_SHOT_COMPLETE, first.step)
+        assertEquals(OnboardingStep.NONE, restart(first).onPhotoCaptured().step)
+        val skipped = restart(fresh.skip())
+        assertTrue(skipped.explicitlySkipped)
+        assertEquals(skipped, skipped.onPhotoCaptured())
+    }
+
+    @Test fun firstLaunchRequiresConsentBeforeEitherNetworkAction() = kotlinx.coroutines.runBlocking {
+        val calls = mutableListOf<String>()
+        suspend fun enter(open: Boolean) = startConsentedNetwork(open, { calls += "model" }, { calls += "github" })
+        enter(true)
+        assertTrue(calls.isEmpty())
+        enter(false)
+        assertEquals(listOf("model", "github"), calls)
+        for (trigger in listOf("手动点击 AI 构图", "主动模式", "停稳", "载入参考图", "看现场", "拍后点击 AI 点评")) {
+            assertTrue(CLOUD_PHOTO_DISCLOSURE.contains(trigger))
+        }
+    }
+
     @Test
     fun freshInstallStartsAtWelcomeAndPersistsAfterSkip() {
         val fresh = OnboardingFlow.initial(completedOrSkipped = false, firstShotCelebrated = false)

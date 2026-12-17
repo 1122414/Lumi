@@ -99,7 +99,7 @@ internal class ProactiveTrigger(
 
         val triggered = when {
             urgentReason != null && heldNs >= urgentDurationNs -> urgentReason
-            heldNs >= steadyDurationNs -> ProactiveReason.STEADY_HOLD
+            faces.isNotEmpty() && heldNs >= steadyDurationNs -> ProactiveReason.STEADY_HOLD
             else -> null
         } ?: return null
 
@@ -112,7 +112,7 @@ internal class ProactiveTrigger(
     }
 
     companion object {
-        const val STEADY_HOLD_NS = 900_000_000L
+        const val STEADY_HOLD_NS = 1_100_000_000L
         const val URGENT_HOLD_NS = 450_000_000L
         const val DEFAULT_COOLDOWN_NS = 8_000_000_000L
         const val STEADY_MAX_DRIFT_DEG = 1.6

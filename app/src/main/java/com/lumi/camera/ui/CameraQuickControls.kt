@@ -28,7 +28,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -274,22 +273,5 @@ internal fun CountdownOverlay(
                 fontSize = 11.sp,
             )
         }
-    }
-}
-
-internal fun DrawScope.drawAspectRatioMask(aspectRatio: CaptureAspectRatio) {
-    // FULL, 3:4, and 9:16 size PreviewView directly to the capture aspect via CameraX ViewPort.
-    // Only 1:1 masks top/bottom inside the 3:4 container.
-    if (aspectRatio != CaptureAspectRatio.RATIO_1_1) return
-    val maskColor = Color(0xBD09090B)
-    val lineColor = Color(0x45F2E6C9)
-    val stroke = 1.dp.toPx()
-    val side = minOf(size.width, size.height)
-    val topBar = ((size.height - side) / 2f).coerceAtLeast(0f)
-    if (topBar > 0f) {
-        drawRect(maskColor, Offset.Zero, Size(size.width, topBar))
-        drawRect(maskColor, Offset(0f, size.height - topBar), Size(size.width, topBar))
-        drawLine(lineColor, Offset(0f, topBar), Offset(size.width, topBar), stroke)
-        drawLine(lineColor, Offset(0f, size.height - topBar), Offset(size.width, size.height - topBar), stroke)
     }
 }

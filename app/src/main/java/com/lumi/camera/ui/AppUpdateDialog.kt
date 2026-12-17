@@ -45,14 +45,16 @@ import com.lumi.camera.update.AppUpdater
 import com.lumi.camera.update.InstallLaunchResult
 import com.lumi.camera.update.ReleaseInfo
 import com.lumi.camera.update.UpdateCheckResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.concurrent.atomic.AtomicBoolean
+import com.lumi.camera.network.HttpCancellation
 
 private sealed class UpdateDialogUiState {
+    data object Verifying : UpdateDialogUiState()
     data object Checking : UpdateDialogUiState()
     data class UpToDate(val latestTag: String?) : UpdateDialogUiState()
     data class Available(val release: ReleaseInfo, val cachedApk: File?) : UpdateDialogUiState()
@@ -65,7 +67,6 @@ private sealed class UpdateDialogUiState {
         val release: ReleaseInfo,
         val apkFile: File,
         val needsPermission: Boolean,
-        val errorMessage: String? = null,
     ) : UpdateDialogUiState()
     data class Error(val message: String, val fallbackReleaseUrl: String = AppUpdater.RELEASES_PAGE_URL) : UpdateDialogUiState()
 }
@@ -79,17 +80,19 @@ internal fun AppUpdateDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var uiState by remember {
-        mutableStateOf<UpdateDialogUiState>(
-            if (initialRelease != null) {
-                UpdateDialogUiState.Available(initialRelease, AppUpdater.cachedApkFile(context, initialRelease))
-            } else {
-                UpdateDialogUiState.Checking
-            },
-        )
-    }
+    var uiState by remember { mutableStateOf<UpdateDialogUiState>(UpdateDialogUiState.Checking) }
     var downloadJob by remember { mutableStateOf<Job?>(null) }
-    val cancelFlag = remember { AtomicBoolean(false) }
+    var currentDownload by remember { mutableStateOf<HttpCancellation?>(null) }
+
+    suspend fun showAvailable(release: ReleaseInfo) {
+        uiState = UpdateDialogUiState.Verifying
+        uiState = try {
+            val cached = withContext(Dispatchers.IO) { AppUpdater.cachedApkFile(context, release) }
+            UpdateDialogUiState.Available(release, cached)
+        } catch (e: java.io.IOException) {
+            UpdateDialogUiState.Error(e.message.orEmpty(), release.htmlUrl)
+        }
+    }
 
     fun triggerCheck() {
         uiState = UpdateDialogUiState.Checking
@@ -100,10 +103,7 @@ internal fun AppUpdateDialog(
             when (result) {
                 is UpdateCheckResult.UpdateAvailable -> {
                     onReleaseDiscovered(result.release)
-                    val cached = withContext(Dispatchers.IO) {
-                        AppUpdater.cachedApkFile(context, result.release)
-                    }
-                    uiState = UpdateDialogUiState.Available(result.release, cached)
+                    showAvailable(result.release)
                 }
                 is UpdateCheckResult.UpToDate -> {
                     onReleaseDiscovered(null)
@@ -118,21 +118,16 @@ internal fun AppUpdateDialog(
     }
 
     fun triggerInstall(release: ReleaseInfo, apkFile: File) {
-        when (val launch = AppUpdater.launchApkInstaller(context, apkFile)) {
-            InstallLaunchResult.Launched -> {
-                uiState = UpdateDialogUiState.ReadyToInstall(release, apkFile, needsPermission = false)
-                onMessage("已拉起系统安装界面")
-            }
-            InstallLaunchResult.NeedsUnknownSourcesPermission -> {
-                uiState = UpdateDialogUiState.ReadyToInstall(release, apkFile, needsPermission = true)
-            }
-            is InstallLaunchResult.Failed -> {
-                uiState = UpdateDialogUiState.ReadyToInstall(
-                    release = release,
-                    apkFile = apkFile,
-                    needsPermission = false,
-                    errorMessage = launch.message,
-                )
+        uiState = UpdateDialogUiState.Verifying
+        scope.launch {
+            when (val launch = AppUpdater.launchApkInstaller(context, release, apkFile)) {
+                InstallLaunchResult.Launched -> {
+                    uiState = UpdateDialogUiState.ReadyToInstall(release, apkFile, needsPermission = false)
+                    onMessage("已拉起系统安装界面")
+                }
+                InstallLaunchResult.NeedsUnknownSourcesPermission ->
+                    uiState = UpdateDialogUiState.ReadyToInstall(release, apkFile, needsPermission = true)
+                is InstallLaunchResult.Failed -> uiState = UpdateDialogUiState.Error(launch.message, release.htmlUrl)
             }
         }
     }
@@ -143,31 +138,33 @@ internal fun AppUpdateDialog(
             AppUpdater.openReleasePage(context, release.htmlUrl)
             return
         }
-        cancelFlag.set(false)
+        val cancellation = HttpCancellation()
+        currentDownload = cancellation
         uiState = UpdateDialogUiState.Downloading(release, 0L, asset.sizeBytes)
-        downloadJob?.cancel()
         downloadJob = scope.launch {
             try {
                 val apkFile = withContext(Dispatchers.IO) {
                     AppUpdater.downloadApk(
                         context = context,
                         release = release,
-                        isCancelled = { cancelFlag.get() },
+                        cancellation = cancellation,
                         onProgress = { downloaded, total ->
                             scope.launch(Dispatchers.Main.immediate) {
-                                if (!cancelFlag.get()) {
+                                if (!cancellation.isCancelled) {
                                     uiState = UpdateDialogUiState.Downloading(release, downloaded, total)
                                 }
                             }
                         },
                     )
                 }
-                if (!cancelFlag.get()) {
+                if (!cancellation.isCancelled) {
                     triggerInstall(release, apkFile)
                 }
-            } catch (t: Throwable) {
-                if (cancelFlag.get() || t.message == "CANCELLED") {
-                    uiState = UpdateDialogUiState.Available(release, AppUpdater.cachedApkFile(context, release))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Exception) {
+                if (cancellation.isCancelled) {
+                    uiState = UpdateDialogUiState.Available(release, null)
                     onMessage("已取消下载")
                 } else {
                     uiState = UpdateDialogUiState.Error(
@@ -182,12 +179,12 @@ internal fun AppUpdateDialog(
     LaunchedEffect(Unit) {
         if (initialRelease == null) {
             triggerCheck()
-        }
+        } else showAvailable(initialRelease)
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            cancelFlag.set(true)
+            currentDownload?.cancel()
             downloadJob?.cancel()
         }
     }
@@ -235,6 +232,7 @@ internal fun AppUpdateDialog(
                 HorizontalDivider(color = LumiColors.Hairline)
 
                 when (val state = uiState) {
+                    UpdateDialogUiState.Verifying -> Text("正在校验安装包…", color = LumiColors.TextSecondary)
                     UpdateDialogUiState.Checking -> {
                         Row(
                             modifier = Modifier
@@ -428,8 +426,7 @@ internal fun AppUpdateDialog(
                         ) {
                             TextButton(
                                 onClick = {
-                                    cancelFlag.set(true)
-                                    downloadJob?.cancel()
+                                    currentDownload?.cancel()
                                 },
                             ) {
                                 Text("取消下载", color = LumiColors.TextSecondary, fontSize = 13.sp)
@@ -448,12 +445,11 @@ internal fun AppUpdateDialog(
                             val detail = when {
                                 state.needsPermission ->
                                     "系统尚未授予 Lumi「安装未知应用」权限。请先前往系统设置开启，返回后点击「立即安装」（无需重新下载）。"
-                                state.errorMessage != null -> state.errorMessage
                                 else -> "如未自动弹出安装确认页，可点击下方按钮手动拉起系统安装器。"
                             }
                             Text(
                                 text = detail,
-                                color = if (state.needsPermission || state.errorMessage != null) LumiColors.Amber else LumiColors.TextSecondary,
+                                color = if (state.needsPermission) LumiColors.Amber else LumiColors.TextSecondary,
                                 fontSize = 12.sp,
                                 lineHeight = 17.sp,
                             )

@@ -7,6 +7,9 @@ import kotlin.math.abs
 internal class SelectedSubject private constructor(val name: String, val person: Boolean, val outline: List<Uv>, val seed: Uv? = null) {
     val bounds = FaceBox(outline.minOf { it.x }, outline.minOf { it.y }, outline.maxOf { it.x }, outline.maxOf { it.y })
 
+    fun map(axes: com.lumi.camera.vision.CaptureAxes) = if (axes.turns == 0) this else
+        SelectedSubject(name, person, outline.map(axes::point), seed?.let(axes::point))
+
     fun contains(p: Uv): Boolean {
         var inside = false
         var a = outline.last()

@@ -1,6 +1,7 @@
 package com.lumi.camera.ui
 
 import android.content.Context
+import android.content.SharedPreferences
 
 internal enum class OnboardingTarget {
     AI_GUIDANCE,
@@ -35,6 +36,7 @@ internal data class OnboardingFlow(
     val completedOrSkipped: Boolean = false,
     val awaitingFirstShot: Boolean = false,
     val firstShotCelebrated: Boolean = false,
+    val explicitlySkipped: Boolean = false,
 ) {
     val isOverlayVisible: Boolean
         get() = step != OnboardingStep.NONE
@@ -53,6 +55,7 @@ internal data class OnboardingFlow(
             step = OnboardingStep.NONE,
             completedOrSkipped = true,
             awaitingFirstShot = !firstShotCelebrated,
+            explicitlySkipped = false,
         )
         OnboardingStep.FIRST_SHOT_COMPLETE -> dismissFirstShot()
         OnboardingStep.NONE -> this
@@ -69,6 +72,7 @@ internal data class OnboardingFlow(
     fun skip(): OnboardingFlow = copy(
         step = OnboardingStep.NONE,
         completedOrSkipped = true,
+        explicitlySkipped = true,
         awaitingFirstShot = false,
     )
 
@@ -98,10 +102,13 @@ internal data class OnboardingFlow(
         fun initial(
             completedOrSkipped: Boolean,
             firstShotCelebrated: Boolean,
+            awaitingFirstShot: Boolean = false,
+            explicitlySkipped: Boolean = false,
         ): OnboardingFlow = OnboardingFlow(
             step = if (completedOrSkipped) OnboardingStep.NONE else OnboardingStep.WELCOME,
             completedOrSkipped = completedOrSkipped,
-            awaitingFirstShot = false,
+            awaitingFirstShot = completedOrSkipped && awaitingFirstShot && !explicitlySkipped && !firstShotCelebrated,
+            explicitlySkipped = explicitlySkipped,
             firstShotCelebrated = firstShotCelebrated,
         )
     }
@@ -110,20 +117,27 @@ internal data class OnboardingFlow(
 internal object OnboardingStore {
     private const val PREFS = "lumi_onboarding_prefs"
     private const val KEY_COMPLETED_OR_SKIPPED = "completed_or_skipped"
+    private const val KEY_AWAITING = "awaiting_first_shot"
+    private const val KEY_SKIPPED = "explicitly_skipped"
     private const val KEY_FIRST_SHOT_CELEBRATED = "first_shot_celebrated"
 
-    fun load(context: Context): OnboardingFlow {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        return OnboardingFlow.initial(
-            completedOrSkipped = prefs.getBoolean(KEY_COMPLETED_OR_SKIPPED, false),
-            firstShotCelebrated = prefs.getBoolean(KEY_FIRST_SHOT_CELEBRATED, false),
-        )
-    }
+    fun load(context: Context) = load(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE))
 
-    fun save(context: Context, flow: OnboardingFlow) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
+    internal fun load(prefs: SharedPreferences) = OnboardingFlow.initial(
+        completedOrSkipped = prefs.getBoolean(KEY_COMPLETED_OR_SKIPPED, false),
+        awaitingFirstShot = prefs.getBoolean(KEY_AWAITING, false),
+        explicitlySkipped = prefs.getBoolean(KEY_SKIPPED, false),
+        firstShotCelebrated = prefs.getBoolean(KEY_FIRST_SHOT_CELEBRATED, false),
+    )
+
+    fun save(context: Context, flow: OnboardingFlow) =
+        save(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE), flow)
+
+    internal fun save(prefs: SharedPreferences, flow: OnboardingFlow) {
+        prefs.edit()
             .putBoolean(KEY_COMPLETED_OR_SKIPPED, flow.completedOrSkipped)
+            .putBoolean(KEY_AWAITING, flow.awaitingFirstShot)
+            .putBoolean(KEY_SKIPPED, flow.explicitlySkipped)
             .putBoolean(KEY_FIRST_SHOT_CELEBRATED, flow.firstShotCelebrated)
             .apply()
     }

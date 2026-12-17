@@ -132,7 +132,9 @@ internal class ColorLut3D(
             val dCr = (cr - 0.600f) / 0.075f
             val ellipse = exp(-0.5f * (dCb * dCb + dCr * dCr))
             val lumaGuard = smoothstep(0.12f, 0.26f, y) * (1f - smoothstep(0.86f, 0.97f, y))
-            val warmthGuard = smoothstep(0.015f, 0.08f, r - b)
+            // Red above green survives a cool cast on skin. Neutral sand and blue sky lack this signal.
+            val coolSkin = 0.65f * smoothstep(0.003f, 0.028f, r - g) * smoothstep(-0.10f, -0.02f, r - b)
+            val warmthGuard = max(smoothstep(0.015f, 0.08f, r - b), coolSkin)
             return (ellipse * lumaGuard * warmthGuard).coerceIn(0f, 1f)
         }
 

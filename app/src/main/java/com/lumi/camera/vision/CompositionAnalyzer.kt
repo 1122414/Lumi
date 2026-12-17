@@ -1,10 +1,15 @@
 package com.lumi.camera.vision
 
+import com.lumi.camera.camera.FrameMapping
 import android.content.Context
 import android.graphics.Rect
 import android.os.SystemClock
 import android.util.Log
-import androidx.camera.core.ExperimentalGetImage
+import android.graphics.Bitmap
+import com.google.android.gms.tasks.Task
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.Future
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import com.google.android.gms.tasks.Tasks
@@ -20,21 +25,123 @@ import com.lumi.camera.camera.Extent
 import com.lumi.camera.camera.FrameGeometry
 import com.lumi.camera.camera.LumaStats
 import com.lumi.camera.camera.Point
+import com.lumi.camera.guidance.Lens
 import com.lumi.camera.guidance.Observation
 import com.lumi.camera.guidance.ParallaxStepTracker
+import com.lumi.camera.guidance.Pose
 import com.lumi.camera.guidance.RotationGuidance
 import com.lumi.camera.guidance.StepProgress
 import com.lumi.camera.guidance.SubjectPosition
 import com.lumi.camera.guidance.Uv
+import com.lumi.camera.observability.LumiTelemetry
+import com.lumi.camera.shotplan.PoseRequestSlot
 import com.lumi.camera.shotplan.PendingRecommendationFrame
 import com.lumi.camera.shotplan.PhotoQualityEvaluator
+import com.lumi.camera.shotplan.RememberedComposition
 import com.lumi.camera.shotplan.RequestToken
 import com.lumi.camera.shotplan.SelectedSubject
 import com.lumi.camera.shotplan.SubjectCandidate
 import com.lumi.camera.shotplan.SubjectCandidates
+import com.lumi.camera.shotplan.PortraitContinuity
+
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 internal data class FaceBox(val left: Double, val top: Double, val right: Double, val bottom: Double)
-internal data class TrackedFace(val id: Int?, val box: FaceBox)
+internal data class TrackedFace(val id: Int?, val box: FaceBox, val headEulerAngleY: Float? = null, val headEulerAngleX: Float? = null)
+internal data class AsyncDetections(val capturedNs: Long, val pose: Pose, val lens: Lens, val items: List<DetectedObject>, val generation: Long = 0) {
+    fun appliesTo(frameNs: Long, framePose: Pose, frameLens: Lens, currentGeneration: Long = 0): Boolean =
+        generation == currentGeneration && frameNs - capturedNs in 0L..SubjectTracker.RECHECK_WINDOW_NS && frameLens == lens && pose.degreesTo(framePose) <= 4.0
+}
+
+internal fun FrameGeometry.visibleBox(left: Float, top: Float, right: Float, bottom: Float,
+    detectorRotation: Int = rotation, requireCenter: Boolean = false): FaceBox? {
+    val size = referenceSize
+    val detectorFrame = FrameGeometry(buffer, Crop(0, 0, buffer.width, buffer.height), detectorRotation)
+    val mapping = FrameMapping(this, size)
+    val a = mapping.toReference(detectorFrame.referenceToAnalysis(left, top))
+    val b = mapping.toReference(detectorFrame.referenceToAnalysis(right, bottom))
+    if (requireCenter && ((a.x + b.x) / 2 !in 0f..size.width.toFloat() ||
+            (a.y + b.y) / 2 !in 0f..size.height.toFloat())) return null
+    val box = FaceBox(
+        (minOf(a.x, b.x).toDouble() / size.width).coerceIn(0.0, 1.0),
+        (minOf(a.y, b.y).toDouble() / size.height).coerceIn(0.0, 1.0),
+        (maxOf(a.x, b.x).toDouble() / size.width).coerceIn(0.0, 1.0),
+        (maxOf(a.y, b.y).toDouble() / size.height).coerceIn(0.0, 1.0),
+    )
+    return box.takeIf { it.right > it.left && it.bottom > it.top }
+}
+
+private fun FrameGeometry.visibleBox(rect: Rect, detectorRotation: Int, requireCenter: Boolean = false) =
+    visibleBox(rect.left.toFloat(), rect.top.toFloat(), rect.right.toFloat(), rect.bottom.toFloat(), detectorRotation, requireCenter)
+
+// A timed-out ML task may still be reading. Only its completion listener releases its copy.
+internal class FrameLease(private val dispose: () -> Unit) {
+    private val owners = AtomicInteger(1)
+    fun retain() { owners.incrementAndGet() }
+    fun release() { if (owners.decrementAndGet() == 0) dispose() }
+}
+
+private class OwnedBitmap(val bitmap: Bitmap) {
+    val lease = FrameLease(bitmap::recycle)
+    fun <T> await(task: Task<T>?, timeoutMs: Long): T? {
+        if (task == null) return null
+        lease.retain()
+        task.addOnCompleteListener(Runnable::run) { lease.release() }
+        return runCatching { Tasks.await(task, timeoutMs, TimeUnit.MILLISECONDS) }
+            .onFailure { Log.w("LumiCamera", "Detector did not finish in time", it) }.getOrNull()
+    }
+}
+
+internal fun <T> Future<T>.awaitDetection(timeoutMs: Long): T? = try {
+    get(timeoutMs, TimeUnit.MILLISECONDS)
+} catch (_: TimeoutException) {
+    cancel(true)
+    null
+} catch (_: java.util.concurrent.ExecutionException) {
+    null
+} catch (_: java.util.concurrent.CancellationException) {
+    null
+}
+
+internal data class TapMetering(val seed: Uv, val started: Long, val id: Int? = null) {
+    fun match(now: Long, faces: List<TrackedFace>): TrackedFace? {
+        if (id != null) return faces.singleOrNull { it.id == id }
+        if (now - started !in 0..RotationGuidance.FRESH_NS) return null
+        return faces.filter { seed.x in it.box.left..it.box.right && seed.y in it.box.top..it.box.bottom }
+            .minByOrNull { (it.box.right - it.box.left) * (it.box.bottom - it.box.top) }
+    }
+}
+
+internal data class TrackingSubject(val generation: Long = 0, val tracker: SubjectTracker? = null,
+    val step: ParallaxStepTracker? = null, val target: RememberedComposition? = null)
+
+internal class SubjectTrackingSlot {
+    @Volatile var current = TrackingSubject()
+        private set
+    private var pending: AsyncDetections? = null
+    private var future: Future<*>? = null
+
+    @Synchronized fun replace(tracker: SubjectTracker? = null, step: ParallaxStepTracker? = null,
+        target: RememberedComposition? = null) {
+        current = TrackingSubject(current.generation + 1, tracker, step, target)
+        pending = null
+        future?.cancel(true)
+        future = null
+    }
+    @Synchronized fun schedule(generation: Long, submit: () -> Future<*>) {
+        if (generation == current.generation && future?.isDone != false) future = submit()
+    }
+    @Synchronized fun publish(result: AsyncDetections) {
+        if (result.generation == current.generation) pending = result
+    }
+    @Synchronized fun take(generation: Long): AsyncDetections? {
+        if (generation != current.generation) return null
+        return pending.also { pending = null }
+    }
+}
+
 internal data class SceneFrame(
     val sequence: Long,
     val capturedNs: Long,
@@ -52,7 +159,22 @@ internal data class SceneFrame(
     val stepProgress: StepProgress? = null,
     val backgroundClutter: Double? = null,
     val lumaStats: LumaStats? = null,
-)
+    val detectedObjects: List<DetectedObject> = emptyList(),
+    val subjectGeneration: Long = 0,
+    val sampledFaces: Boolean = false,
+    val meteredFaces: List<FaceBox> = emptyList(),
+    val meteredMemberIds: Set<Int> = emptySet(),
+    val meteringTapNs: Long? = null,
+    val segmentation: RequestSegmentation? = null,
+    val probedOutline: OutlineAttempt? = null,
+    val axes: CaptureAxes = CaptureAxes(),
+    val refinement: TrackingSubject? = null,
+    val refinementShift: TrackedShift? = null,
+) {
+    fun currentRefinement(expected: TrackingSubject?): TrackedShift? =
+        refinementShift?.takeIf { expected != null && refinement === expected && expected.generation == subjectGeneration &&
+            it.matched && it.timeNs == capturedNs }
+}
 
 internal class CompositionAnalyzer(
     context: Context,
@@ -63,14 +185,33 @@ internal class CompositionAnalyzer(
     private val deliver: (SceneFrame) -> Unit,
 ) : ImageAnalysis.Analyzer, AutoCloseable {
     private val segmenter = SubjectSegmenter(context.applicationContext)
+    private val mpObjectDetector = OnDeviceObjectDetector(context.applicationContext)
+    private val mpPoseDetector = OnDevicePoseDetector(context.applicationContext)
+    // Dedicated low-priority background thread for MediaPipe so analysis/tracking frames stay < 35ms (30fps).
+    private val mpExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "lumi-mp-detector").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY - 1
+        }
+    }
+    private val trackingSlot = SubjectTrackingSlot()
     private val detector = runCatching {
         FaceDetection.getClient(
             FaceDetectorOptions.Builder()
                 .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+                .setMinFaceSize(0.06f)
                 .enableTracking()
                 .build()
         )
     }.onFailure { Log.w("LumiCamera", "Face detector initialization failed", it) }.getOrNull()
+    private val portraitVerifier = lazy {
+        runCatching {
+            FaceDetection.getClient(FaceDetectorOptions.Builder()
+                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+                .setMinFaceSize(0.06f)
+                .build())
+        }.getOrNull()
+    }
     private val objectDetector = runCatching {
         ObjectDetection.getClient(
             ObjectDetectorOptions.Builder()
@@ -82,43 +223,56 @@ internal class CompositionAnalyzer(
     private var reportedFailure = false
     val pendingFrame = PendingRecommendationFrame()
 
+    init {
+        // Pre-warm MediaPipe ObjectDetector on background thread at camera bind time so first AI click never stalls.
+        runCatching { mpExecutor.execute { mpObjectDetector.prepare() } }
+    }
+
     @Volatile var watchPerson = false
     @Volatile var proactiveMonitor = false
+    @Volatile var poseCoachActive = false
+    @Volatile var captureQuarterTurns = 0
     @Volatile var filterPreviewEnabled = false
     @Volatile var latestFilterPreview: SubjectPixels? = null
-    @Volatile var tracker: SubjectTracker? = null
-    @Volatile var stepTracker: ParallaxStepTracker? = null
+    val tapMetering = AtomicReference<TapMetering?>(null)
+    val subject get() = trackingSlot.current
+    @Volatile var refinement: TrackingSubject? = null
+    fun replaceSubject(tracker: SubjectTracker? = null, step: ParallaxStepTracker? = null,
+        target: RememberedComposition? = null) {
+        refinement = null
+        trackingSlot.replace(tracker, step, target)
+        tapMetering.set(null)
+    }
+
     @Volatile var expectedZoom = 1f
+    val poseRequests = PoseRequestSlot(SystemClock::elapsedRealtimeNanos)
     private var lastProactiveFaceCheckNs = 0L
+    private val portraitContinuity = PortraitContinuity()
     private var lastFilterPreviewNs = 0L
+    private var lastDetectorReconfirmNs = 0L
 
     fun prepareSelection() = segmenter.prepare()
 
-    fun selectDiagnosed(source: SceneFrame, subject: SelectedSubject, allowBoxFallback: Boolean = false): OutlineAttempt {
+    fun selectDiagnosed(source: SceneFrame, subject: SelectedSubject, allowBoxFallback: Boolean = false, group: Boolean = false): OutlineAttempt {
         val observation = source.observation ?: return OutlineAttempt(null, "NO_OBSERVATION")
         val pixels = source.pixels ?: return OutlineAttempt(null, "NO_PIXELS")
-        return SubjectOutline.diagnose(observation, subject, pixels, segmenter::segment, allowBoxFallback)
+        // A single connected component cannot measure the union of separate people.
+        if (group) return OutlineAttempt(SubjectOutline.instantBox(observation, subject, pixels), "GROUP_MEMBERS")
+        source.probedOutline?.takeIf { it.outline?.bounds == subject.bounds && it.usedSeed == subject.seed }?.let { return it }
+        return SubjectOutline.diagnose(observation, subject, pixels, segmenter::segment, allowBoxFallback,
+            source.segmentation ?: RequestSegmentation())
     }
 
-    private fun rectToFaceBox(bounds: Rect, frame: FrameGeometry): FaceBox? {
-        val size = frame.referenceSize
-        val a = frame.uprightToReference(Point(bounds.left.toFloat(), bounds.top.toFloat()))
-        val b = frame.uprightToReference(Point(bounds.right.toFloat(), bounds.bottom.toFloat()))
-        val box = FaceBox(
-            left = (minOf(a.x, b.x).toDouble() / size.width).coerceIn(0.0, 1.0),
-            top = (minOf(a.y, b.y).toDouble() / size.height).coerceIn(0.0, 1.0),
-            right = (maxOf(a.x, b.x).toDouble() / size.width).coerceIn(0.0, 1.0),
-            bottom = (maxOf(a.y, b.y).toDouble() / size.height).coerceIn(0.0, 1.0),
-        )
-        return box.takeIf { it.right > it.left && it.bottom > it.top }
-    }
-
-    @androidx.annotation.OptIn(ExperimentalGetImage::class)
     override fun analyze(image: ImageProxy) {
+        val analyzeStartNs = SystemClock.elapsedRealtimeNanos()
+        val tracking = subject
+        val refining = refinement?.takeIf { it.generation == tracking.generation }
+        var snapshot: OwnedBitmap? = null
+        fun copyImage(): OwnedBitmap = snapshot ?: OwnedBitmap(image.toBitmap()).also { snapshot = it }
+        var request: RequestToken? = null
         try {
             val ts = image.imageInfo.timestamp
             val captured = optics.captureTimeNs(ts)
-            val request = pendingFrame.forCapture(captured)
             val r = image.cropRect
             val frame = FrameGeometry(
                 Extent(image.width, image.height),
@@ -126,87 +280,75 @@ internal class CompositionAnalyzer(
                 image.imageInfo.rotationDegrees,
                 mirrored,
             )
-            val empty = SceneFrame(ts, captured, frame, null, null, null)
+            val axes = CaptureAxes(captureQuarterTurns)
+            val captureFrame = axes.geometry(frame)
+            val empty = SceneFrame(ts, captured, frame, null, null, null, subjectGeneration = tracking.generation, axes = axes)
             var candidates: List<SubjectCandidate> = emptyList()
             val result = try {
                 val pose = poses.at(captured)
                 val lens = optics.lens(image, frame, expectedZoom)
-                val media = image.image
-                if (media == null || pose == null || lens == null ||
-                    SystemClock.elapsedRealtimeNanos() - captured !in 0..RotationGuidance.FRESH_NS) empty else {
-                    // The single CameraX analysis worker owns the proxy until ML Kit finishes.
-                    val activeTracker = tracker
-                    val runProactiveFace = proactiveMonitor && (captured - lastProactiveFaceCheckNs >= PROACTIVE_FACE_INTERVAL_NS)
+                if (pose == null || lens == null || analyzeStartNs - captured !in 0..RotationGuidance.FRESH_NS) empty else {
+                    val token = pendingFrame.forCapture(captured)?.takeIf {
+                        pendingFrame.claim(it, captured, analyzeStartNs)
+                    }
+                    request = token
+                    if (token != null) copyImage()
+                    val activeTracker = tracking.tracker
+                    val faceInterval = if (poseCoachActive) 150_000_000L else PROACTIVE_FACE_INTERVAL_NS
+                    val runProactiveFace = (poseCoachActive || proactiveMonitor) && captured - lastProactiveFaceCheckNs >= faceInterval
                     if (runProactiveFace) lastProactiveFaceCheckNs = captured
                     val runFilterPreview = filterPreviewEnabled &&
                         (captured - lastFilterPreviewNs >= FILTER_PREVIEW_INTERVAL_NS)
-                    // Extract pixels via duplicated ByteBuffers BEFORE ML Kit touches the MediaImage,
-                    // eliminating concurrent plane-cursor races between SubjectPixels and ML Kit.
+                    // SubjectPixels copies only the shared viewport; ML Kit owns a separate bitmap lease.
                     val pixels = when {
-                        request != null -> SubjectPixels.read(image, frame, targetHeight = 256)
-                        activeTracker != null -> SubjectPixels.read(image, frame, targetHeight = 128)
+                        token != null -> SubjectPixels.readRequest(image, frame)
+                        activeTracker != null || refining?.tracker != null || watchPerson -> SubjectPixels.read(image, frame, targetHeight = 128)
                         runFilterPreview -> SubjectPixels.read(image, frame, targetHeight = 96)
                         else -> null
                     }
-                    // Run ML Kit detectors sequentially on the shared ImageProxy with bounded timeouts
-                    // so plane ByteBuffer positions never race and a hung task cannot deadlock `worker`.
-                    val rawFaces = if (request != null || watchPerson || runProactiveFace) {
-                        rewindPlanes(image)
-                        val faceInput = runCatching { InputImage.fromMediaImage(media, frame.rotation) }
-                            .onFailure { Log.w("LumiCamera", "InputImage creation failed", it) }
-                            .getOrNull()
-                        val detection = faceInput?.let {
-                            runCatching { detector?.process(it) }
-                                .onFailure { t -> Log.w("LumiCamera", "Face detection failed", t) }
-                                .getOrNull()
-                        }
-                        if (detection != null) {
-                            runCatching {
-                                Tasks.await(detection, MLKIT_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
-                            }.onFailure { t ->
-                                Log.w("LumiCamera", "Face detection await failed", t)
-                            }.getOrNull().orEmpty()
-                        } else emptyList()
+                    // Kick off MediaPipe ObjectDetector in parallel on mpExecutor BEFORE ML Kit runs
+                    // (pixels is already an independent IntArray copy, so zero buffer contention!).
+                    val needsDetection = activeTracker?.needsDetection == true || refining?.tracker?.needsDetection == true
+                    val relocate = needsDetection && captured - lastDetectorReconfirmNs >= RELOCATION_INTERVAL_NS
+                    if (relocate) lastDetectorReconfirmNs = captured
+                    val mpFuture = if ((token != null || relocate) && pixels != null) {
+                        runCatching { mpExecutor.submit<List<DetectedObject>> { mpObjectDetector.detect(pixels.rotated(axes)) } }.getOrNull()
+                    } else null
+                    val tap = tapMetering.get()
+                    val objectPick = token?.selection?.picked?.takeUnless { it.person }
+                    val needAnonymousObjects = token != null && (objectPick == null || objectPick.label == "物体")
+                    val sampleFaces = poseRequests.needsFaces() || (token != null && objectPick == null) || refining?.target?.outline?.person == true || watchPerson || runProactiveFace || tap != null
+                    val owned = if (sampleFaces || needAnonymousObjects) copyImage() else null
+                    val detectorRotation = captureFrame.rotation
+                    val input = owned?.let { InputImage.fromBitmap(it.bitmap, detectorRotation) }
+                    val faceResult = if (sampleFaces && input != null) {
+                        owned.await(runCatching { detector?.process(input) }.getOrNull(),
+                            token?.waitMs(SystemClock.elapsedRealtimeNanos(), 900L) ?: 900L)
+                    } else null
+                    val rawFaces = faceResult.orEmpty()
+                    val rawObjects = if (needAnonymousObjects && input != null) {
+                        owned.await(runCatching { objectDetector?.process(input) }.getOrNull(),
+                            token.waitMs(SystemClock.elapsedRealtimeNanos(), 900L)).orEmpty()
                     } else emptyList()
-
-                    val rawObjects = if (request != null) {
-                        rewindPlanes(image)
-                        val objInput = runCatching { InputImage.fromMediaImage(media, frame.rotation) }
-                            .onFailure { Log.w("LumiCamera", "InputImage creation failed for objects", it) }
-                            .getOrNull()
-                        val objectDetection = objInput?.let {
-                            runCatching { objectDetector?.process(it) }
-                                .onFailure { t -> Log.w("LumiCamera", "Object detection failed", t) }
-                                .getOrNull()
-                        }
-                        if (objectDetection != null) {
-                            runCatching {
-                                Tasks.await(objectDetection, MLKIT_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
-                            }.onFailure { t ->
-                                Log.w("LumiCamera", "Object detection await failed", t)
-                            }.getOrNull().orEmpty()
-                        } else emptyList()
-                    } else emptyList()
-
-                    rewindPlanes(image)
                     if (runFilterPreview && pixels != null) {
                         lastFilterPreviewNs = captured
                         latestFilterPreview = pixels
                     }
-                    val faceEntries = rawFaces.mapNotNull { f ->
-                        rectToFaceBox(f.boundingBox, frame)?.let { b -> f.trackingId to b }
+                    val captureFaces = rawFaces.mapNotNull { f ->
+                        captureFrame.visibleBox(f.boundingBox, detectorRotation, requireCenter = true)?.let { b -> TrackedFace(f.trackingId, b, f.headEulerAngleY, f.headEulerAngleX) }
                     }
-                    val faceBoxes = faceEntries.map { it.second }
+                    val established = if (sampleFaces) portraitContinuity.observe(captureFrame, captured, captureFaces)
+                        else emptySet()
+                    val trackedFaces = captureFaces.map { it.copy(box = axes.inverse.box(it.box)) }
+                    val faceBoxes = trackedFaces.map { it.box }
                     val primaryBox = when {
                         faceBoxes.size == 1 -> faceBoxes.first()
                         faceBoxes.size >= 2 -> SubjectCandidates.unionOf(faceBoxes)
                         else -> null
                     }
-                    val lumaStats = sampleLumaStats(image, frame, primaryBox)
-                    val meanLuma = lumaStats?.meanLuma
                     val detected = when {
-                        faceEntries.size == 1 -> {
-                            val (id, b) = faceEntries.first()
+                        trackedFaces.size == 1 -> {
+                            val (id, b) = trackedFaces.first()
                             val center = Uv((b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0)
                             if (id != null && center.x in 0.0..1.0 && center.y in 0.0..1.0) {
                                 SubjectPosition(id, center, b.right - b.left)
@@ -215,20 +357,135 @@ internal class CompositionAnalyzer(
                         faceBoxes.size >= 2 && primaryBox != null -> {
                             val center = Uv((primaryBox.left + primaryBox.right) / 2.0, (primaryBox.top + primaryBox.bottom) / 2.0)
                             if (center.x in 0.0..1.0 && center.y in 0.0..1.0) {
-                                SubjectPosition(0, center, primaryBox.right - primaryBox.left)
+                                SubjectPosition(RememberedComposition.GROUP_FACE_ID, center, primaryBox.right - primaryBox.left)
                             } else null
                         }
                         else -> null
                     }
-                    if (request != null) {
-                        val objectBoxes = rawObjects.mapNotNull { obj -> rectToFaceBox(obj.boundingBox, frame) }
-                        candidates = SubjectCandidates.build(faceBoxes, objectBoxes, request.tapUv)
+                    val pending = trackingSlot.take(tracking.generation)?.takeIf {
+                        token == null && it.appliesTo(captured, pose, lens, tracking.generation)
                     }
+                    val mpObjects = if (token != null) {
+                        mpFuture?.awaitDetection(token.waitMs(SystemClock.elapsedRealtimeNanos(), MP_REQUEST_TIMEOUT_MS)).orEmpty()
+                    } else if (relocate) {
+                        // A detection-only track needs a dated box. Bound the wait to the current frame budget.
+                        mpFuture?.awaitDetection(RELOCATION_WAIT_MS).orEmpty().map { it.copy(box = axes.inverse.box(it.box)) }
+                    } else {
+                        // During tracking, NEVER block the CameraX analysis thread with MediaPipe!
+                        // Dispatch asynchronously every 600ms and consume fresh results (< 350ms old).
+                        if (!needsDetection && activeTracker != null && pixels != null &&
+                            captured - lastDetectorReconfirmNs >= DETECTOR_RECONFIRM_INTERVAL_NS) {
+                            trackingSlot.schedule(tracking.generation) {
+                                lastDetectorReconfirmNs = captured
+                                mpExecutor.submit {
+                                    val dets = mpObjectDetector.detect(pixels.rotated(axes)).map { it.copy(box = axes.inverse.box(it.box)) }
+                                    trackingSlot.publish(AsyncDetections(captured, pose, lens, dets, tracking.generation))
+                                }
+                            }
+                        }
+                        pending?.items.orEmpty()
+                    }
+
                     val observation = Observation(captured, pose, lens, detected)
-                    val shift = if (activeTracker != null && pixels != null) activeTracker.track(observation, pixels) else null
-                    val activeStep = stepTracker
+                    val budget = token?.segmentation
+                    var probedOutline: OutlineAttempt? = null
+                    if (token != null && pixels != null && budget != null) {
+                        val objectBoxes = rawObjects.mapNotNull { obj -> captureFrame.visibleBox(obj.boundingBox, detectorRotation) }
+                        val people = mpObjects.filter { it.isPerson }
+                        val bodies = people.map { it.box }
+                        val tapPoint = token.tapUv?.let(axes::point)
+                        val roiBody = when {
+                            token.selection != null && bodies.size > 1 -> {
+                                val choices = SubjectCandidates.build(captureFaces.map { it.box }, objectBoxes, detectedObjects = mpObjects,
+                                    trackedFaces = captureFaces).map(axes.inverse::candidate)
+                                val picked = token.selection.resolve(empty.copy(observation = observation, trackedFaces = trackedFaces), choices)
+                                picked?.takeIf { it.person && !it.isGroup && it.detectedBody }?.box?.let(axes::box)
+                            }
+                            tapPoint != null -> bodies.singleOrNull { tapPoint.x in it.left..it.right && tapPoint.y in it.top..it.bottom }
+                            bodies.size == 1 -> bodies.single()
+                            else -> null
+                        }
+                        val poseBounds = if (objectPick == null && (people.isNotEmpty() || faceBoxes.isNotEmpty()) &&
+                            SystemClock.elapsedRealtimeNanos() < token.deadlineNs) {
+                            val region = roiBody?.let { PoseRegion.around(captureFrame, it) }?.takeIf { it.frame.crop != frame.crop }
+                            val poseInput = region?.let { SubjectPixels.readRequest(image, it.frame) } ?: pixels.rotated(axes)
+                            val future = mpExecutor.submit<PoseBounds?> { mpPoseDetector.estimateBodyBox(poseInput) }
+                            val local = future.awaitDetection(token.waitMs(SystemClock.elapsedRealtimeNanos(), MP_REQUEST_TIMEOUT_MS))
+                            if (region == null || local == null) local else {
+                                val roi = region.bounds
+                                local.copy(box = region.toViewport(local.box), legs = local.legs.copy(
+                                    footMargin = 1 - roi.bottom + local.legs.footMargin * (roi.bottom - roi.top)))
+                            }
+                        } else null
+                        var measured: ForegroundMask? = null
+                        candidates = SubjectCandidates.build(captureFaces.map { it.box }, objectBoxes, tapPoint, mpObjects,
+                            poseBounds?.box, poseBounds?.legs, captureFaces, forReconfirmation = token.selection != null,
+                            establishedIds = established) { point ->
+                            if (SystemClock.elapsedRealtimeNanos() >= token.deadlineNs) null
+                            else budget.run(pixels, axes.inverse.point(point), segmenter::segment).also { measured = it }?.rotated(axes, point)
+                        }
+                        if (token.selection == null && tapPoint == null && input != null) {
+                            candidates = SubjectCandidates.verifyPortraitGroup(candidates) {
+                                val wait = token.waitMs(SystemClock.elapsedRealtimeNanos(), 160L)
+                                if (wait == 0L) return@verifyPortraitGroup null
+                                owned.await(runCatching { portraitVerifier.value?.process(input) }.getOrNull(), wait)
+                                    ?.mapNotNull { captureFrame.visibleBox(it.boundingBox, detectorRotation, requireCenter = true) }
+                            }
+                        }
+                        candidates = candidates.map(axes.inverse::candidate)
+                        val first = candidates.firstOrNull()
+                        if (measured != null && first != null && first.box == measured?.bounds && !first.syntheticTap) {
+                            probedOutline = SubjectOutline.diagnose(observation, first.toSelectedSubject(), pixels,
+                                segmenter::segment, budget = budget, measured = measured)
+                        }
+                    }
+                    val target = tracking.target
+                    val picked = token?.selection?.let { selection ->
+                        selection.resolve(empty.copy(observation = observation, trackedFaces = trackedFaces), candidates, SystemClock.elapsedRealtimeNanos())
+                    } ?: candidates.firstOrNull { it.userPicked }
+                    if (token?.selection != null) {
+                        val visible = candidates.take(SubjectCandidates.MAX_CANDIDATES)
+                        val resolved = if (picked != null && picked !in visible) visible.dropLast(1) + picked else visible
+                        candidates = resolved.mapIndexed { index, c ->
+                            c.copy(id = index + 1, userPicked = c === picked)
+                        }
+                    }
+                    val tapFace = tap?.match(captured, trackedFaces)
+                    if (tap != null && tap.id == null && captured >= tap.started) {
+                        tapMetering.compareAndSet(tap, tapFace?.id?.let { tap.copy(id = it) })
+                    }
+                    fun memberFaces(candidate: SubjectCandidate): List<TrackedFace> {
+                        val people = if (candidate.isGroup) candidate.members else listOf(candidate)
+                        return people.mapNotNull { person -> person.associatedFace?.let { TrackedFace(person.associatedTrackingId, it) } }
+                    }
+                    val meteredMembers = when {
+                        picked != null -> memberFaces(picked)
+                        target != null -> target.meteringMembers(observation, trackedFaces)
+                        tap != null -> listOfNotNull(tapFace)
+                        token != null && candidates.isNotEmpty() -> memberFaces(candidates.first())
+                        else -> trackedFaces
+                    }
+                    val metered = meteredMembers.map { it.box }
+                    val lumaStats = sampleLumaStats(image, captureFrame, metered.map(axes::box))
+                    val meanLuma = lumaStats?.meanLuma
+                    val trackingDetections = if (token == null) mpObjects else mpObjects.map { it.copy(box = axes.inverse.box(it.box)) }
+                    fun measure(tracker: SubjectTracker?): TrackedShift? {
+                        if (tracker == null || pixels == null) return null
+                        val estimate = tracker.track(observation, pixels)
+                        if (trackingDetections.isEmpty() && !(tracker.needsDetection && (relocate || token != null))) return estimate
+                        val detectedNs = if (relocate || token != null) captured else pending?.capturedNs ?: captured
+                        return tracker.reconfirmWithDetections(observation, trackingDetections, estimate, detectedNs)
+                    }
+                    val shift = measure(activeTracker)
+                    val refinementShift = refining?.let {
+                        val targetFace = it.target?.takeIf { plan -> plan.outline?.person == true &&
+                            plan.backgroundSource.subject?.id != RememberedComposition.BODY_OUTLINE_ID }
+                        if (targetFace != null) targetFace.directFaceShift(observation, trackedFaces, null) else measure(it.tracker)
+                    }
+                    val activeStep = tracking.step
                     val stepProgress = if (activeStep != null) activeStep.update(observation, pixels, shift) else null
-                    val clutter = if (pixels != null) PhotoQualityEvaluator.estimateBackgroundClutter(pixels, primaryBox) else null
+                    val subjectBounds = picked?.box ?: target?.liveSubjectBounds(pose, lens, shift) ?: candidates.firstOrNull()?.box ?: primaryBox
+                    val clutter = PhotoQualityEvaluator.estimateBackgroundClutter(pixels, subjectBounds)
                     SceneFrame(
                         sequence = ts,
                         capturedNs = captured,
@@ -236,14 +493,28 @@ internal class CompositionAnalyzer(
                         observation = observation,
                         box = primaryBox,
                         background = null,
-                        pixels = if (request != null || watchPerson || activeTracker != null) pixels else null,
+                        pixels = if (token != null || watchPerson || activeTracker != null) pixels else null,
+                        follower = activeTracker?.outline,
+                        refinement = refining, refinementShift = refinementShift,
                         shift = shift,
                         faces = faceBoxes,
                         meanLuma = meanLuma,
-                        trackedFaces = faceEntries.map { (id, b) -> TrackedFace(id, b) },
+                        trackedFaces = trackedFaces,
+                        meteredFaces = metered,
+                        meteredMemberIds = meteredMembers.mapNotNull { it.id }.toSet(),
+                        meteringTapNs = tap?.started,
                         stepProgress = stepProgress,
                         backgroundClutter = clutter,
                         lumaStats = lumaStats,
+                        detectedObjects = if (token != null) mpObjects.map { it.copy(box = axes.inverse.box(it.box)) } +
+                            rawObjects.mapNotNull { frame.visibleBox(it.boundingBox, detectorRotation)?.let { box ->
+                                DetectedObject(box, "object", "物体", false, .50f)
+                            } } else mpObjects,
+                        axes = axes,
+                        subjectGeneration = tracking.generation,
+                        sampledFaces = faceResult != null,
+                        segmentation = budget,
+                        probedOutline = probedOutline,
                     )
                 }
             } catch (t: Throwable) {
@@ -252,22 +523,33 @@ internal class CompositionAnalyzer(
                 empty
             }
             deliver(result)
-            if (request != null && result.pixels != null) {
+            poseRequests.offerFrame(captured) { poseRequest ->
+                val trackedBox = if (poseRequest.selection.trackedGeneration == result.subjectGeneration) {
+                    result.meteredFaces.singleOrNull() ?: result.observation?.let { obs ->
+                        result.shift?.takeIf { it.matched && it.timeNs == captured }?.let {
+                            tracking.target?.liveSubjectBounds(obs.pose, obs.lens, it)
+                        }
+                    }
+                } else null
+                val markers = poseRequest.selection.markers(result.trackedFaces, result.subjectGeneration, trackedBox)
+                    ?: return@offerFrame null
                 rewindPlanes(image)
-                val bitmap = try {
-                    image.toBitmap()
-                } catch (t: Throwable) {
-                    Log.w("LumiCamera", "Recommendation bitmap conversion failed", t)
-                    return
-                }
-                if (pendingFrame.claim(request, captured, SystemClock.elapsedRealtimeNanos())) {
-                    modelFrameReady(request, RecommendationFrame(result, bitmap, candidates, request.tapUv))
-                } else if (!bitmap.isRecycled) {
-                    bitmap.recycle()
-                }
+                RecommendationFrame(result, image.toBitmap(), markers).use { it.jpeg() }
+            }
+            val token = request
+            val owned = snapshot
+            if (token != null && owned != null && result.pixels != null) {
+                owned.lease.retain()
+                val tap = candidates.firstOrNull { it.userPicked }?.seed ?: token.tapUv
+                modelFrameReady(token, RecommendationFrame(result, owned.bitmap, candidates, tap, owned.lease::release))
+            } else if (token != null) {
+                pendingFrame.retry(token)
             }
         } finally {
+            snapshot?.lease?.release()
             image.close()
+            val elapsedMs = (SystemClock.elapsedRealtimeNanos() - analyzeStartNs) / 1_000_000L
+            LumiTelemetry.recordAnalysisFrameLatency(elapsedMs)
         }
     }
 
@@ -277,28 +559,11 @@ internal class CompositionAnalyzer(
         }
     }
 
-    private fun sampleLumaStats(image: ImageProxy, frame: FrameGeometry, subjectBox: FaceBox?): LumaStats? {
+    private fun sampleLumaStats(image: ImageProxy, frame: FrameGeometry, faces: List<FaceBox>): LumaStats? {
         val yPlane = image.planes.firstOrNull() ?: return null
         val buf = yPlane.buffer.duplicate().apply { rewind() }
         val start = 0
         val ref = frame.referenceSize
-        val centerBox = subjectBox ?: FaceBox(0.32, 0.28, 0.68, 0.72)
-        var sum = 0
-        var count = 0
-        var highlights = 0
-        var shadows = 0
-        var subjSum = 0
-        var subjCount = 0
-        var bgSum = 0
-        var bgCount = 0
-        var leftSum = 0; var leftCount = 0
-        var rightSum = 0; var rightCount = 0
-        var topSum = 0; var topCount = 0
-        var bottomSum = 0; var bottomCount = 0
-        var brightWeightSum = 0.0
-        var brightX = 0.0
-        var brightY = 0.0
-
         fun readY(nx: Double, ny: Double): Int? {
             val px = (nx.coerceIn(0.01, 0.99) * ref.width).toFloat()
             val py = (ny.coerceIn(0.01, 0.99) * ref.height).toFloat()
@@ -309,94 +574,114 @@ internal class CompositionAnalyzer(
             return if (idx in 0 until buf.limit()) buf.get(idx).toInt() and 0xFF else null
         }
 
-        for (row in 1..6) {
-            val ny = row / 7.0
-            for (col in 1..6) {
-                val nx = col / 7.0
-                val y = readY(nx, ny) ?: continue
-                sum += y
-                count++
-                if (y >= 242) highlights++
-                if (y <= 24) shadows++
-                if (col <= 2) { leftSum += y; leftCount++ }
-                if (col >= 5) { rightSum += y; rightCount++ }
-                if (row <= 2) { topSum += y; topCount++ }
-                if (row >= 5) { bottomSum += y; bottomCount++ }
-                if (y >= 175) {
-                    val w = (y - 165).toDouble()
-                    brightWeightSum += w
-                    brightX += nx * w
-                    brightY += ny * w
-                }
-                if (nx in centerBox.left..centerBox.right && ny in centerBox.top..centerBox.bottom) {
-                    subjSum += y
-                    subjCount++
-                } else {
-                    bgSum += y
-                    bgCount++
-                }
-            }
-        }
-        if (count == 0) return null
-        val meanLuma = sum / count
-        val diff = if (subjCount >= 2 && bgCount >= 4) (subjSum / subjCount) - (bgSum / bgCount) else null
-        val highlightSpot = if (brightWeightSum > 0.0) {
-            com.lumi.camera.guidance.Uv(
-                (brightX / brightWeightSum).coerceIn(0.08, 0.92),
-                (brightY / brightWeightSum).coerceIn(0.08, 0.92),
-            )
-        } else null
-
-        var sLeft: Int? = null
-        var sRight: Int? = null
-        var sTop: Int? = null
-        var sBottom: Int? = null
-        if (subjectBox != null) {
-            val cx = (subjectBox.left + subjectBox.right) * 0.5
-            val cy = (subjectBox.top + subjectBox.bottom) * 0.5
-            val sw = (subjectBox.right - subjectBox.left).coerceAtLeast(0.04)
-            val sh = (subjectBox.bottom - subjectBox.top).coerceAtLeast(0.04)
-            sLeft = readY(cx - sw * 0.26, cy)
-            sRight = readY(cx + sw * 0.26, cy)
-            sTop = readY(cx, cy - sh * 0.26)
-            sBottom = readY(cx, cy + sh * 0.26)
-        }
-
-        val lightGuidance = LightFinder.analyze(
-            LightSample(
-                meanLuma = meanLuma,
-                leftMean = if (leftCount > 0) leftSum / leftCount else meanLuma,
-                rightMean = if (rightCount > 0) rightSum / rightCount else meanLuma,
-                topMean = if (topCount > 0) topSum / topCount else meanLuma,
-                bottomMean = if (bottomCount > 0) bottomSum / bottomCount else meanLuma,
-                subjectVsBgDiff = diff,
-                subjectLeftMean = sLeft,
-                subjectRightMean = sRight,
-                subjectTopMean = sTop,
-                subjectBottomMean = sBottom,
-                highlightSpot = highlightSpot,
-                hasFace = subjectBox != null,
-            ),
-        )
-        return LumaStats(
-            meanLuma = meanLuma,
-            highlightClipPct = highlights * 100 / count,
-            shadowClipPct = shadows * 100 / count,
-            subjectVsBgDiff = diff,
-            lightGuidance = lightGuidance,
-        )
+        return viewportLumaStats(faces, YuvRange.of(image), ::readY)
     }
 
     override fun close() {
+        poseRequests.close()
         pendingFrame.await(null)
+        trackingSlot.replace()
+        runCatching { mpExecutor.shutdownNow() }
         runCatching { detector?.close() }
+        if (portraitVerifier.isInitialized()) runCatching { portraitVerifier.value?.close() }
         runCatching { objectDetector?.close() }
+        runCatching { mpObjectDetector.close() }
+        runCatching { mpPoseDetector.close() }
         runCatching { segmenter.close() }
     }
 
     companion object {
         private const val PROACTIVE_FACE_INTERVAL_NS = 350_000_000L
         private const val FILTER_PREVIEW_INTERVAL_NS = 360_000_000L
-        private const val MLKIT_TIMEOUT_MS = 2_500L
+        internal const val RELOCATION_INTERVAL_NS = 180_000_000L
+        private const val RELOCATION_WAIT_MS = 150L
+        private const val DETECTOR_RECONFIRM_INTERVAL_NS = 600_000_000L
+        private const val MP_REQUEST_TIMEOUT_MS = 450L
     }
+}
+
+internal fun viewportLumaStats(faces: List<FaceBox>, range: YuvRange, rawY: (Double, Double) -> Int?): LumaStats? {
+    val readY: (Double, Double) -> Int? = { x, y -> rawY(x, y)?.let(range::luma) }
+    val subjectBox = faces.singleOrNull()
+    var sum = 0
+    var count = 0
+    var highlights = 0
+    var shadows = 0
+    var leftSum = 0; var leftCount = 0
+    var rightSum = 0; var rightCount = 0
+    var topSum = 0; var topCount = 0
+    var bottomSum = 0; var bottomCount = 0
+    var brightWeightSum = 0.0
+    var brightX = 0.0
+    var brightY = 0.0
+    for (row in 1..6) {
+        val ny = row / 7.0
+        for (col in 1..6) {
+            val nx = col / 7.0
+            val y = readY(nx, ny) ?: continue
+            sum += y
+            count++
+            if (y >= 242) highlights++
+            if (y <= 24) shadows++
+            if (col <= 2) { leftSum += y; leftCount++ }
+            if (col >= 5) { rightSum += y; rightCount++ }
+            if (row <= 2) { topSum += y; topCount++ }
+            if (row >= 5) { bottomSum += y; bottomCount++ }
+            if (y >= 175) {
+                val w = (y - 165).toDouble()
+                brightWeightSum += w
+                brightX += nx * w
+                brightY += ny * w
+            }
+        }
+    }
+    if (count == 0) return null
+    val meanLuma = sum / count
+    val diff = faces.mapNotNull { faceContrast(it, readY) }.takeIf { it.isNotEmpty() }?.average()?.toInt()
+    val highlightSpot = if (brightWeightSum > 0.0) {
+        com.lumi.camera.guidance.Uv(
+            (brightX / brightWeightSum).coerceIn(0.08, 0.92),
+            (brightY / brightWeightSum).coerceIn(0.08, 0.92),
+        )
+    } else null
+
+    var sLeft: Int? = null
+    var sRight: Int? = null
+    var sTop: Int? = null
+    var sBottom: Int? = null
+    if (subjectBox != null) {
+        val cx = (subjectBox.left + subjectBox.right) * 0.5
+        val cy = (subjectBox.top + subjectBox.bottom) * 0.5
+        val cheeks = cheekMedians(subjectBox, readY)
+        val sh = (subjectBox.bottom - subjectBox.top).coerceAtLeast(0.04)
+        sLeft = cheeks.first
+        sRight = cheeks.second
+        sTop = readY(cx, cy - sh * 0.26)
+        sBottom = readY(cx, cy + sh * 0.26)
+    }
+
+    val lightGuidance = LightFinder.analyze(
+        LightSample(
+            meanLuma = meanLuma,
+            leftMean = if (leftCount > 0) leftSum / leftCount else meanLuma,
+            rightMean = if (rightCount > 0) rightSum / rightCount else meanLuma,
+            topMean = if (topCount > 0) topSum / topCount else meanLuma,
+            bottomMean = if (bottomCount > 0) bottomSum / bottomCount else meanLuma,
+            subjectVsBgDiff = diff,
+            subjectLeftMean = sLeft,
+            subjectRightMean = sRight,
+            subjectTopMean = sTop,
+            subjectBottomMean = sBottom,
+            highlightSpot = highlightSpot,
+            hasFace = faces.isNotEmpty(),
+        ),
+    )
+    return LumaStats(
+        meanLuma = meanLuma,
+        highlightClipPct = highlights * 100 / count,
+        shadowClipPct = shadows * 100 / count,
+        subjectVsBgDiff = diff,
+        lightGuidance = lightGuidance,
+        headLine = headLineFor(faces, readY),
+    )
 }

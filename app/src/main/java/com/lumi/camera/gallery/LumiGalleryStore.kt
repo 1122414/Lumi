@@ -4,10 +4,13 @@ import android.content.ContentUris
 import android.content.Context
 import android.media.ExifInterface
 import android.net.Uri
+import android.os.Environment
+import java.io.File
 import android.os.Build
 import android.provider.MediaStore
 import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.PriorityQueue
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -15,13 +18,13 @@ internal data class GalleryPhotoItem(
     val id: Long,
     val uri: Uri,
     val displayName: String,
-    val dateAddedSec: Long,
+    val captureTimeMs: Long,
     val width: Int,
     val height: Int,
 ) {
     fun formattedDate(): String {
-        if (dateAddedSec <= 0L) return ""
-        return SimpleDateFormat("MM/dd HH:mm", Locale.getDefault()).format(Date(dateAddedSec * 1000L))
+        if (captureTimeMs <= 0L) return ""
+        return SimpleDateFormat("MM/dd HH:mm", Locale.getDefault()).format(Date(captureTimeMs))
     }
 }
 
@@ -42,14 +45,30 @@ internal data class PhotoExifInfo(
 }
 
 internal object LumiGalleryStore {
-    private const val MAX_ITEMS = 120
+    const val MAX_ITEMS = 120
 
-    fun loadPhotos(context: Context): List<GalleryPhotoItem> {
+    internal fun directorySelection(relative: Boolean, pictures: String): Pair<String, Array<String>> =
+        if (relative) {
+            "${MediaStore.Images.Media.RELATIVE_PATH} IN (?, ?)" to arrayOf("Pictures/Lumi", "Pictures/Lumi/")
+        } else {
+            // DATA is absolute. GLOB is case sensitive, and the second pattern excludes descendants.
+            val dir = "$pictures/Lumi/"
+            @Suppress("DEPRECATION")
+            "${MediaStore.Images.Media.DATA} GLOB ? AND ${MediaStore.Images.Media.DATA} NOT GLOB ?" to
+                arrayOf("$dir*", "$dir*/*")
+        }
+
+    @Suppress("DEPRECATION")
+    private fun selection() = directorySelection(Build.VERSION.SDK_INT >= 29,
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES).absolutePath)
+
+    fun loadPhotos(context: Context): List<GalleryPhotoItem>? {
         val resolver = context.contentResolver
         val projection = buildList {
             add(MediaStore.Images.Media._ID)
             add(MediaStore.Images.Media.DISPLAY_NAME)
             add(MediaStore.Images.Media.DATE_ADDED)
+            add(MediaStore.Images.Media.DATE_TAKEN)
             add(MediaStore.Images.Media.WIDTH)
             add(MediaStore.Images.Media.HEIGHT)
             if (Build.VERSION.SDK_INT >= 29) {
@@ -60,42 +79,41 @@ internal object LumiGalleryStore {
             }
         }.toTypedArray()
 
-        val (selection, selectionArgs) = if (Build.VERSION.SDK_INT >= 29) {
-            "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?" to arrayOf("%Pictures/Lumi%")
-        } else {
-            @Suppress("DEPRECATION")
-            "(${MediaStore.Images.Media.DATA} LIKE ? OR ${MediaStore.Images.Media.DISPLAY_NAME} LIKE ?)" to
-                arrayOf("%Pictures/Lumi%", "Lumi_%")
-        }
-        val sortOrder = "${MediaStore.Images.Media.DATE_ADDED} DESC, ${MediaStore.Images.Media._ID} DESC"
-
-        val items = mutableListOf<GalleryPhotoItem>()
-        runCatching {
+        val order = compareBy<GalleryPhotoItem> { it.captureTimeMs }.thenBy { it.id }
+        val items = PriorityQueue(MAX_ITEMS + 1, order)
+        return runCatching {
+            val (selection, selectionArgs) = selection()
             resolver.query(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                 projection,
-                selection,
+                if (Build.VERSION.SDK_INT >= 29) "($selection) AND ${MediaStore.Images.Media.IS_PENDING}=0" else selection,
                 selectionArgs,
-                sortOrder,
+                null,
             )?.use { cursor ->
                 val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
                 val nameCol = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
                 val dateCol = cursor.getColumnIndex(MediaStore.Images.Media.DATE_ADDED)
+                val takenCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
                 val wCol = cursor.getColumnIndex(MediaStore.Images.Media.WIDTH)
                 val hCol = cursor.getColumnIndex(MediaStore.Images.Media.HEIGHT)
-                while (cursor.moveToNext() && items.size < MAX_ITEMS) {
+                while (cursor.moveToNext()) {
                     val id = cursor.getLong(idCol)
                     val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
                     val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else "Lumi.jpg"
                     val dateSec = if (dateCol >= 0) cursor.getLong(dateCol) else 0L
                     val w = if (wCol >= 0) cursor.getInt(wCol) else 0
                     val h = if (hCol >= 0) cursor.getInt(hCol) else 0
-                    items += GalleryPhotoItem(id, uri, name, dateSec, w, h)
+                    val takenMs = captureTime(cursor.getLong(takenCol), dateSec)
+                    items += GalleryPhotoItem(id, uri, name, takenMs, w, h)
+                    if (items.size > MAX_ITEMS) items.remove()
                 }
-            }
-        }
-        return items
+            } ?: return null
+            items.sortedWith(order.reversed())
+        }.getOrNull()
     }
+
+    internal fun captureTime(takenMs: Long, addedSec: Long) =
+        takenMs.takeIf { it > 0 } ?: addedSec * 1000L
 
     fun readExif(context: Context, item: GalleryPhotoItem): PhotoExifInfo {
         val raw = runCatching {
@@ -163,6 +181,14 @@ internal object LumiGalleryStore {
     }
 
     fun deletePhoto(context: Context, uri: Uri): Boolean = runCatching {
-        context.contentResolver.delete(uri, null, null) > 0
+        val (where, args) = selection()
+        context.contentResolver.delete(uri, where, args) == 1
     }.getOrDefault(false)
+}
+
+// Main-thread owned. Starting a deletion also invalidates earlier snapshots.
+internal class GalleryQueries {
+    private var generation = 0L
+    fun begin(): Long = ++generation
+    fun isLatest(token: Long) = token == generation
 }

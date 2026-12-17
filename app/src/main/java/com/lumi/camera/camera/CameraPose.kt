@@ -51,11 +51,15 @@ internal class CameraPose(context: Context, private val displayRotation: Int) : 
     }
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
+    fun effectiveRollDeg(sample: Pose?, captureRotation: Int): Double? =
+        sample?.effectiveRollDeg(captureRotation, displayRotation)
+
     @Synchronized fun at(timeNs: Long): Pose? = samples.minByOrNull { abs(it.first - timeNs) }
         ?.takeIf { abs(it.first - timeNs) <= 60_000_000L }?.second
 
-    @Synchronized fun latestAt(nowNs: Long): Pose? =
-        samples.lastOrNull()?.takeIf { nowNs - it.first in 0..60_000_000L }?.second
+    @Synchronized fun latestSample(nowNs: Long): Pair<Long, Pose>? =
+        samples.lastOrNull()?.takeIf { nowNs - it.first in 0..60_000_000L }
+    fun latestAt(nowNs: Long): Pose? = latestSample(nowNs)?.second
 }
 
 internal class AmbientLightSensor(context: Context) : SensorEventListener {
@@ -126,6 +130,9 @@ internal class CameraOptics(info: CameraInfo, private val readings: FocalReading
             apertures = apertures,
             supportsManualSensor = manualSensor,
             supportsManualWb = manualWb,
+            logicalMultiCamera = Build.VERSION.SDK_INT >= 28 && caps?.contains(C.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) == true,
+            maxAfRegions = meta?.getCameraCharacteristic(C.CONTROL_MAX_REGIONS_AF) ?: 0,
+            maxAeRegions = meta?.getCameraCharacteristic(C.CONTROL_MAX_REGIONS_AE) ?: 0,
         )
     }
 
@@ -173,7 +180,18 @@ internal class FocalReadings : CameraCaptureSession.CaptureCallback() {
     @Volatile private var latestExposure = ExposureBaseline()
     @Volatile private var lastAutoExposure = ExposureBaseline()
 
+    // One FocalReadings instance per binding. Logical cameras may switch physical lenses in-place.
+    private var lensKey: Pair<String?, Float?>? = null
+    data class MeteredWhiteBalance(val lensGeneration: Long = 0, val physicalId: String? = null,
+        val calibration: LensWhiteBalance? = null) {
+        fun forCamera(caps: CameraCapabilities) = calibration?.takeIf { !caps.logicalMultiCamera || physicalId != null }
+    }
+    @Volatile var meteredWhiteBalance = MeteredWhiteBalance()
+        private set
+
     @Synchronized fun reset() {
+        lensKey = null
+        meteredWhiteBalance = MeteredWhiteBalance(meteredWhiteBalance.lensGeneration + 1)
         values.clear()
         unitFocal = null
         latestExposure = ExposureBaseline()
@@ -189,6 +207,27 @@ internal class FocalReadings : CameraCaptureSession.CaptureCallback() {
         val ratio = if (Build.VERSION.SDK_INT >= 30) result.get(CaptureResult.CONTROL_ZOOM_RATIO) else null
         values[time] = Reading(result.get(CaptureResult.LENS_FOCAL_LENGTH), ratio, result.get(CaptureResult.SCALER_CROP_REGION))
         if (values.size > 32) values.remove(values.keys.first())
+        val physicalId = if (Build.VERSION.SDK_INT >= 29) result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) else null
+        val key = physicalId to result.get(CaptureResult.LENS_FOCAL_LENGTH)
+        if (lensKey != key) {
+            lensKey = key
+            meteredWhiteBalance = MeteredWhiteBalance(meteredWhiteBalance.lensGeneration + 1, physicalId)
+            lastAutoExposure = ExposureBaseline()
+        }
+        val awbState = result.get(CaptureResult.CONTROL_AWB_STATE)
+        if (result.get(CaptureResult.CONTROL_AWB_MODE) == CaptureResult.CONTROL_AWB_MODE_AUTO &&
+            (awbState == CaptureResult.CONTROL_AWB_STATE_CONVERGED || awbState == CaptureResult.CONTROL_AWB_STATE_LOCKED)) {
+            val gains = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
+            val matrix = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+            if (gains != null && matrix != null) {
+                val elements = IntArray(18)
+                matrix.copyElements(elements, 0)
+                val measured = LensWhiteBalance(gains.red, gains.greenEven, gains.greenOdd, gains.blue, elements.toList())
+                if (measured != meteredWhiteBalance.calibration) {
+                    meteredWhiteBalance = meteredWhiteBalance.copy(calibration = measured.takeIf { it.isReliable() })
+                }
+            }
+        }
         val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
         val shutterNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
         val aperture = result.get(CaptureResult.LENS_APERTURE)
@@ -196,7 +235,7 @@ internal class FocalReadings : CameraCaptureSession.CaptureCallback() {
         val current = ExposureBaseline(iso, shutterNs, aperture, evIndex)
         latestExposure = current
         val aeMode = result.get(CaptureResult.CONTROL_AE_MODE)
-        if (aeMode != CaptureResult.CONTROL_AE_MODE_OFF && iso != null && shutterNs != null) {
+        if (aeMode != null && aeMode != CaptureResult.CONTROL_AE_MODE_OFF && iso != null && shutterNs != null) {
             lastAutoExposure = current
         }
     }

@@ -12,8 +12,10 @@ internal object FilterShader {
         attribute vec4 aTexCoord;
         uniform mat4 uTexMatrix;
         varying vec2 vTexCoord;
+        varying vec2 vFrameCoord;
         void main() {
             gl_Position = aPosition;
+            vFrameCoord = aTexCoord.xy;
             vTexCoord = (uTexMatrix * aTexCoord).xy;
         }
     """
@@ -38,6 +40,7 @@ internal object FilterShader {
             uniform float uLutStrength;
 
             varying vec2 vTexCoord;
+            varying vec2 vFrameCoord;
 
             uniform float uIntensity;
             uniform float uExposure;
@@ -71,7 +74,8 @@ internal object FilterShader {
                 float dCr = (cr - 0.600) / 0.075;
                 float ellipse = exp(-0.5 * (dCb * dCb + dCr * dCr));
                 float lumOk = smoothstep(0.12, 0.26, y) * (1.0 - smoothstep(0.86, 0.97, y));
-                float warmOk = smoothstep(0.015, 0.08, c.r - c.b);
+                float coolSkin = 0.65 * smoothstep(0.003, 0.028, c.r - c.g) * smoothstep(-0.10, -0.02, c.r - c.b);
+                float warmOk = max(smoothstep(0.015, 0.08, c.r - c.b), coolSkin);
                 return clamp(ellipse * lumOk * warmOk, 0.0, 1.0);
             }
 
@@ -184,7 +188,7 @@ internal object FilterShader {
 
                 // 8. Optical vignette
                 if (uVignette > 0.005) {
-                    vec2 centered = vTexCoord - vec2(0.5, 0.5);
+                    vec2 centered = vFrameCoord - vec2(0.5, 0.5);
                     float dist = dot(centered, centered) * 2.5;
                     float vig = clamp(1.0 - dist * uVignette, 0.54, 1.0);
                     c *= vig;
@@ -324,7 +328,7 @@ internal class GlFilterProgram(private val externalOes: Boolean) {
 
     fun draw(
         textureId: Int,
-        texMatrix: FloatArray,
+        sampleMatrix: FloatArray,
         grade: FilterGrade,
         width: Int,
         height: Int,
@@ -335,7 +339,7 @@ internal class GlFilterProgram(private val externalOes: Boolean) {
         val target = if (externalOes) GLES11Ext.GL_TEXTURE_EXTERNAL_OES else GLES20.GL_TEXTURE_2D
         GLES20.glBindTexture(target, textureId)
         GLES20.glUniform1i(uTexture, 0)
-        GLES20.glUniformMatrix4fv(uTexMatrix, 1, false, texMatrix, 0)
+        GLES20.glUniformMatrix4fv(uTexMatrix, 1, false, sampleMatrix, 0)
 
         val lutPreset = FilterPreset.fromId(grade.lutPresetId) ?: FilterPreset.ORIGINAL
         val useLut = lutPreset != FilterPreset.ORIGINAL && grade.lutStrength > 0.005f

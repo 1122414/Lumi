@@ -46,13 +46,7 @@ class P2Milestone4Test {
         for ((wire, expected) in choices) {
             assertEquals(expected, CompositionChoice.parse(wire))
             val aim = CompositionChoice.aimPointFor(box, expected)
-            val desired = CompositionChoice.desiredCenterFor(
-                desired0 = Uv(0.5, 0.5),
-                captureHeight = box.bottom - box.top,
-                liveWidth = box.right - box.left,
-                liveHeight = box.bottom - box.top,
-                choice = expected,
-            )
+            val desired = CompositionChoice.desiredCenterFor(box, expected)
             assertTrue("aim.x in bounds for $wire", aim.x in 0.05..0.95)
             assertTrue("aim.y in bounds for $wire", aim.y in 0.05..0.95)
             assertTrue("desired.x in bounds for $wire", desired.x in 0.1..0.9)
@@ -175,7 +169,7 @@ class P2Milestone4Test {
         assertEquals(CompositionChoice.GROUP_BALANCE, groupAdvice!!.choice)
         assertEquals(PoseSilhouette.COUPLE_GROUP, groupAdvice.poseSilhouette)
 
-        // 3. Distant person with backlight -> SCENIC_PORTRAIT + LIGHTING directorCue
+        // 3. Distant backlit person with excessive headroom -> balanced portrait + lighting cue
         val smallFace = FaceBox(0.45, 0.48, 0.51, 0.56)
         val backlitStats = LumaStats(
             meanLuma = 120,
@@ -194,8 +188,8 @@ class P2Milestone4Test {
             zoomStops = listOf(1f, 2f),
         )
         assertNotNull(scenicAdvice)
-        assertEquals(CompositionChoice.SCENIC_PORTRAIT, scenicAdvice!!.choice)
-        assertEquals(PoseSilhouette.FULL_BODY_SCENIC, scenicAdvice.poseSilhouette)
+        assertEquals(CompositionChoice.CENTER, scenicAdvice!!.choice)
+        assertEquals(PoseSilhouette.CENTER_PORTRAIT, scenicAdvice.poseSilhouette)
         assertEquals(DirectorCategory.LIGHTING, scenicAdvice.directorCue?.category)
         assertEquals(2f, scenicAdvice.suggestedZoom)
 

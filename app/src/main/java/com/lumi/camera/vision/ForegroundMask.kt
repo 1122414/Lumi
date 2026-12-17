@@ -12,6 +12,29 @@ internal class ForegroundMask private constructor(val width: Int, val height: In
         return p.x >= 0 && p.y >= 0 && x in 0 until width && y in 0 until height && inside[y*width+x]
     }
 
+    fun rotated(axes: CaptureAxes, rotatedSeed: Uv): ForegroundMask? {
+        if (axes.turns == 0) return this
+        val w = if (axes.sideways) height else width
+        val h = if (axes.sideways) width else height
+        val inverse = axes.inverse
+        return at(w, h, ByteArray(w*h) { i ->
+            if (contains(inverse.point(Uv((i%w + 0.5)/w, (i/w + 0.5)/h)))) 0 else -1
+        }, rotatedSeed)
+    }
+
+    fun interiorSamples(limit: Int): List<Uv> {
+        val stride = maxOf(1, area / limit)
+        var count = 0
+        return buildList {
+            for (i in inside.indices) {
+                if (inside[i] && count++ % stride == 0) {
+                    add(Uv((i % width + 0.5) / width, (i / width + 0.5) / height))
+                    if (size == limit) break
+                }
+            }
+        }
+    }
+
     fun inImage(w: Int, h: Int, x: Int, y: Int, seed: Uv): ForegroundMask? {
         val bytes = ByteArray(w*h) { -1 }
         for (i in inside.indices) if (inside[i]) bytes[(i/width+y)*w+i%width+x] = 0

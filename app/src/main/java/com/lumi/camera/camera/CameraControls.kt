@@ -1,6 +1,9 @@
 package com.lumi.camera.camera
 
 import android.view.Surface
+import com.lumi.camera.guidance.Uv
+import com.lumi.camera.vision.FaceBox
+import com.lumi.camera.vision.TrackedFace
 import androidx.camera.core.ImageCapture
 import kotlin.math.roundToInt
 
@@ -41,9 +44,9 @@ internal data class PixelCropRect(
 internal enum class CaptureAspectRatio(
     val wire: String,
     val label: String,
-    val portraitRatio: Float,
+    val portraitRatio: Float?,
 ) {
-    FULL("full", "全屏", 9f / 20f),
+    FULL("full", "全屏", null),
     RATIO_3_4("3_4", "3:4", 3f / 4f),
     RATIO_1_1("1_1", "1:1", 1f),
     RATIO_9_16("9_16", "9:16", 9f / 16f);
@@ -102,14 +105,14 @@ internal object DeviceOrientationHelper {
     fun resolveBucketDegrees(rawDegrees: Int, currentBucket: Int): Int {
         if (rawDegrees < 0) return currentBucket
         val normalized = ((rawDegrees % 360) + 360) % 360
-        // Distance to each candidate bucket (0, 90, 270; ignore upside-down 180 to keep controls stable)
+        // Keep the previous capture orientation near a quadrant boundary.
         val distToCurrent = angularDistance(normalized, currentBucket)
         if (distToCurrent < 45 + HYSTERESIS_DEG) return currentBucket
         return when {
             normalized < 45 || normalized >= 315 -> 0
             normalized in 45 until 135 -> 90
             normalized in 225 until 315 -> 270
-            else -> currentBucket
+            else -> 180
         }
     }
 
@@ -134,6 +137,18 @@ internal object DeviceOrientationHelper {
     }
 }
 
+internal data class MeterRegion(val center: Uv, val af: Boolean, val ae: Boolean, val face: FaceBox? = null)
+
+internal fun faceMeterRegions(members: List<TrackedFace>, maxAf: Int, maxAe: Int): List<MeterRegion> {
+    // AF uses one repeatable subject. AE can include additional members up to the HAL limit.
+    val ordered = members.sortedWith(compareBy<TrackedFace> { it.id ?: Int.MAX_VALUE }
+        .thenBy { it.box.left }.thenBy { it.box.top })
+    return ordered.take(maxOf(if (maxAf > 0) 1 else 0, maxAe)).mapIndexed { i, member ->
+        val b = member.box
+        MeterRegion(Uv((b.left + b.right) / 2, (b.top + b.bottom) / 2), i == 0 && maxAf > 0, i < maxAe, b)
+    }
+}
+
 internal data class CameraControlsUiState(
     val flash: FlashOption = FlashOption.OFF,
     val hasFlash: Boolean = false,
@@ -143,3 +158,18 @@ internal data class CameraControlsUiState(
     val maxEvSteps: Float = 2f,
     val canQuickEv: Boolean = true,
 )
+
+/** Keep the active lens committed until all use cases have bound. Retry it at most once. */
+internal class LensBindingChoice(initial: Int) {
+    var active = initial
+        private set
+    private var requested: Int? = null
+    val target get() = requested ?: active
+    fun request(lens: Int) { requested = lens }
+    fun bound(lens: Int) { active = lens; requested = null }
+    fun fallback(): Boolean {
+        val switched = requested != null && requested != active
+        requested = null
+        return switched
+    }
+}

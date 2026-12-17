@@ -19,6 +19,7 @@ internal data class SessionShotRecord(
 internal class SessionShotMemory(
     private val maxItems: Int = 3,
     private val expiryMs: Long = 180_000L,
+    private val now: () -> Long = android.os.SystemClock::elapsedRealtime,
 ) {
     private val records = ArrayDeque<SessionShotRecord>()
 
@@ -32,12 +33,12 @@ internal class SessionShotMemory(
         records.clear()
     }
 
-    fun recentCount(nowMs: Long): Int {
+    fun recentCount(nowMs: Long = now()): Int {
         prune(nowMs)
         return records.size
     }
 
-    fun promptSummary(nowMs: Long): String? {
+    fun promptSummary(nowMs: Long = now()): String? {
         prune(nowMs)
         val last = records.lastOrNull() ?: return null
         val ageSec = ((nowMs - last.capturedAtMs) / 1000L).coerceAtLeast(1L)
@@ -73,5 +74,21 @@ internal class SessionShotMemory(
         while (records.isNotEmpty() && nowMs - records.first().capturedAtMs > expiryMs) {
             records.removeFirst()
         }
+    }
+}
+
+
+// Main-thread shutter and completion order. A lens switch starts a fresh memory epoch.
+internal class ShotOrder {
+    data class Shot(val sequence: Long, val lensGeneration: Long)
+    private var serial = 0L
+    private var lens = 0L
+    private var reviewed = 0L
+    fun shutter() = Shot(++serial, lens)
+    fun switchLens() { lens++ }
+    fun accept(shot: Shot): Boolean {
+        if (shot.lensGeneration != lens || shot.sequence <= reviewed) return false
+        reviewed = shot.sequence
+        return true
     }
 }

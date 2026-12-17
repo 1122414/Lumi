@@ -9,12 +9,59 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.Proxy
 import java.util.Locale
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.Executor
-import java.util.concurrent.atomic.AtomicReference
+import com.lumi.camera.network.HttpCancellation
+import java.io.IOException
+import java.net.URL
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
-internal class VisionChat(private val config: ModelConfig, private val deadlineNs: Long) {
+internal class VisionChat(
+    private val config: ModelConfig,
+    private val deadlineNs: Long,
+    private val clockNs: () -> Long = SystemClock::elapsedRealtimeNanos,
+    private val open: (URL) -> HttpURLConnection = { url ->
+        (if (url.protocol == "http") url.openConnection(Proxy.NO_PROXY) else url.openConnection()) as HttpURLConnection
+    },
+) {
     companion object {
-        const val TIMEOUT_NOTICE = "推荐超时（20 秒），可以重新推荐。"
+        private val deadlines = ScheduledThreadPoolExecutor(1) { task ->
+            Thread(task, "Lumi-model-deadline").apply { isDaemon = true }
+        }.apply { removeOnCancelPolicy = true }
+
+        const val TIMEOUT_NOTICE = "云端响应超时（4.5 秒），已保持端侧构图或可重试。"
+
+        /**
+         * Pre-warms DNS + TCP/TLS connection to the configured endpoint when the camera resumes,
+         * shaving 200-400ms off the first AI composition request.
+         */
+        fun warmup(config: ModelConfig, executor: Executor) {
+            val url = chatEndpoint(config.address, BuildConfig.DEBUG) ?: return
+            runCatching {
+                executor.execute {
+                    var conn: HttpURLConnection? = null
+                    try {
+                        conn = (if (url.protocol == "http") url.openConnection(Proxy.NO_PROXY) else url.openConnection()) as HttpURLConnection
+                        conn.apply {
+                            requestMethod = "HEAD"
+                            connectTimeout = 2_000
+                            readTimeout = 2_000
+                            useCaches = false
+                            instanceFollowRedirects = false
+                        }
+                        conn.connect()
+                    } catch (_: Throwable) {
+                        // Best-effort warmup only.
+                    } finally {
+                        runCatching { conn?.disconnect() }
+                    }
+                }
+            }
+        }
 
         private val jsonErrorFieldRegex = Regex(""""(?:message|detail)"\s*:\s*"((?:[^"\\]|\\.)+)"""")
 
@@ -83,20 +130,30 @@ internal class VisionChat(private val config: ModelConfig, private val deadlineN
         }
     }
 
-    private val connection = AtomicReference<HttpURLConnection?>()
-    @Volatile private var cancelled = false
+    private val cancellation = HttpCancellation()
 
-    fun cancel(worker: Executor) {
-        cancelled = true
-        connection.getAndSet(null)?.let { conn ->
-            runCatching { worker.execute(conn::disconnect) }
-                .onFailure { runCatching { conn.disconnect() } }
-        }
+    fun cancel() = cancellation.cancel()
+
+    /** The caller's coroutine owns the HTTP call, including time spent in the worker queue. */
+    suspend fun <T> executeCancellable(worker: Executor, action: () -> T): Result<T> {
+        val budget = (deadlineNs - clockNs()).coerceAtLeast(0)
+        return withTimeoutOrNull((budget + 999_999L) / 1_000_000L) {
+            suspendCancellableCoroutine { pending ->
+                pending.invokeOnCancellation { cancel() }
+                try {
+                    worker.execute {
+                        if (pending.isActive) pending.resume(runCatching { remainingMs(); action() })
+                    }
+                } catch (e: RejectedExecutionException) {
+                    pending.resume(Result.failure(e))
+                }
+            }
+        } ?: Result.failure(IOException("云端请求已超时，请重试"))
     }
 
     fun remainingMs(): Int {
-        val remaining = deadlineNs - SystemClock.elapsedRealtimeNanos()
-        if (cancelled || remaining <= 0) throw ModelFailure(ConnectionResult.UNREACHABLE, TIMEOUT_NOTICE)
+        val remaining = deadlineNs - clockNs()
+        if (cancellation.isCancelled || remaining <= 0) throw ModelFailure(ConnectionResult.UNREACHABLE, TIMEOUT_NOTICE)
         return ((remaining + 999_999L) / 1_000_000L).toInt()
     }
 
@@ -114,20 +171,21 @@ internal class VisionChat(private val config: ModelConfig, private val deadlineN
         requestFilterAdvice: Boolean = false,
         activeFilterPreset: FilterPreset? = null,
         sessionMemoryHint: String? = null,
+        feasibleChoices: Set<CompositionChoice> = CompositionChoice.entries.toSet(),
     ): ModelReply {
         remainingMs()
         val payload = ChatProtocol.request(
             config.model, jpeg, preset, candidates, zoomStops, currentZoom,
             preferencePrior, telemetrySummary, requestExposureAdvice, referenceRecipe, referenceJpeg,
             requestFilterAdvice, activeFilterPreset, sessionMemoryHint,
-            includeReasoningControl = true,
+            includeReasoningControl = true, feasibleChoices = feasibleChoices,
         )
         val body = postJsonWithReasoningFallback(payload) {
             ChatProtocol.request(
                 config.model, jpeg, preset, candidates, zoomStops, currentZoom,
                 preferencePrior, telemetrySummary, requestExposureAdvice, referenceRecipe, referenceJpeg,
                 requestFilterAdvice, activeFilterPreset, sessionMemoryHint,
-                includeReasoningControl = false,
+                includeReasoningControl = false, feasibleChoices = feasibleChoices,
             )
         }
         return try { ChatProtocol.response(body, candidates, zoomStops, currentZoom) } catch (_: Exception) { null }
@@ -154,6 +212,25 @@ internal class VisionChat(private val config: ModelConfig, private val deadlineN
             ?: throw ModelFailure(ConnectionResult.FORMAT, "未能解析 AI 点评内容，请稍后重试。", rawReply = body.take(1500))
     }
 
+    fun suggestPoses(
+        jpeg: ByteArray,
+        group: PoseSubjectGroup,
+        isFrontCamera: Boolean,
+        avoidCues: List<String> = emptyList(),
+    ): AiPosePlan {
+        remainingMs()
+        val payload = PoseDirectorProtocol.request(
+            config.model, jpeg, group, isFrontCamera, avoidCues, includeReasoningControl = true,
+        )
+        val body = postJsonWithReasoningFallback(payload) {
+            PoseDirectorProtocol.request(
+                config.model, jpeg, group, isFrontCamera, avoidCues, includeReasoningControl = false,
+            )
+        }
+        return try { PoseDirectorProtocol.response(body, group) } catch (_: Exception) { null }
+            ?: throw ModelFailure(ConnectionResult.FORMAT, "未能解析现场摆姿建议，已保留离线摆姿参考。", rawReply = body.take(1500))
+    }
+
     private fun postJsonWithReasoningFallback(
         initialPayload: ByteArray,
         retryWithoutReasoning: () -> ByteArray,
@@ -172,12 +249,14 @@ internal class VisionChat(private val config: ModelConfig, private val deadlineN
         }
     }
 
-    private fun postJson(payload: ByteArray): String {
+    internal fun postJson(payload: ByteArray): String {
         val url = checkNotNull(chatEndpoint(config.address, BuildConfig.DEBUG))
-        val conn = (if (url.protocol == "http") url.openConnection(Proxy.NO_PROXY) else url.openConnection()) as HttpURLConnection
-        connection.set(conn)
+        remainingMs()
+        val conn = open(url)
+        val timeout = deadlines.schedule(::cancel, (deadlineNs - clockNs()).coerceAtLeast(0), TimeUnit.NANOSECONDS)
         var keepAlive = false
         try {
+            cancellation.attach(conn)
             conn.connectTimeout = remainingMs()
             conn.readTimeout = remainingMs()
             conn.requestMethod = "POST"
@@ -191,15 +270,16 @@ internal class VisionChat(private val config: ModelConfig, private val deadlineN
                 conn.setRequestProperty("Authorization", "Bearer " + config.apiKey)
             }
             conn.setFixedLengthStreamingMode(payload.size)
-            conn.outputStream.use { it.write(payload) }
+            conn.outputStream.use { remainingMs(); it.write(payload) }
             conn.readTimeout = remainingMs()
             val code = conn.responseCode
             if (code !in 200..299) {
-                val errBody = runCatching {
+                val errBody = try {
                     conn.errorStream?.use { stream ->
                         val out = ByteArrayOutputStream()
                         val buf = ByteArray(1024)
                         while (out.size() < 8192) {
+                            conn.readTimeout = remainingMs()
                             val n = stream.read(buf)
                             if (n < 0) break
                             if (n == 0) continue
@@ -207,7 +287,8 @@ internal class VisionChat(private val config: ModelConfig, private val deadlineN
                         }
                         out.toString("UTF-8")
                     }
-                }.getOrNull()
+                } catch (_: IOException) { null }
+                remainingMs()
                 val (kind, notice) = classifyHttpError(code, errBody, config.model)
                 throw ModelFailure(kind, config.safeText(notice), code, rawReply = errBody)
             }
@@ -215,7 +296,7 @@ internal class VisionChat(private val config: ModelConfig, private val deadlineN
                 val out = ByteArrayOutputStream()
                 val buf = ByteArray(4096)
                 while (true) {
-                    remainingMs()
+                    conn.readTimeout = remainingMs()
                     val n = input.read(buf)
                     if (n < 0) break
                     if (out.size() + n > 65_536) throw ModelFailure(ConnectionResult.FORMAT, "推荐返回内容过大。")
@@ -224,10 +305,15 @@ internal class VisionChat(private val config: ModelConfig, private val deadlineN
                 out.toString("UTF-8")
             }
             // Fully reading and closing inputStream lets Android's HttpURLConnection pool reuse the TLS socket.
-            keepAlive = !cancelled
+            remainingMs()
+            keepAlive = true
             return body
+        } catch (e: IOException) {
+            remainingMs()
+            throw e
         } finally {
-            connection.compareAndSet(conn, null)
+            timeout.cancel(false)
+            cancellation.detach(conn)
             if (!keepAlive) conn.disconnect()
         }
     }

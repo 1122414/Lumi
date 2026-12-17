@@ -1,4 +1,10 @@
 import com.android.build.api.variant.FilterConfiguration
+import com.android.aapt.Resources
+import com.android.apksig.ApkVerifier
+import com.android.tools.build.bundletool.model.AndroidManifest
+import java.io.OutputStream
+import java.security.KeyStore
+import java.util.jar.JarFile
 import java.util.Properties
 
 plugins {
@@ -31,6 +37,18 @@ val hasReleaseSigning = releaseStoreFilePath.isNotBlank() &&
     releaseKeyAlias.isNotBlank() &&
     releaseKeyPassword.isNotBlank()
 
+// AGP 8.10 builds a bundle from one base manifest. ABI APKs require three manifests.
+val bundleBuild = gradle.startParameter.taskNames.any {
+    it.substringAfterLast(':') in setOf("bundle", "bundleDebug", "bundleRelease")
+}
+gradle.taskGraph.whenReady {
+    val packagingApks = allTasks.any { it.path in setOf(":app:packageDebug", ":app:packageRelease") }
+    val packagingBundle = allTasks.any { it.path in setOf(":app:packageDebugBundle", ":app:packageReleaseBundle") }
+    check(!(packagingApks && bundleBuild) && (!packagingBundle || bundleBuild)) {
+        "Build APKs and bundles separately: ./gradlew :app:assembleRelease then ./gradlew :app:bundleRelease"
+    }
+}
+
 android {
     namespace = "com.lumi.camera"
     compileSdk = 36
@@ -40,8 +58,8 @@ android {
         applicationId = "com.lumi.camera"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.2.0"
+        versionCode = 100
+        versionName = "0.4.0"
         modelSettings.forEach { buildConfigField("String", it, "\"\"") }
         gatewaySettings.forEach { buildConfigField("String", it, buildSetting(it)) }
     }
@@ -78,10 +96,9 @@ android {
 
     // Produce lean per-ABI APKs (~45-55 MB instead of ~133 MB universal APK) for direct/beta distribution,
     // while keeping Android App Bundle (.aab) splits cleanly enabled when running bundle* tasks.
-    val isBuildingBundle = gradle.startParameter.taskNames.any { it.contains("bundle", ignoreCase = true) }
     splits {
         abi {
-            isEnable = !isBuildingBundle
+            isEnable = !bundleBuild
             reset()
             include("arm64-v8a", "armeabi-v7a", "x86_64")
             isUniversalApk = false
@@ -114,12 +131,65 @@ androidComponents {
             val abi = output.filters.find { it.filterType == FilterConfiguration.FilterType.ABI }?.identifier
             val offset = abiVersionOffsets[abi]
             if (offset != null) {
-                val baseCode = output.versionCode.orNull ?: 1
-                output.versionCode.set(baseCode * 10 + offset)
+                val baseCode = output.versionCode.get()
+                output.versionCode.set(baseCode + offset)
             }
         }
     }
 }
+// Run after building each channel. This task verifies the files intended for publication.
+tasks.register("verifyReleaseArtifacts") {
+    mustRunAfter(":app:assembleRelease", ":app:bundleRelease")
+    group = "verification"
+    description = "Verify the signed release AAB and the three ABI APKs before publication"
+    val output = layout.buildDirectory.dir("outputs")
+    val base = requireNotNull(android.defaultConfig.versionCode)
+    val version = requireNotNull(android.defaultConfig.versionName)
+    val application = requireNotNull(android.defaultConfig.applicationId)
+    val aapt = File(androidComponents.sdkComponents.sdkDirectory.get().asFile,
+        "build-tools/${android.buildToolsVersion}/aapt")
+    doLast {
+        check(hasReleaseSigning) { "Configure LUMI_SIGNING_STORE_FILE, STORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD for publication." }
+        check(base > 93 && base % 10 == 0) { "Reserve a new version-code block above the previous release." }
+        val signer = KeyStore.getInstance(file(releaseStoreFilePath), releaseStorePassword.toCharArray())
+            .getCertificate(releaseKeyAlias) ?: error("Release signing alias has no certificate")
+        val dir = output.get().asFile
+        val apkDir = dir.resolve("apk/release")
+        val expected = abiVersionOffsets.mapKeys { (abi, _) -> "app-$abi-release.apk" }
+        check(apkDir.listFiles().orEmpty().filter { it.extension == "apk" }.map { it.name }.toSet() == expected.keys) {
+            "Expected exactly three signed ABI APKs in $apkDir"
+        }
+        for ((abi, offset) in abiVersionOffsets) {
+            val apk = apkDir.resolve("app-$abi-release.apk")
+            val result = ApkVerifier.Builder(apk).build().verify()
+            check(result.isVerified && result.signerCertificates == listOf(signer)) { "Invalid release signature: ${apk.name}" }
+            val badging = providers.exec { commandLine(aapt, "dump", "badging", apk) }.standardOutput.asText.get()
+            check("package: name='$application' versionCode='${base + offset}' versionName='$version'" in badging &&
+                badging.lineSequence().any { it.trim() == "native-code: '$abi'" }) { "Unexpected manifest or ABI: ${apk.name}" }
+            logger.lifecycle("${apk.name} verified ($version, ${base + offset})")
+        }
+        val bundle = dir.resolve("bundle/release/app-release.aab")
+        JarFile(bundle, true).use { jar ->
+            val manifest = AndroidManifest.create(Resources.XmlNode.parseFrom(
+                jar.getInputStream(jar.getJarEntry("base/manifest/AndroidManifest.xml"))))
+            check(manifest.packageName == application && manifest.versionCode.orElse(-1) == base &&
+                manifest.versionName.orElse("") == version) { "Unexpected AAB version or package" }
+            val abis = mutableSetOf<String>()
+            for (entry in jar.entries()) {
+                if (entry.isDirectory || entry.name.startsWith("META-INF/")) continue
+                jar.getInputStream(entry).use { it.transferTo(OutputStream.nullOutputStream()) }
+                check(entry.codeSigners?.singleOrNull()?.signerCertPath?.certificates?.firstOrNull() == signer) {
+                    "Invalid AAB entry signature: ${entry.name}"
+                }
+                if (entry.name.startsWith("base/lib/")) abis += entry.name.split('/')[2]
+            }
+            // Play also serves 32-bit x86, which has no standalone GitHub APK.
+            check(abis == abiVersionOffsets.keys + "x86") { "Unexpected AAB ABIs: $abis" }
+        }
+        logger.lifecycle("${bundle.name} verified ($version, $base)")
+    }
+}
+
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 dependencies {
     val cameraX = "1.5.2"

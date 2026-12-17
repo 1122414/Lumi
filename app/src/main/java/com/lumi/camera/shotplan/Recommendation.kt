@@ -5,7 +5,9 @@ import com.lumi.camera.guidance.Observation
 import com.lumi.camera.guidance.RotationProjection
 import com.lumi.camera.guidance.StepDirection
 import com.lumi.camera.guidance.Uv
-import com.lumi.camera.vision.FaceBox
+import com.lumi.camera.guidance.Lens
+import com.lumi.camera.guidance.Pose
+import com.lumi.camera.vision.*
 
 internal enum class PlanProblem(val notice: String) {
     INCOMPLETE("模型只返回了主体，构图未返回完整"),
@@ -25,7 +27,7 @@ internal sealed interface PlanResult<out T> {
     data class Rejected(val problem: PlanProblem) : PlanResult<Nothing>
 }
 
-internal class Recommendation private constructor(
+internal data class Recommendation(
     val aimPoint: Uv,
     val confidence: Double,
     val alreadyGood: Boolean,
@@ -33,7 +35,7 @@ internal class Recommendation private constructor(
     val subject: SelectedSubject,
     val choice: CompositionChoice? = null,
     val suggestedZoom: Float? = null,
-    val candidateId: Int? = null,
+    val candidate: SubjectCandidate? = null,
     val directorCue: DirectorCue? = null,
     val stepDirection: StepDirection? = null,
     val exposureSuggestion: AiExposureSuggestion? = null,
@@ -43,15 +45,64 @@ internal class Recommendation private constructor(
     val isOfflineBaseline: Boolean = false,
     val poseScene: PoseScene? = null,
     val poseGender: PoseSubjectGroup? = null,
+    val poseOptions: List<AiPoseOption> = emptyList(),
+    val framing: FramingGeometry = FramingGeometry(anchors = FramingAnchors.from(candidate, CaptureAxes())),
 ) {
-    fun withMeasuredBounds(bounds: FaceBox): Recommendation {
-        val selectedChoice = choice ?: return this
-        val computed = CompositionChoice.aimPointFor(bounds, selectedChoice)
-        return Recommendation(
-            computed, confidence, computed == Uv.CENTER, reason, subject, selectedChoice, suggestedZoom,
-            candidateId, directorCue, stepDirection, exposureSuggestion, referenceGuidance, filterSuggestion,
-            poseSilhouette, isOfflineBaseline, poseScene, poseGender,
-        )
+    val candidateId get() = candidate?.id
+
+    fun withAnchors(frame: SceneFrame, outline: SubjectOutline): Recommendation {
+        val axes = frame.axes
+        val inside = frame.faces.filter { subject.contains(it.center) }
+        val locked = candidate?.associatedFace ?: inside.singleOrNull()
+        val anchors = when {
+            subject.person && candidate == null && inside.size >= 2 -> FramingAnchors(ShotScale.GROUP,
+                required = (inside + subject.bounds).map(axes::box))
+            subject.person && framing.anchors?.face == null && candidate?.isGroup != true && locked != null &&
+                candidate?.detectedBody != true -> FramingAnchors(ShotScale.HALF_BODY, axes.box(locked),
+                    required = listOf(axes.box(locked), axes.box(subject.bounds)))
+            !subject.person && candidate == null && choice == CompositionChoice.LEADING_FRAME -> {
+                val horizon = frame.pixels?.let { horizonLine(it,axes) }
+                FramingAnchors(ShotScale.SCENERY, focalPoint = horizon?.let { Uv(axes.box(outline.bounds).center.x,it) })
+            }
+            !subject.person && outline.measuredCentroid != null -> FramingAnchors(ShotScale.STILL_LIFE,
+                focalPoint = outline.measuredCentroid?.let(axes::point))
+            else -> framing.anchors
+        }
+        return copy(framing = FramingGeometry(axes, anchors))
+    }
+
+    fun withMeasuredBounds(
+        bounds: FaceBox,
+        autoPortrait: Boolean = false,
+        currentZoom: Float = 1f,
+        zoomStops: List<Float> = emptyList(),
+        source: Observation = Observation(0, Pose(1.0,0.0,0.0,0.0), Lens(1.0,1.0,0.5,0.5), null),
+        preferredChoice: CompositionChoice? = null,
+    ): Recommendation {
+        val requested = preferredChoice ?: choice ?: return this
+        val selected = when {
+            !subject.person && requested in setOf(CompositionChoice.GROUP_BALANCE, CompositionChoice.SCENIC_PORTRAIT) -> CompositionChoice.CENTER
+            requested == CompositionChoice.GROUP_BALANCE && candidate?.associatedFace != null && !candidate.isGroup -> CompositionChoice.CENTER
+            else -> requested.withBodyEvidence(subject.person, candidate?.legs?.supportsFullBody == true)
+        }
+        val photo = framing.axes.box(bounds)
+        val w = photo.right - photo.left
+        val h = photo.bottom - photo.top
+        val small = autoPortrait && selected != CompositionChoice.SCENIC_PORTRAIT && candidate?.isGroup != true && subject.person && OnDeviceCompositionAdvisor.isSmallPortrait(w, h)
+        val balanced = if (small) OnDeviceCompositionAdvisor.smallPortraitFraming(photo) else null
+        var final = if (balanced != null && framing.axes.point(framing.desired(bounds, selected)).y > photo.center.y)
+            balanced else selected
+        if (!framing.safe(source, bounds, final, 1.0)) final = CompositionChoice.KEEP
+        val zoom = (if (small) OnDeviceCompositionAdvisor.safePortraitZoom(w,h,currentZoom,zoomStops) else suggestedZoom)
+            ?.takeIf { (final != CompositionChoice.SCENIC_PORTRAIT || it <= currentZoom) &&
+                currentZoom > 0 && framing.safe(source, bounds, final, (it/currentZoom).toDouble()) }
+        val aim = framing.aim(bounds, final)
+        val changed = final != choice
+        return copy(aimPoint = aim, alreadyGood = aim == Uv.CENTER, choice = final, suggestedZoom = zoom,
+            reason = if (changed) final.label else reason, directorCue = directorCue.takeUnless { changed },
+            stepDirection = stepDirection.takeUnless { changed }, referenceGuidance = referenceGuidance.takeUnless { changed },
+            poseSilhouette = if (changed) PoseSilhouette.inferForPortrait(final, if (candidate?.isGroup == true) 2 else 1, subject.person) else poseSilhouette,
+            poseOptions = if (changed) emptyList() else poseOptions)
     }
 
     val caption: String = run {
@@ -78,8 +129,8 @@ internal class Recommendation private constructor(
         private val jsonToken = java.util.regex.Pattern.compile(
             """[ \t\r\n]+|[{}\[\],:]|true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|(?:"(?:[^"\\\x00-\x1f]++|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+")""")
 
-        private val candidateAllowedKeys = setOf("candidate", "choice", "reason", "name", "zoom", "confidence", "focus", "tip", "step", "exposure", "pose_cue", "beyond_tip", "filter", "pose_silhouette", "pose_scene", "pose_gender")
-        private val choiceAllowedKeys = setOf("subject", "choice", "confidence", "reason", "zoom", "focus", "tip", "step", "exposure", "pose_cue", "beyond_tip", "filter", "pose_silhouette", "pose_scene", "pose_gender")
+        private val candidateAllowedKeys = setOf("candidate", "subject", "choice", "reason", "name", "zoom", "confidence", "focus", "tip", "step", "exposure", "pose_cue", "pose_options", "beyond_tip", "filter", "pose_silhouette", "pose_scene", "pose_gender")
+        private val choiceAllowedKeys = setOf("subject", "choice", "confidence", "reason", "zoom", "focus", "tip", "step", "exposure", "pose_cue", "pose_options", "beyond_tip", "filter", "pose_silhouette", "pose_scene", "pose_gender")
 
         fun offline(
             aimPoint: Uv,
@@ -89,6 +140,7 @@ internal class Recommendation private constructor(
             suggestedZoom: Float? = null,
             directorCue: DirectorCue? = null,
             poseSilhouette: PoseSilhouette? = null,
+            candidate: SubjectCandidate? = null,
         ): Recommendation = Recommendation(
             aimPoint = aimPoint,
             confidence = 0.85,
@@ -100,17 +152,29 @@ internal class Recommendation private constructor(
             directorCue = directorCue,
             poseSilhouette = poseSilhouette,
             isOfflineBaseline = true,
+            candidate = candidate,
         )
 
-        fun hasJsonTokens(text: String): Boolean {
-            if (text.length > 8192 || !text.trimStart().startsWith('{')) return false
+        fun hasJsonTokens(text: String): Boolean = checkedJsonTokens(text, allowWideFieldComma = false) != null
+
+        internal fun checkedJsonTokens(text: String, allowWideFieldComma: Boolean): String? {
+            if (text.length > 8192 || !text.trimStart().startsWith('{')) return null
             val tokens = jsonToken.matcher(text)
+            var corrected: StringBuilder? = null
             var end = 0
             while (tokens.find()) {
-                if (tokens.start() != end) return false
+                if (tokens.start() != end) {
+                    // Only between a complete string and the next quoted key. Never edit a string's contents.
+                    if (!allowWideFieldComma || tokens.start() != end + 1 || text[end] != '，' ||
+                        text.getOrNull(end - 1) != '"' || text[tokens.start()] != '"' ||
+                        text.getOrNull(tokens.end()) != ':') return null
+                    if (corrected == null) corrected = StringBuilder(text)
+                    corrected[end] = ','
+                }
                 end = tokens.end()
             }
-            return end == text.length
+            if (end != text.length) return null
+            return corrected?.toString() ?: text
         }
 
         private fun filterSafeZoomSuggestion(
@@ -119,13 +183,9 @@ internal class Recommendation private constructor(
             bounds: FaceBox,
         ): Float? {
             if (suggestedZoom == null) return null
-            val safeCurrent = currentZoom.coerceAtLeast(0.5f)
-            if (suggestedZoom > safeCurrent * 1.15f) {
-                val factor = (suggestedZoom / safeCurrent).toDouble()
-                val bw = (bounds.right - bounds.left).coerceIn(0.0, 1.0)
-                val bh = (bounds.bottom - bounds.top).coerceIn(0.0, 1.0)
-                if (bw * factor > 0.92 || bh * factor > 1.15) return null
-            }
+            if (currentZoom <= 0 || !currentZoom.isFinite()) return null
+            val factor = (suggestedZoom / currentZoom).toDouble()
+            if ((bounds.right-bounds.left)*factor > 1.0 || (bounds.bottom-bounds.top)*factor > .96) return null
             return suggestedZoom
         }
 
@@ -142,6 +202,13 @@ internal class Recommendation private constructor(
             return num.toInt()
         }
 
+        private fun isReasonableFreeBox(box: FaceBox): Boolean {
+            val w = box.right - box.left
+            val h = box.bottom - box.top
+            val area = w * h
+            return w >= 0.04 && h >= 0.04 && area in 0.008..0.92
+        }
+
         fun evaluateCandidate(
             fields: Map<String, Any?>,
             candidates: List<SubjectCandidate>,
@@ -152,33 +219,62 @@ internal class Recommendation private constructor(
             if (candidates.isEmpty() || !fields.keys.all { it in candidateAllowedKeys }) return malformed
             if ("candidate" !in fields || "choice" !in fields || "reason" !in fields) return malformed
             val id = parseCandidateId(fields["candidate"]) ?: return malformed
-            val picked = candidates.firstOrNull { it.id == id } ?: return malformed
-            val choice = CompositionChoice.parse(fields["choice"]) ?: return malformed
+            val requestedChoice = CompositionChoice.parse(fields["choice"]) ?: return malformed
             val reason = parseValidReason(fields["reason"]) ?: return malformed
             val nameOverride = fields["name"]?.let { it as? String ?: return malformed }
             val confidence = if ("confidence" in fields && fields["confidence"] != null) {
                 (fields["confidence"] as? Number)?.toDouble()?.takeIf { it in 0.0..1.0 } ?: return malformed
             } else 1.0
+            val target = SubjectCandidates.framingSubject(candidates)
+            if (target?.syntheticTap == true || confidence < 0.40 || (target != null && id != target.id)) {
+                return PlanResult.Rejected(PlanProblem.LOW_CONFIDENCE)
+            }
+            val subject: SelectedSubject
+            val candidate: SubjectCandidate?
+            if (id == 0) {
+                val parsedFree = SelectedSubject.parse(fields["subject"])
+                if (parsedFree != null && isReasonableFreeBox(parsedFree.bounds)) {
+                    candidate = SubjectCandidates.matchingGroup(parsedFree, candidates)
+                    subject = candidate?.toSelectedSubject() ?: parsedFree
+                } else {
+                    // Guardrail: invalid/hallucinated free box falls back to the top on-device candidate.
+                    val fallback = candidates.first()
+                    val local = fallback.toSelectedSubject()
+                    return PlanResult.Accepted(offline(Uv.CENTER, CompositionChoice.KEEP.label, local,
+                        CompositionChoice.KEEP, candidate = fallback))
+                }
+            } else {
+                val picked = candidates.firstOrNull { it.id == id } ?: return malformed
+                subject = picked.toSelectedSubject(nameOverride)
+                candidate = picked
+            }
+            val choice = requestedChoice.withBodyEvidence(subject.person, candidate?.legs?.supportsFullBody == true)
             val rawSuggestedZoom = SubjectCandidates.resolveSuggestedZoom(fields["zoom"], zoomStops, currentZoom)
-            val directorCue = DirectorCue.parse(fields["focus"], fields["tip"])
-            val stepDirection = StepDirection.parse(fields["step"])
+            val directorCue = DirectorCue.parse(fields["focus"], fields["tip"]).takeIf { choice == requestedChoice }
+            val stepDirection = StepDirection.parse(fields["step"]).takeIf { requestedChoice == choice }
             val exposureSuggestion = AiExposureSuggestion.parse(fields["exposure"])
-            val referenceGuidance = ReferenceGuidance.parse(fields["pose_cue"], fields["beyond_tip"])
+            val referenceGuidance = ReferenceGuidance.parse(fields["pose_cue"], fields["beyond_tip"]).takeIf { requestedChoice == choice }
             val filterSuggestion = AiFilterSuggestion.parse(fields["filter"])
             val poseScene = PoseScene.parse(fields["pose_scene"])
             val poseGender = PoseSubjectGroup.parse(fields["pose_gender"])
-            val subject = picked.toSelectedSubject(nameOverride)
-            val suggestedZoom = filterSafeZoomSuggestion(rawSuggestedZoom, currentZoom, subject.bounds)
-            val poseSilhouette = PoseSilhouette.parse(fields["pose_silhouette"])
-                ?: PoseSilhouette.inferForPortrait(choice, faceCount = if (subject.person) 1 else 0, isPerson = subject.person)
+            val suggestedZoom = filterSafeZoomSuggestion(rawSuggestedZoom, currentZoom,
+                // A face-only detection has an estimated torso. The measured outline is checked again
+                // against the real lens before guidance. KEEP must fit the whole current framing.
+                candidate?.associatedFace?.takeUnless { candidate.detectedBody || choice == CompositionChoice.KEEP } ?: subject.bounds)
+            val poseSilhouette = PoseSilhouette.parse(fields["pose_silhouette"]).takeIf { choice == requestedChoice }
+                ?: PoseSilhouette.inferForPortrait(choice, faceCount = candidate?.members.orEmpty().size, isPerson = subject.person)
+            val poseOptions = PoseDirectorProtocol.parseOptionsList(
+                fields["pose_options"],
+                poseGender ?: PoseSubjectGroup.FEMALE,
+            )
             val aim = CompositionChoice.aimPointFor(subject.bounds, choice)
             return PlanResult.Accepted(
                 Recommendation(
-                    aim, confidence, aim == Uv.CENTER, reason, subject, choice, suggestedZoom,
-                    candidateId = id, directorCue = directorCue, stepDirection = stepDirection,
+                    aim, confidence, aim == Uv.CENTER, if (choice == requestedChoice) reason else if (subject.person) "半身居中" else choice.label, subject, choice, suggestedZoom,
+                    candidate = candidate, directorCue = directorCue, stepDirection = stepDirection,
                     exposureSuggestion = exposureSuggestion, referenceGuidance = referenceGuidance,
                     filterSuggestion = filterSuggestion, poseSilhouette = poseSilhouette,
-                    poseScene = poseScene, poseGender = poseGender,
+                    poseScene = poseScene, poseGender = poseGender, poseOptions = poseOptions.takeIf { requestedChoice == choice }.orEmpty(),
                 ),
             )
         }
@@ -193,7 +289,8 @@ internal class Recommendation private constructor(
             if (fields.keys.all { it in choiceAllowedKeys } &&
                 setOf("subject", "choice", "confidence", "reason").all { it in fields }) {
                 if (subject == null) return PlanResult.Rejected(PlanProblem.INVALID_OUTLINE)
-                val choice = CompositionChoice.parse(fields["choice"]) ?: return malformed
+                val requestedChoice = CompositionChoice.parse(fields["choice"]) ?: return malformed
+                val choice = requestedChoice.withBodyEvidence(subject.person, fullBody = false)
                 val confidence = (fields["confidence"] as? Number)?.toDouble() ?: return malformed
                 val reason = parseValidReason(fields["reason"]) ?: return malformed
                 if (confidence !in 0.0..1.0) return malformed
@@ -203,23 +300,27 @@ internal class Recommendation private constructor(
                     currentZoom,
                     subject.bounds,
                 )
-                val directorCue = DirectorCue.parse(fields["focus"], fields["tip"])
-                val stepDirection = StepDirection.parse(fields["step"])
+                val directorCue = DirectorCue.parse(fields["focus"], fields["tip"]).takeIf { requestedChoice == choice }
+                val stepDirection = StepDirection.parse(fields["step"]).takeIf { requestedChoice == choice }
                 val exposureSuggestion = AiExposureSuggestion.parse(fields["exposure"])
-                val referenceGuidance = ReferenceGuidance.parse(fields["pose_cue"], fields["beyond_tip"])
+                val referenceGuidance = ReferenceGuidance.parse(fields["pose_cue"], fields["beyond_tip"]).takeIf { requestedChoice == choice }
                 val filterSuggestion = AiFilterSuggestion.parse(fields["filter"])
                 val poseScene = PoseScene.parse(fields["pose_scene"])
                 val poseGender = PoseSubjectGroup.parse(fields["pose_gender"])
-                val poseSilhouette = PoseSilhouette.parse(fields["pose_silhouette"])
+                val poseSilhouette = PoseSilhouette.parse(fields["pose_silhouette"]).takeIf { requestedChoice == choice }
                     ?: PoseSilhouette.inferForPortrait(choice, faceCount = if (subject.person) 1 else 0, isPerson = subject.person)
+                val poseOptions = PoseDirectorProtocol.parseOptionsList(
+                    fields["pose_options"],
+                    poseGender ?: PoseSubjectGroup.FEMALE,
+                )
                 val aim = CompositionChoice.aimPointFor(subject.bounds, choice)
                 return PlanResult.Accepted(
                     Recommendation(
-                        aim, confidence, aim == Uv.CENTER, reason, subject, choice, suggestedZoom,
+                        aim, confidence, aim == Uv.CENTER, if (choice == requestedChoice) reason else if (subject.person) "半身居中" else choice.label, subject, choice, suggestedZoom,
                         directorCue = directorCue, stepDirection = stepDirection,
                         exposureSuggestion = exposureSuggestion, referenceGuidance = referenceGuidance,
                         filterSuggestion = filterSuggestion, poseSilhouette = poseSilhouette,
-                        poseScene = poseScene, poseGender = poseGender,
+                        poseScene = poseScene, poseGender = poseGender, poseOptions = poseOptions.takeIf { requestedChoice == choice }.orEmpty(),
                     ),
                 )
             }
@@ -240,31 +341,22 @@ internal class Recommendation private constructor(
         }
     }
 
-    fun targetFrom(source: Observation, box: FaceBox, currentZoom: Float = 1f): Observation? {
+    fun targetFrom(source: Observation, box: FaceBox, currentZoom: Float = 1f, compositionBounds: FaceBox = box): Observation? {
         val face = source.subject ?: return null
         if (box.left !in 0.0..1.0 || box.right !in 0.0..1.0 || box.top !in 0.0..1.0 ||
             box.bottom !in 0.0..1.0 || box.left >= box.right || box.top >= box.bottom) return null
-        if (aimPoint == Uv.CENTER) return source
-
-        // Device axes: right, up, towards the photographer. The visible center may
-        // differ from the optical axis after the shared ViewPort crop.
-        val pose = source.pose * (source.lens.lookAt(aimPoint) * source.lens.lookAt(Uv.CENTER).inverse())
-        val target = source.copy(pose = pose)
-        val zoomOutScale = if (suggestedZoom != null && currentZoom > 0f && suggestedZoom < currentZoom) {
-            (suggestedZoom / currentZoom).toDouble().coerceIn(0.3, 1.0)
-        } else 1.0
-        val checkTarget = if (zoomOutScale < 1.0) {
-            target.copy(lens = target.lens.copy(fx = target.lens.fx * zoomOutScale, fy = target.lens.fy * zoomOutScale))
-        } else target
-        val projection = RotationProjection(source, checkTarget)
-        val corners = listOf(Uv(box.left, box.top), Uv(box.right, box.top),
-            Uv(box.right, box.bottom), Uv(box.left, box.bottom)).map {
-            val p = projection.project(it) ?: return null
-            if (p.x !in 0.0..1.0 || p.y !in 0.0..1.0) return null
-            p
-        }
-        val center = RotationProjection(source, target).project(face.center) ?: return null
-        return target.copy(subject = face.copy(center = center, width = corners.maxOf { it.x } - corners.minOf { it.x }))
+        val factor = suggestedZoom?.let { (it / currentZoom).toDouble() } ?: 1.0
+        if (!factor.isFinite() || factor <= 0) return null
+        if (aimPoint == Uv.CENTER && factor == 1.0) return source
+        val final = framing.target(source, compositionBounds, choice, factor, aimPoint)
+        if (!framing.permitted(source, final, box, factor != 1.0)) return null
+        // Guidance starts at the current focal length. The live ring recomputes this same
+        // target with the actual lens when the photographer accepts the zoom.
+        val target = framing.target(source, compositionBounds, choice, 1.0, aimPoint)
+        val projection = RotationProjection(source, target)
+        val center = projection.project(face.center) ?: return null
+        val corners = box.corners.map { projection.project(it) ?: return null }.bounds()
+        return target.copy(subject = face.copy(center = center, width = corners.right - corners.left))
     }
 }
 
@@ -280,6 +372,22 @@ internal data class ModelReply(
     val suggestedZoom: Float? = null,
     val usedFallback: Boolean = false,
 ) {
+    // A redraw can match a group. Only an invalid redraw substituted the offline default.
+    val unconfirmedFallback: Boolean
+        get() = usedFallback && (decision as? PlanResult.Accepted)?.value?.isOfflineBaseline == true
+
+    fun toPreview(axes: CaptureAxes, candidates: List<SubjectCandidate>): ModelReply {
+        val inverse = axes.inverse
+        val candidate = candidates.firstOrNull { it.id == candidateId }
+        val mapped = subject?.map(inverse)
+        val accepted = (decision as? PlanResult.Accepted)?.value
+        val framing = FramingGeometry(axes, FramingAnchors.from(candidate, axes)
+            ?: if (mapped?.person == true) FramingAnchors(ShotScale.HALF_BODY) else null)
+        return copy(subject = mapped, rawAimPoint = rawAimPoint?.let(inverse::point),
+            decision = if (accepted == null || mapped == null) decision else PlanResult.Accepted(accepted.copy(
+                subject = mapped, candidate = candidate, aimPoint = inverse.point(accepted.aimPoint), framing = framing)))
+    }
+
     companion object {
         fun from(
             fields: Map<String, Any?>,
@@ -294,12 +402,13 @@ internal data class ModelReply(
                     ?.takeIf { it.isFinite() && it == it.toInt().toDouble() }?.toInt()
                 val picked = id?.let { cid -> candidates.firstOrNull { it.id == cid } }
                 val nameOverride = fields["name"] as? String
-                val subject = picked?.toSelectedSubject(nameOverride)
                 val decision = if (complete) {
                     Recommendation.evaluateCandidate(fields, candidates, zoomStops, currentZoom)
                 } else {
                     PlanResult.Rejected(PlanProblem.INCOMPLETE)
                 }
+                val acceptedSubject = (decision as? PlanResult.Accepted)?.value?.subject
+                val subject = acceptedSubject ?: picked?.toSelectedSubject(nameOverride)
                 val choice = CompositionChoice.parse(fields["choice"])
                 val suggestedZoom = SubjectCandidates.resolveSuggestedZoom(fields["zoom"], zoomStops, currentZoom)
                 val rawAim = if (choice != null && subject != null) CompositionChoice.aimPointFor(subject.bounds, choice) else null
@@ -310,15 +419,17 @@ internal data class ModelReply(
                     rawContent = rawContent,
                     rawAimPoint = rawAim,
                     rawChoice = choice,
-                    candidateId = id,
+                    candidateId = (decision as? PlanResult.Accepted)?.value?.candidateId ?: id?.takeIf { it != 0 },
                     suggestedZoom = suggestedZoom,
-                    usedFallback = false,
+                    usedFallback = id == 0,
                 )
             }
 
             val name = SelectedSubject.nameOf(fields["subject"]) ?: return null
             val subject = SelectedSubject.parse(fields["subject"])
-            val decision = if (complete) {
+            val decision = if (SubjectCandidates.framingSubject(candidates) != null) {
+                PlanResult.Rejected(PlanProblem.UNCONFIRMED_OUTLINE)
+            } else if (complete) {
                 Recommendation.evaluate(fields, subject, zoomStops, currentZoom)
             } else {
                 PlanResult.Rejected(PlanProblem.INCOMPLETE)

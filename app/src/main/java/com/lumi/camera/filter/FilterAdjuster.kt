@@ -25,17 +25,20 @@ internal data class FilterDelta(
     val grain: Float = 0f,
 ) {
     // Clamp AI/sensor deltas strictly so no scene swing can break image aesthetics.
-    fun clamped(): FilterDelta = FilterDelta(
-        exposure = exposure.coerceIn(-0.18f, 0.18f),
-        contrast = contrast.coerceIn(-0.16f, 0.16f),
-        highlights = highlights.coerceIn(-0.25f, 0.15f),
-        shadows = shadows.coerceIn(-0.15f, 0.28f),
-        temperature = temperature.coerceIn(-0.16f, 0.16f),
-        tint = tint.coerceIn(-0.10f, 0.10f),
-        saturation = saturation.coerceIn(-0.18f, 0.15f),
-        glow = glow.coerceIn(-0.12f, 0.12f),
-        grain = grain.coerceIn(-0.12f, 0.08f),
-    )
+    fun clamped(maxChange: Float = 1f): FilterDelta {
+        fun Float.trim(low: Float, high: Float) = coerceIn(maxOf(-maxChange, low), minOf(maxChange, high))
+        return FilterDelta(
+            exposure = exposure.trim(-0.18f, 0.18f),
+            contrast = contrast.trim(-0.16f, 0.16f),
+            highlights = highlights.trim(-0.25f, 0.15f),
+            shadows = shadows.trim(-0.15f, 0.28f),
+            temperature = temperature.trim(-0.16f, 0.16f),
+            tint = tint.trim(-0.10f, 0.10f),
+            saturation = saturation.trim(-0.18f, 0.15f),
+            glow = glow.trim(-0.12f, 0.12f),
+            grain = grain.trim(-0.12f, 0.08f),
+        )
+    }
 
     operator fun plus(other: FilterDelta): FilterDelta = FilterDelta(
         exposure = exposure + other.exposure,
@@ -124,7 +127,29 @@ internal data class FilterUiState(
         }
 }
 
+internal data class FaceLightKey(val generation: Long, val tapNs: Long?, val lockedIds: Set<Int>)
+
+internal class FaceContrastMemory {
+    private var owner: FaceLightKey? = null
+    private var capturedNs = 0L
+    private var contrast: Int? = null
+
+    fun observe(key: FaceLightKey, timeNs: Long, sampled: Boolean, diff: Int?) {
+        if (owner != key || sampled) {
+            owner = key
+            capturedNs = timeNs
+            contrast = if (sampled) diff else null
+        }
+    }
+
+    fun value(key: FaceLightKey, nowNs: Long): Int? =
+        contrast.takeIf { key == owner && nowNs - capturedNs in 0..800_000_000L }
+
+    fun clear() { owner = null; contrast = null }
+}
+
 internal object FilterAdjuster {
+    private val coldPortraitPresets = setOf(FilterPreset.NIGHT_MOOD, FilterPreset.MIST, FilterPreset.COOL_FILM)
     const val DEFAULT_INTENSITY = 0.92f
 
     // Zero-latency local weather/environment heuristic used by AI_SMART before a DS scene reply arrives.
@@ -132,7 +157,7 @@ internal object FilterAdjuster {
         val lux = telemetry.ambientLux
         val luma = telemetry.meanLuma
         val diff = telemetry.subjectVsBgDiff
-        return when {
+        val scenic = when {
             lux != null && lux < 35f -> FilterPreset.NIGHT_MOOD
             lux != null && lux >= 15000f -> FilterPreset.OXYGEN
             diff != null && diff <= -26 && (lux == null || lux >= 1500f) -> FilterPreset.GOLDEN
@@ -142,6 +167,8 @@ internal object FilterAdjuster {
             luma != null && luma > 165 -> FilterPreset.OXYGEN
             else -> FilterPreset.CLASSIC_FILM
         }
+        val flatPortraitLight = luma != null && luma >= 90 && diff != null && diff in -18..18
+        return if (telemetry.hasPerson && (scenic in coldPortraitPresets || flatPortraitLight)) FilterPreset.SOFT_PORTRAIT else scenic
     }
 
     // Continuous end-side micro-adjustments from real-time camera telemetry.
@@ -214,8 +241,13 @@ internal object FilterAdjuster {
         telemetry: LiveTelemetry,
     ): FilterUiState {
         val clampedIntensity = intensity.coerceIn(0f, 1f)
+        val autoPortrait = mode == FilterSelectionMode.AI_SMART && telemetry.hasPerson
+        val suggestion = aiSuggestion?.takeIf {
+            (mode != FilterSelectionMode.MANUAL || (aiAdaptiveEnabled && it.preset == selectedPreset)) &&
+                !(autoPortrait && it.preset in coldPortraitPresets)
+        }
         val resolvedPreset = when (mode) {
-            FilterSelectionMode.AI_SMART -> aiSuggestion?.preset ?: localPresetForTelemetry(telemetry)
+            FilterSelectionMode.AI_SMART -> suggestion?.preset ?: localPresetForTelemetry(telemetry)
             FilterSelectionMode.MANUAL -> selectedPreset
         }
 
@@ -225,7 +257,7 @@ internal object FilterAdjuster {
                 selectedPreset = selectedPreset,
                 intensity = clampedIntensity,
                 aiAdaptiveEnabled = aiAdaptiveEnabled,
-                aiSuggestion = aiSuggestion,
+                aiSuggestion = suggestion,
                 resolvedPreset = resolvedPreset,
                 resolvedGrade = FilterGrade.IDENTITY,
                 reason = null,
@@ -233,17 +265,10 @@ internal object FilterAdjuster {
         }
 
         val base = resolvedPreset.baseGrade
-        val aiDelta = if (aiAdaptiveEnabled && aiSuggestion != null) {
-            when {
-                mode == FilterSelectionMode.AI_SMART -> aiSuggestion.delta
-                aiSuggestion.preset == resolvedPreset -> aiSuggestion.delta
-                else -> aiSuggestion.delta.copy(
-                    temperature = aiSuggestion.delta.temperature * 0.5f,
-                    tint = aiSuggestion.delta.tint * 0.5f,
-                )
-            }
-        } else {
-            FilterDelta.ZERO
+        val aiDelta = when {
+            !aiAdaptiveEnabled || suggestion == null -> FilterDelta.ZERO
+            mode == FilterSelectionMode.MANUAL -> suggestion.delta.clamped(maxChange = 0.15f)
+            else -> suggestion.delta
         }
         val liveDelta = if (aiAdaptiveEnabled) telemetryDelta(resolvedPreset, telemetry) else FilterDelta.ZERO
         val totalDelta = (aiDelta + liveDelta).clamped()
@@ -259,21 +284,22 @@ internal object FilterAdjuster {
             contrast = base.contrast + totalDelta.contrast,
             highlights = base.highlights + totalDelta.highlights,
             shadows = base.shadows + totalDelta.shadows,
-            temperature = base.temperature + totalDelta.temperature,
+            temperature = (base.temperature + totalDelta.temperature).let { if (autoPortrait) it.coerceAtLeast(0f) else it },
             tint = base.tint + totalDelta.tint,
-            saturation = finalSaturation,
+            saturation = if (autoPortrait && resolvedPreset != FilterPreset.MONOCHROME) finalSaturation.coerceAtLeast(-0.05f) else finalSaturation,
+            shadowTint = if (autoPortrait && base.shadowTint.b > base.shadowTint.r) RgbTint() else base.shadowTint,
             glow = max(0f, base.glow + totalDelta.glow),
             grain = max(0f, base.grain + totalDelta.grain),
             intensity = clampedIntensity,
             lutPresetId = resolvedPreset.id,
-            lutStrength = 0.94f,
+            lutStrength = if (autoPortrait) 0.65f else 0.94f,
         ).clamped()
 
         val reason = when {
-            mode == FilterSelectionMode.AI_SMART && aiSuggestion != null -> aiSuggestion.summaryLabel()
+            mode == FilterSelectionMode.AI_SMART && suggestion != null -> suggestion.summaryLabel()
             mode == FilterSelectionMode.AI_SMART -> "${resolvedPreset.displayName} · 环境光自动匹配"
-            aiAdaptiveEnabled && aiSuggestion?.reason != null && aiSuggestion.preset == resolvedPreset ->
-                aiSuggestion.summaryLabel()
+            aiAdaptiveEnabled && suggestion?.reason != null ->
+                suggestion.summaryLabel()
             else -> null
         }
 
@@ -282,7 +308,7 @@ internal object FilterAdjuster {
             selectedPreset = selectedPreset,
             intensity = clampedIntensity,
             aiAdaptiveEnabled = aiAdaptiveEnabled,
-            aiSuggestion = aiSuggestion,
+            aiSuggestion = suggestion,
             resolvedPreset = resolvedPreset,
             resolvedGrade = grade,
             reason = reason,

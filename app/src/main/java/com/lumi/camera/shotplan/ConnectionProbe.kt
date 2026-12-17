@@ -28,7 +28,7 @@ internal suspend fun testConnection(config: ModelConfig, resources: Resources): 
     val worker = Dispatchers.IO.asExecutor()
     val response = withTimeoutOrNull(20_000L) {
         suspendCancellableCoroutine<Triple<ConnectionResult, Int?, String?>> { continuation ->
-            continuation.invokeOnCancellation { call.cancel(worker) }
+            continuation.invokeOnCancellation { call.cancel() }
             worker.execute {
                 val outcome = try {
                     val image = resources.openRawResource(R.raw.model_probe).use { it.readBytes() }

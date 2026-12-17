@@ -1,5 +1,6 @@
 package com.lumi.camera.ui
 
+import com.lumi.camera.shotplan.CompositionChoice
 import android.net.Uri
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
@@ -64,11 +65,14 @@ import com.lumi.camera.camera.LiveTelemetry
 import com.lumi.camera.camera.Point
 import com.lumi.camera.camera.SubjectChoiceChip
 import com.lumi.camera.camera.Viewfinder
+import com.lumi.camera.guidance.Uv
+import com.lumi.camera.vision.CaptureAxes
 import com.lumi.camera.guidance.GuideEvidence
 import com.lumi.camera.guidance.PoseGuidance
 import com.lumi.camera.guidance.StepProgress
-import com.lumi.camera.shotplan.CompositionChoice
 import com.lumi.camera.shotplan.CompositionPreset
+import com.lumi.camera.shotplan.PoseCatalog
+import com.lumi.camera.shotplan.PoseSubjectGroup
 import com.lumi.camera.shotplan.PresetSelection
 import com.lumi.camera.shotplan.ProactivityMode
 import com.lumi.camera.vision.PostShotRecrop
@@ -79,11 +83,20 @@ import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
+internal fun Viewfinder.poseGroupForTarget(preferredSingle: PoseSubjectGroup): PoseSubjectGroup {
+    val count = portraitCount ?: return poseGender ?: PoseCatalog.inferGroup(liveFaceCount, preferredSingle)
+    val single = poseGender?.takeIf { it == PoseSubjectGroup.FEMALE || it == PoseSubjectGroup.MALE }
+    return PoseCatalog.inferGroup(count, single ?: preferredSingle)
+}
+
+internal enum class GuideAction { PAN, HEIGHT, STEADY, STEP, ZOOM }
+
 internal data class GuidanceBanner(
     val text: String,
     val subtitle: String? = null,
     val ready: Boolean = false,
     val subtle: Boolean = false,
+    val action: GuideAction? = null,
 )
 
 /**
@@ -111,7 +124,7 @@ internal class GuidanceBannerStabilizer {
             current = candidate
             return candidate
         }
-        if (isUrgentTransition(prev, candidate) || nowMs - lastChangedMs >= minHoldMs) {
+        if (remainingHoldMs(candidate, nowMs, minHoldMs) == 0L) {
             current = candidate
             lastChangedMs = nowMs
         }
@@ -124,11 +137,13 @@ internal class GuidanceBannerStabilizer {
         if (candidate.text == prev.text && candidate.ready == prev.ready) return 0L
         if (isUrgentTransition(prev, candidate)) return 0L
         val elapsed = (nowMs - lastChangedMs).coerceAtLeast(0L)
-        return (minHoldMs - elapsed).coerceAtLeast(0L)
+        val hold = if (candidate.action == GuideAction.PAN || candidate.action == GuideAction.HEIGHT)
+            minOf(minHoldMs, 240L) else minHoldMs
+        return (hold - elapsed).coerceAtLeast(0L)
     }
 
     private fun isUrgentTransition(prev: GuidanceBanner, candidate: GuidanceBanner): Boolean {
-        return candidate.ready != prev.ready ||
+        return candidate.ready != prev.ready || candidate.action != prev.action ||
             prev.subtle ||
             candidate.subtle ||
             isStatusText(prev.text) ||
@@ -163,23 +178,25 @@ internal fun directionalMoveCue(
     ring: Point?,
     viewWidthPx: Float,
     viewHeightPx: Float,
+    axes: CaptureAxes = CaptureAxes(),
 ): String? {
     if (ring == null || viewWidthPx <= 0f || viewHeightPx <= 0f) return null
-    val dx = (ring.x - viewWidthPx * 0.5f) / viewWidthPx
-    val dy = (ring.y - viewHeightPx * 0.5f) / viewHeightPx
+    val photo = axes.point(Uv(ring.x.toDouble() / viewWidthPx, ring.y.toDouble() / viewHeightPx))
+    val dx = photo.x - 0.5
+    val dy = photo.y - 0.5
     val absX = abs(dx)
     val absY = abs(dy)
     if (absX < 0.045f && absY < 0.045f) return "微调对准绿环"
     return if (absX >= absY) {
-        if (dx > 0f) "往右移一点" else "往左移一点"
+        if (dx > 0f) "镜头向右转一点" else "镜头向左转一点"
     } else {
-        if (dy < 0f) "稍微抬高一点" else "稍微放低一点"
+        if (dy < 0f) "镜头向上抬一点" else "镜头向下压一点"
     }
 }
 
 internal fun Viewfinder.guidanceStep(): StepProgress? {
-    if (!hasTarget || ring == null || subjectLost || viewpointDrifted ||
-        evidence == GuideEvidence.RETURN_DIRECTION || suggestedZoom != null
+    if (!hasTarget || ring == null || autoShotPending || subjectLost || viewpointDrifted ||
+        evidence == GuideEvidence.RETURN_DIRECTION || suggestedZoom != null || confirmBackground
     ) return null
     return stepProgress
 }
@@ -202,14 +219,14 @@ internal fun resolveGuidanceBanner(
     } else {
         val pitch = frame.pitchDeg
         when {
-            pitch != null && preset == CompositionPreset.LOW_ANGLE && pitch < -8.0 ->
+            pitch != null && preset == CompositionPreset.LOW_ANGLE &&
+                (!frame.hasTarget || frame.compositionChoice == CompositionChoice.LOW_ANGLE_TALL) && pitch < -8.0 ->
                 "手机放低一点，微微上仰更显高"
             pitch != null && preset == CompositionPreset.SYMMETRY && abs(pitch) > 16.0 ->
                 "手机立直减少建筑歪斜"
             else -> null
         }
     }
-    val pendingStep = frame.stepProgress?.takeIf { !it.satisfied }
     val secondaryTip = if (front) {
         null
     } else {
@@ -220,41 +237,55 @@ internal fun resolveGuidanceBanner(
             else -> null
         }
     }
-    val moveCue = directionalMoveCue(frame.ring, viewWidthPx, viewHeightPx)
-    val stepFirst = frame.guidanceStep()?.satisfied == false
-    val stepCue = if (autoShotFired) "再拍时先移步，再对准绿环" else "先移步，再对准绿环"
+    val moveCue = directionalMoveCue(frame.ring, viewWidthPx, viewHeightPx, frame.axes)
+    val step = frame.guidanceStep()?.takeUnless { it.satisfied }
     val cloudRefining = recommendationStatus != null &&
-        (recommendationStatus.contains("正在") || recommendationStatus.contains("构图…"))
+        (recommendationStatus.contains("正在") || recommendationStatus.contains("构图…") || recommendationStatus.contains("精修中"))
+    val canGuide = frame.hasTarget && frame.ring != null && !frame.subjectLost && !frame.viewpointDrifted &&
+        frame.evidence != GuideEvidence.RETURN_DIRECTION && (recommendationStatus == null || cloudRefining)
     return when {
         !bound -> GuidanceBanner(if (front) "正在打开前置相机" else "正在打开后置相机", subtle = true)
-        cloudRefining && frame.hasTarget && frame.isOfflineBaseline && frame.ring != null && !frame.viewpointDrifted -> GuidanceBanner(
+        frame.autoShotPending && !frame.subjectLost && (recommendationStatus == null || cloudRefining) ->
+            GuidanceBanner("正在拍摄 · 请稳住")
+        // Missing IDs at selection cannot become a complete group by holding still.
+        frame.hasTarget && frame.incompleteGroup && autoShoot && !autoShotFired &&
+            !frame.subjectLost && recommendationStatus == null && frame.ring != null -> GuidanceBanner(
+            text = "合照未认全，暂不能自动拍",
+            subtitle = "手动拍合照，或长按选一人",
+        )
+        canGuide && !frame.ready && rollWarn -> GuidanceBanner("轻轻调平手机")
+        canGuide && frame.suggestedZoom != null -> GuidanceBanner("调整焦段", action = GuideAction.ZOOM)
+        canGuide && !front && !frame.ready && frame.headLine != null &&
+            (frame.alignedHint == null || frame.alignedHint == frame.headLine.tip) ->
+            GuidanceBanner(frame.headLine.tip, action = GuideAction.HEIGHT)
+        canGuide && step != null && (frame.alignedHint == null || frame.alignedHint.contains(step.direction.label)) ->
+            GuidanceBanner(frame.alignedHint ?: step.direction.label, action = GuideAction.STEP)
+        frame.alignedHint != null && (recommendationStatus == null || cloudRefining) -> GuidanceBanner(
+            text = frame.alignedHint,
+            subtitle = when {
+                frame.ready && autoShoot && !autoShotFired -> "稳住自动拍"
+                cloudRefining && !front -> "云端精修中…"
+                else -> null
+            },
+        )
+        canGuide && frame.settling -> GuidanceBanner("位置合适，稳住手机", action = GuideAction.STEADY)
+        cloudRefining && canGuide && frame.isOfflineBaseline -> GuidanceBanner(
             text = when {
                 frame.ready && autoShoot && !autoShotFired -> "构图就绪 · 稳住自动拍"
                 frame.ready -> "稳住 · 可以拍"
-                rollWarn -> "轻轻调平手机"
-                stepFirst -> stepCue
                 else -> moveCue ?: frame.reason ?: "端侧构图已就绪"
             },
             subtitle = if (front) null else "云端精修中…",
             ready = frame.ready,
+            action = if (!frame.ready && moveCue != null) GuideAction.PAN else null,
         )
         recommendationStatus != null -> GuidanceBanner(recommendationStatus)
         frame.ready && autoShoot && !autoShotFired -> GuidanceBanner("构图就绪 · 稳住自动拍", ready = true)
-        frame.ready && pendingStep != null -> GuidanceBanner("构图就绪 · ${pendingStep.direction.label}", ready = true)
-        frame.ready -> GuidanceBanner(
-            text = "稳住 · 可以拍",
-            subtitle = secondaryTip,
-            ready = true,
-        )
+        frame.ready -> GuidanceBanner("稳住 · 可以拍", ready = true)
         frame.viewpointDrifted -> GuidanceBanner("回到刚才的拍摄角度")
         frame.evidence == GuideEvidence.RETURN_DIRECTION -> GuidanceBanner("转回推荐构图方向")
-        frame.hasTarget && frame.ring == null -> GuidanceBanner("正在找回主体")
-        frame.hasTarget && rollWarn -> GuidanceBanner("轻轻调平手机")
-        stepFirst -> GuidanceBanner(stepCue)
-        frame.hasTarget && moveCue != null -> GuidanceBanner(
-            text = moveCue,
-            subtitle = if (front) null else frame.reason,
-        )
+        frame.hasTarget && (frame.subjectLost || frame.ring == null) -> GuidanceBanner("正在找回主体")
+        frame.hasTarget && moveCue != null -> GuidanceBanner(moveCue, action = GuideAction.PAN)
         frame.reason != null -> GuidanceBanner(
             text = frame.reason,
             subtitle = secondaryTip,
@@ -539,6 +570,7 @@ internal fun LastPhotoThumbSlot(
                 modifier = Modifier
                     .size(42.dp)
                     .clip(CircleShape)
+                    .clickable(onClickLabel = "打开 Lumi 相册", onClick = onClick)
                     .background(Color(0x1EFFFFFF))
                     .border(1.dp, LumiColors.Hairline, CircleShape),
                 contentAlignment = Alignment.Center,
@@ -810,13 +842,21 @@ private fun DrawScope.drawHighContrastLine(
     )
 }
 
+internal fun thirdGuide(axes: CaptureAxes, left: Boolean, width: Float, height: Float): Pair<Point, Point> {
+    val x = if (left) 1.0 / 3 else 2.0 / 3
+    return axes.previewPoint(Uv(x, 0.0), width, height) to axes.previewPoint(Uv(x, 1.0), width, height)
+}
+
 internal fun DrawScope.drawCompositionGuides(
     selection: PresetSelection,
     showBaseGrid: Boolean,
     meanLuma: Int? = null,
+    axes: CaptureAxes,
 ) {
-    val w = size.width
-    val h = size.height
+    fun point(x: Double, y: Double): Offset {
+        val p = axes.previewPoint(Uv(x, y), size.width, size.height)
+        return Offset(p.x, p.y)
+    }
     val brightScene = (meanLuma ?: 0) >= 165
     val baseShadowAlpha = if (brightScene) 0.46f else 0.30f
     val lineShadowAlpha = if (brightScene) 0.50f else 0.36f
@@ -831,57 +871,51 @@ internal fun DrawScope.drawCompositionGuides(
     when (selection.preset) {
         CompositionPreset.AUTO -> {
             if (showBaseGrid) {
-                drawHighContrastLine(baseGridColor, baseShadowAlpha, Offset(w / 3f, 0f), Offset(w / 3f, h), stroke)
-                drawHighContrastLine(baseGridColor, baseShadowAlpha, Offset(w * 2f / 3f, 0f), Offset(w * 2f / 3f, h), stroke)
-                drawHighContrastLine(baseGridColor, baseShadowAlpha, Offset(0f, h / 3f), Offset(w, h / 3f), stroke)
-                drawHighContrastLine(baseGridColor, baseShadowAlpha, Offset(0f, h * 2f / 3f), Offset(w, h * 2f / 3f), stroke)
+                drawHighContrastLine(baseGridColor, baseShadowAlpha, point(1.0 / 3.0, 0.0), point(1.0 / 3.0, 1.0), stroke)
+                drawHighContrastLine(baseGridColor, baseShadowAlpha, point(2.0 / 3.0, 0.0), point(2.0 / 3.0, 1.0), stroke)
+                drawHighContrastLine(baseGridColor, baseShadowAlpha, point(0.0, 1.0 / 3.0), point(1.0, 1.0 / 3.0), stroke)
+                drawHighContrastLine(baseGridColor, baseShadowAlpha, point(0.0, 2.0 / 3.0), point(1.0, 2.0 / 3.0), stroke)
             }
         }
         CompositionPreset.RULE_OF_THIRDS -> {
             val leftActive = selection.activeThirdSide == CompositionChoice.LEFT_THIRD
-            drawHighContrastLine(
-                if (leftActive) accentColor else lineColor,
-                if (leftActive) accentShadowAlpha else lineShadowAlpha,
-                Offset(w / 3f, 0f),
-                Offset(w / 3f, h),
-                if (leftActive) accentStroke else stroke,
-            )
-            drawHighContrastLine(
-                if (!leftActive) accentColor else lineColor,
-                if (!leftActive) accentShadowAlpha else lineShadowAlpha,
-                Offset(w * 2f / 3f, 0f),
-                Offset(w * 2f / 3f, h),
-                if (!leftActive) accentStroke else stroke,
-            )
-            drawHighContrastLine(lineColor, lineShadowAlpha, Offset(0f, h / 3f), Offset(w, h / 3f), stroke)
-            drawHighContrastLine(lineColor, lineShadowAlpha, Offset(0f, h * 2f / 3f), Offset(w, h * 2f / 3f), stroke)
+            for (left in listOf(true, false)) {
+                val (start, end) = thirdGuide(axes, left, size.width, size.height)
+                val active = left == leftActive
+                drawHighContrastLine(
+                    if (active) accentColor else lineColor, if (active) accentShadowAlpha else lineShadowAlpha,
+                    Offset(start.x, start.y), Offset(end.x, end.y), if (active) accentStroke else stroke,
+                )
+            }
+            drawHighContrastLine(lineColor, lineShadowAlpha, point(0.0, 1.0 / 3.0), point(1.0, 1.0 / 3.0), stroke)
+            drawHighContrastLine(lineColor, lineShadowAlpha, point(0.0, 2.0 / 3.0), point(1.0, 2.0 / 3.0), stroke)
         }
         CompositionPreset.SYMMETRY -> {
-            drawHighContrastLine(accentColor, accentShadowAlpha, Offset(w / 2f, 0f), Offset(w / 2f, h), accentStroke)
-            drawHighContrastLine(lineColor, lineShadowAlpha, Offset(0f, h / 2f), Offset(w, h / 2f), stroke)
+            drawHighContrastLine(accentColor, accentShadowAlpha, point(1.0 / 2.0, 0.0), point(1.0 / 2.0, 1.0), accentStroke)
+            drawHighContrastLine(lineColor, lineShadowAlpha, point(0.0, 1.0 / 2.0), point(1.0, 1.0 / 2.0), stroke)
         }
         CompositionPreset.SCENIC_SPACE -> {
             // Lower-third horizon band + quiet upper-sky breathing zone
-            drawHighContrastLine(accentColor, accentShadowAlpha, Offset(0f, h * 0.66f), Offset(w, h * 0.66f), accentStroke)
-            drawHighContrastLine(lineColor, lineShadowAlpha, Offset(w / 3f, h * 0.45f), Offset(w / 3f, h), stroke, pathEffect = dash)
-            drawHighContrastLine(lineColor, lineShadowAlpha, Offset(w * 2f / 3f, h * 0.45f), Offset(w * 2f / 3f, h), stroke, pathEffect = dash)
+            drawHighContrastLine(accentColor, accentShadowAlpha, point(0.0, 0.66), point(1.0, 0.66), accentStroke)
+            drawHighContrastLine(lineColor, lineShadowAlpha, point(1.0 / 3.0, 0.45), point(1.0 / 3.0, 1.0), stroke, pathEffect = dash)
+            drawHighContrastLine(lineColor, lineShadowAlpha, point(2.0 / 3.0, 0.45), point(2.0 / 3.0, 1.0), stroke, pathEffect = dash)
         }
         CompositionPreset.LOW_ANGLE -> {
             // Foot bottom baseline (92%) + upper headroom guide (28%) for tall full-body proportions
-            drawHighContrastLine(accentColor, accentShadowAlpha, Offset(0f, h * 0.92f), Offset(w, h * 0.92f), accentStroke, pathEffect = dash)
-            drawHighContrastLine(lineColor, lineShadowAlpha, Offset(0f, h * 0.28f), Offset(w, h * 0.28f), stroke, pathEffect = dash)
-            drawHighContrastLine(baseGridColor, baseShadowAlpha, Offset(w * 0.5f, h * 0.28f), Offset(w * 0.5f, h * 0.92f), stroke, pathEffect = dash)
+            drawHighContrastLine(accentColor, accentShadowAlpha, point(0.0, 0.92), point(1.0, 0.92), accentStroke, pathEffect = dash)
+            drawHighContrastLine(lineColor, lineShadowAlpha, point(0.0, 0.28), point(1.0, 0.28), stroke, pathEffect = dash)
+            drawHighContrastLine(baseGridColor, baseShadowAlpha, point(0.5, 0.28), point(0.5, 0.92), stroke, pathEffect = dash)
         }
         CompositionPreset.DIAGONAL -> {
             // Dynamic main & secondary diagonals
-            drawHighContrastLine(accentColor, accentShadowAlpha, Offset(0f, 0f), Offset(w, h), stroke)
-            drawHighContrastLine(lineColor, lineShadowAlpha, Offset(w, 0f), Offset(0f, h), stroke, pathEffect = dash)
+            drawHighContrastLine(accentColor, accentShadowAlpha, point(0.0, 0.0), point(1.0, 1.0), stroke)
+            drawHighContrastLine(lineColor, lineShadowAlpha, point(1.0, 0.0), point(0.0, 1.0), stroke, pathEffect = dash)
         }
         CompositionPreset.CLOSEUP -> {
             // Upper-third eye line (34%) + clean top headroom margin (14%)
-            drawHighContrastLine(accentColor, accentShadowAlpha, Offset(0f, h * 0.34f), Offset(w, h * 0.34f), accentStroke, pathEffect = dash)
-            drawHighContrastLine(lineColor, lineShadowAlpha, Offset(0f, h * 0.14f), Offset(w, h * 0.14f), stroke, pathEffect = dash)
-            drawHighContrastLine(baseGridColor, baseShadowAlpha, Offset(w * 0.5f, h * 0.14f), Offset(w * 0.5f, h * 0.55f), stroke, pathEffect = dash)
+            drawHighContrastLine(accentColor, accentShadowAlpha, point(0.0, 0.34), point(1.0, 0.34), accentStroke, pathEffect = dash)
+            drawHighContrastLine(lineColor, lineShadowAlpha, point(0.0, 0.14), point(1.0, 0.14), stroke, pathEffect = dash)
+            drawHighContrastLine(baseGridColor, baseShadowAlpha, point(0.5, 0.14), point(0.5, 0.55), stroke, pathEffect = dash)
         }
     }
 }

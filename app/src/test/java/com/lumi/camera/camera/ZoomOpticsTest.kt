@@ -10,6 +10,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ZoomOpticsTest {
+    @Test fun narrowWideAngleRangesUseRealMinimum() {
+        for (min in listOf(0.91f, 0.92f)) for (max in listOf(min, 1f, 8f)) {
+            val stops = resolveZoomStops(listOf(1f), min, max)
+            assertEquals(min, stops.first(), 0f)
+            org.junit.Assert.assertTrue(stops.all { it in min..max })
+        }
+    }
+
     @Test fun keyStopsUseEquivalentFieldsOfViewAndTheConfirmedStockShortcut() {
         val main = 5.59f / 10.24f
         val tele = 7.1f / 6.5536f

@@ -24,6 +24,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lumi.camera.shotplan.AiPoseOption
+import com.lumi.camera.shotplan.AiPosePlan
 import com.lumi.camera.shotplan.PoseScene
 import com.lumi.camera.shotplan.PoseSubjectGroup
 
@@ -36,6 +38,8 @@ internal fun PoseCoachPill(
     group: PoseSubjectGroup,
     cue: String,
     isCloudCustom: Boolean,
+    styleLabel: String? = null,
+    optionCounter: String? = null,
     onOpenDrawer: () -> Unit,
     onNextPose: () -> Unit,
     modifier: Modifier = Modifier,
@@ -55,6 +59,13 @@ internal fun PoseCoachPill(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
+            val badgeText = when {
+                isCloudCustom && !styleLabel.isNullOrBlank() && !optionCounter.isNullOrBlank() ->
+                    "AI·$styleLabel $optionCounter"
+                isCloudCustom && !styleLabel.isNullOrBlank() -> "AI·$styleLabel"
+                isCloudCustom -> "AI·${group.shortLabel}"
+                else -> "离线·${group.shortLabel}"
+            }
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(10.dp))
@@ -62,7 +73,7 @@ internal fun PoseCoachPill(
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             ) {
                 Text(
-                    text = if (isCloudCustom) "AI·${group.shortLabel}" else group.shortLabel,
+                    text = badgeText,
                     color = if (isCloudCustom) LumiColors.Emerald else LumiColors.Ivory,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -96,19 +107,35 @@ internal fun PoseCoachPill(
     }
 }
 
+internal fun needsPoseFacePick(
+    group: PoseSubjectGroup,
+    faces: Int,
+    hasTarget: Boolean,
+    showSilhouette: Boolean,
+): Boolean = showSilhouette && !hasTarget && faces > 1 &&
+    (group == PoseSubjectGroup.FEMALE || group == PoseSubjectGroup.MALE)
+
 /**
- * Compact bottom pose drawer allowing one-tap switching between Female / Male / Couple / Group,
- * 6 shooting scenes, vector silhouette visibility, and instant "Next Pose" cycling.
+ * Compact bottom pose drawer combining Scene-Aware AI Pose Director (3-4 live scene options + refresh)
+ * with zero-latency offline PoseCatalog fallback.
  */
 @Composable
 internal fun PoseCoachTray(
     activeGroup: PoseSubjectGroup,
     activeScene: PoseScene,
     activeCue: String,
+    activeTip: String?,
     isCloudCustom: Boolean,
+    aiPlan: AiPosePlan?,
+    selectedAiOptionIndex: Int,
+    aiLoading: Boolean,
+    aiStale: Boolean,
     showSilhouette: Boolean,
+    suggestFacePick: Boolean,
     onSelectGroup: (PoseSubjectGroup) -> Unit,
     onSelectScene: (PoseScene) -> Unit,
+    onSelectAiOption: (Int) -> Unit,
+    onRequestAiPoses: (avoidPrevious: Boolean) -> Unit,
     onNextPose: () -> Unit,
     onToggleSilhouette: () -> Unit,
     modifier: Modifier = Modifier,
@@ -119,7 +146,7 @@ internal fun PoseCoachTray(
             .padding(horizontal = 14.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        // Row 1: Subject group chips (Female / Male / Couple / Group) + Silhouette toggle + Next pose
+        // Row 1: Subject group chips + Silhouette toggle + AI Scene Director trigger
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -133,7 +160,7 @@ internal fun PoseCoachTray(
                             .clip(RoundedCornerShape(12.dp))
                             .background(if (selected) LumiColors.Ivory else Color(0x1CFFFFFF))
                             .clickable(role = Role.RadioButton) { onSelectGroup(group) }
-                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
                     ) {
                         Text(
                             text = group.label,
@@ -151,7 +178,7 @@ internal fun PoseCoachTray(
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (showSilhouette) LumiColors.IvoryMuted else Color(0x18FFFFFF))
                         .clickable(role = Role.Switch, onClick = onToggleSilhouette)
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .padding(horizontal = 7.dp, vertical = 4.dp),
                 ) {
                     Text(
                         text = if (showSilhouette) "线稿 开" else "线稿 关",
@@ -161,15 +188,26 @@ internal fun PoseCoachTray(
                         maxLines = 1,
                     )
                 }
+                val hasAi = aiPlan != null && aiPlan.options.isNotEmpty()
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(12.dp))
-                        .background(LumiColors.Emerald.copy(alpha = 0.2f))
-                        .clickable(role = Role.Button, onClick = onNextPose)
+                        .background(
+                            if (aiLoading) LumiColors.Emerald.copy(alpha = 0.14f)
+                            else LumiColors.Emerald.copy(alpha = 0.24f),
+                        )
+                        .clickable(enabled = !aiLoading, role = Role.Button) {
+                            onRequestAiPoses(hasAi)
+                        }
                         .padding(horizontal = 9.dp, vertical = 4.dp),
                 ) {
                     Text(
-                        text = "换动作 ↻",
+                        text = when {
+                            aiLoading -> "看现场中…"
+                            hasAi && aiStale -> "重新看现场 ↻"
+                            hasAi -> "换一批 AI ↻"
+                            else -> "AI 看现场"
+                        },
                         color = LumiColors.Emerald,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -179,7 +217,9 @@ internal fun PoseCoachTray(
             }
         }
 
-        // Row 2: Speakable director cue box
+        Text("看现场会向已配置的模型发送一张压缩取景图。", color = LumiColors.TextSecondary, fontSize = 10.sp)
+
+        // Row 2: Speakable director cue box (with scene summary / tip when AI-generated)
         Surface(
             shape = RoundedCornerShape(12.dp),
             color = Color(0x1CFFFFFF),
@@ -194,48 +234,120 @@ internal fun PoseCoachTray(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = if (isCloudCustom) "AI口令" else activeScene.label,
-                    color = if (isCloudCustom) LumiColors.Emerald else LumiColors.Ivory,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                )
-                Text(
-                    text = activeCue,
-                    color = LumiColors.TextPrimary,
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+                Column(
                     modifier = Modifier.weight(1f),
-                )
-            }
-        }
-
-        // Row 3: Horizontally scrollable scene selector
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            PoseScene.entries.forEach { scene ->
-                val selected = scene == activeScene
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val headerTag = when {
+                            isCloudCustom && aiPlan != null ->
+                                if (aiStale) "旧场景·${aiPlan.sceneSummary}" else "AI实景·${aiPlan.sceneSummary}"
+                            isCloudCustom -> "AI口令"
+                            suggestFacePick && !aiLoading && aiPlan == null -> "轻点主角的脸显示线稿 · 离线·${activeScene.label}"
+                            else -> "离线·${activeScene.label}"
+                        }
+                        Text(
+                            text = headerTag,
+                            color = if (isCloudCustom && !aiStale) LumiColors.Emerald else LumiColors.Ivory,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        text = activeCue,
+                        color = LumiColors.TextPrimary,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!activeTip.isNullOrBlank()) {
+                        Text(
+                            text = "机位提示：$activeTip",
+                            color = LumiColors.TextSecondary,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
-                        .background(if (selected) LumiColors.IvoryMuted else Color(0x14FFFFFF))
-                        .clickable(role = Role.RadioButton) { onSelectScene(scene) }
-                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                        .background(Color(0x22FFFFFF))
+                        .clickable(role = Role.Button, onClick = onNextPose)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
                 ) {
                     Text(
-                        text = scene.label,
-                        color = if (selected) LumiColors.Ivory else LumiColors.TextSecondary,
-                        fontSize = 11.sp,
-                        fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                        text = "换↻",
+                        color = LumiColors.Emerald,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                     )
+                }
+            }
+        }
+
+        // Row 3: Either selectable AI style chips (when AI options are present) or offline scene selector
+        val aiOptions: List<AiPoseOption> = aiPlan?.options.orEmpty()
+        if (aiOptions.isNotEmpty() && isCloudCustom) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                aiOptions.forEachIndexed { idx, opt ->
+                    val selected = idx == selectedAiOptionIndex.coerceIn(0, aiOptions.lastIndex)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (selected) LumiColors.Emerald.copy(alpha = 0.24f) else Color(0x16FFFFFF),
+                            )
+                            .clickable(role = Role.RadioButton) { onSelectAiOption(idx) }
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = "${idx + 1} ${opt.style}",
+                            color = if (selected) LumiColors.Emerald else LumiColors.TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                PoseScene.entries.forEach { scene ->
+                    val selected = scene == activeScene
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) LumiColors.IvoryMuted else Color(0x14FFFFFF))
+                            .clickable(role = Role.RadioButton) { onSelectScene(scene) }
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            text = scene.label,
+                            color = if (selected) LumiColors.Ivory else LumiColors.TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }

@@ -16,6 +16,14 @@ internal fun chatEndpoint(value: String, debug: Boolean): URL? = runCatching {
     }
 }.getOrNull()
 
+internal fun sameModelOrigin(oldAddress: String, newAddress: String, debug: Boolean): Boolean {
+    val old = chatEndpoint(oldAddress.trim(), debug) ?: return false
+    val new = chatEndpoint(newAddress.trim(), debug) ?: return false
+    fun URL.effectivePort() = if (port == -1) defaultPort else port
+    return old.protocol.equals(new.protocol, true) && old.host.equals(new.host, true) &&
+        old.effectivePort() == new.effectivePort()
+}
+
 internal data class ModelConfig(
     val address: String = "",
     val model: String = "",

@@ -15,3 +15,8 @@ internal class FrameGate {
         return true
     }
 }
+
+
+internal data class ShutterSession(val lensFacing: Int, val generation: Long) {
+    fun canFire(current: ShutterSession?) = this == current
+}

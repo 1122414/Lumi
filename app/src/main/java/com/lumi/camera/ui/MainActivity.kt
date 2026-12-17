@@ -1,5 +1,7 @@
 package com.lumi.camera.ui
 
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
@@ -96,6 +98,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -120,6 +123,7 @@ import com.lumi.camera.update.ReleaseInfo
 import com.lumi.camera.update.UpdateCheckResult
 import com.lumi.camera.camera.CameraControlsUiState
 import com.lumi.camera.camera.CameraPermissions
+import com.lumi.camera.camera.PermittedShot
 import com.lumi.camera.camera.CameraSession
 import com.lumi.camera.camera.CandidateOverlay
 import com.lumi.camera.camera.CaptureAspectRatio
@@ -128,6 +132,7 @@ import com.lumi.camera.camera.CloseupOverlay
 import com.lumi.camera.camera.DeviceOrientationHelper
 import com.lumi.camera.camera.ExposureControlMode
 import com.lumi.camera.camera.ExposureSolver
+import com.lumi.camera.camera.ShutterSession
 import com.lumi.camera.camera.FlashOption
 import com.lumi.camera.camera.LiveTelemetry
 import com.lumi.camera.camera.NativeProcessingMode
@@ -143,17 +148,30 @@ import com.lumi.camera.filter.FilterSelectionMode
 import com.lumi.camera.filter.FilterThumbnailRenderer
 import com.lumi.camera.filter.FilterUiState
 import com.lumi.camera.gallery.GalleryPhotoItem
+import com.lumi.camera.gallery.GalleryQueries
 import com.lumi.camera.gallery.LumiGalleryStore
 import com.lumi.camera.guidance.PoseGuidance
 import com.lumi.camera.observability.LumiCrashGuard
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.unit.IntOffset
+import com.lumi.camera.observability.DebugSampleStore
+import com.lumi.camera.observability.DiscomfortTag
 import com.lumi.camera.observability.LumiTelemetry
 import com.lumi.camera.shotplan.CompositionChoice
+import com.lumi.camera.shotplan.AiPosePlan
 import com.lumi.camera.shotplan.CompositionPreset
 import com.lumi.camera.shotplan.ConnectionResult
 import com.lumi.camera.shotplan.ModelConfig
 import com.lumi.camera.shotplan.ModelConfigStore
+import com.lumi.camera.shotplan.PoseSilhouette
 import com.lumi.camera.shotplan.PoseCatalog
 import com.lumi.camera.shotplan.PoseScene
+import com.lumi.camera.shotplan.SelectedPosePlan
+import com.lumi.camera.shotplan.PoseSceneRequest
 import com.lumi.camera.shotplan.PoseSubjectGroup
 import com.lumi.camera.shotplan.PresetSelection
 import com.lumi.camera.shotplan.ProactivityMode
@@ -174,28 +192,35 @@ private enum class BottomTray {
     POSE,
 }
 
+internal fun consumeVolumeShutter(repeatCount: Int?, shutter: (() -> Boolean)?) =
+    repeatCount == 0 && shutter?.invoke() == true
+
+internal class OrientationLifecycle(private val enable: () -> Unit, private val disable: () -> Unit) :
+    DefaultLifecycleObserver {
+    override fun onResume(owner: LifecycleOwner) = enable()
+    override fun onPause(owner: LifecycleOwner) = disable()
+    override fun onStop(owner: LifecycleOwner) = disable()
+}
+
 class MainActivity : ComponentActivity() {
     private var allowed by mutableStateOf(false)
     private var requested by mutableStateOf(false)
     private var session: CameraSession? = null
-    private var albumAction: (() -> Unit)? = null
     internal var hardwareShutterHandler: (() -> Boolean)? = null
+    private var pendingShutter: ((Boolean) -> Unit)? = null
     private val permissions = CameraPermissions(this, { granted ->
         allowed = granted
         requested = true
     }, { granted ->
-        val action = albumAction
-        albumAction = null
-        if (granted) action?.invoke() else notifyUser("未获准写入系统相册。请在系统设置中允许存储权限后重试。")
+        val shutter = pendingShutter
+        pendingShutter = null
+        shutter?.invoke(granted)
+        if (!granted) notifyUser("未获准写入系统相册。请在系统设置中允许存储权限后重试。")
     })
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-            val handler = hardwareShutterHandler
-            if (handler != null) {
-                if (event?.repeatCount == 0) handler()
-                return true
-            }
+            if (consumeVolumeShutter(event?.repeatCount, hardwareShutterHandler)) return true
         }
         return super.onKeyDown(keyCode, event)
     }
@@ -238,11 +263,10 @@ class MainActivity : ComponentActivity() {
                                 it,
                                 { session = it },
                                 { action ->
-                                    if (albumAction == null) {
-                                        val owner = session
-                                        albumAction = { if (session === owner) action() }
+                                    if (pendingShutter == null) {
+                                        pendingShutter = action
                                         permissions.requestAlbum()
-                                    }
+                                    } else action(false)
                                 },
                                 ::notifyUser,
                             )
@@ -280,7 +304,7 @@ private fun CameraScreen(
     store: ModelConfigStore,
     initial: ModelConfig,
     onSession: (CameraSession?) -> Unit,
-    onShoot: (() -> Unit) -> Unit,
+    onShoot: ((Boolean) -> Unit) -> Unit,
     onMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -307,6 +331,7 @@ private fun CameraScreen(
     var lastFailed by remember { mutableStateOf(store.lastFailed) }
 
     var modelSettingsOpen by remember { mutableStateOf(false) }
+    var debugTriageOpen by remember { mutableStateOf(false) }
     var cameraSettingsOpen by remember { mutableStateOf(false) }
     var privacyHealthOpen by remember { mutableStateOf(false) }
     var firstLaunchConsentOpen by remember { mutableStateOf(!PrivacyConsentStore.hasAccepted(context)) }
@@ -371,6 +396,7 @@ private fun CameraScreen(
     var evDragActive by remember { mutableStateOf(false) }
     var viewfinderWidthPx by remember { mutableFloatStateOf(0f) }
     var viewfinderHeightPx by remember { mutableFloatStateOf(0f) }
+    var countdownSession by remember { mutableStateOf<ShutterSession?>(null) }
     var countdownRemaining by remember { mutableIntStateOf(0) }
     var shutterFlashAlpha by remember { mutableFloatStateOf(0f) }
     val scope = rememberCoroutineScope()
@@ -420,35 +446,43 @@ private fun CameraScreen(
     }
     var autoShoot by remember { mutableStateOf(false) }
     var autoShootProgress by remember { mutableFloatStateOf(0f) }
-    // Two people may take turns moving. Brief readiness drops are still the same portrait.
-    var autoShotFired by remember(frame.portraitGuideId) { mutableStateOf(false) }
+    val autoShotFired = frame.autoShotFired
     var wasReady by remember { mutableStateOf(false) }
     var wasHorizonLevel by remember { mutableStateOf(false) }
     var shutterFlashJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
-    fun refreshGallery() {
+    val galleryQueries = remember { GalleryQueries() }
+    fun refreshGallery(open: Boolean = false) {
+        if (open) galleryViewerOpen = true
+        val generation = galleryQueries.begin()
         scope.launch {
             val loaded = withContext(Dispatchers.IO) { LumiGalleryStore.loadPhotos(context) }
-            galleryPhotos = loaded.filterNot { it.id in deletingPhotoIds }
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        galleryPhotos = withContext(Dispatchers.IO) { LumiGalleryStore.loadPhotos(context) }
-    }
-
-    LaunchedEffect(Unit) {
-        delay(1800L)
-        val result = withContext(Dispatchers.IO) {
-            AppUpdater.checkLatestRelease(currentVersion = BuildConfig.VERSION_NAME)
-        }
-        when (result) {
-            is UpdateCheckResult.UpdateAvailable -> availableUpdate = result.release
-            is UpdateCheckResult.UpToDate -> {
-                availableUpdate = null
-                withContext(Dispatchers.IO) { AppUpdater.cleanupOldApks(context) }
+            if (!galleryQueries.isLatest(generation)) return@launch
+            if (loaded == null) {
+                if (galleryViewerOpen) onMessage("未能读取相册，请稍后重试")
+                if (galleryPhotos.isEmpty()) galleryViewerOpen = false
+                return@launch
             }
-            is UpdateCheckResult.Failed -> Unit
+            galleryPhotos = loaded.filterNot { it.id in deletingPhotoIds }
+            if (lastReview != null && galleryPhotos.none { it.uri == lastReview?.photoUri }) lastReview = null
+            if (galleryPhotos.isEmpty()) {
+                if (galleryViewerOpen) onMessage("相册中暂无照片")
+                galleryViewerOpen = false
+            }
+        }
+    }
+
+    DisposableEffect(owner) {
+        val observer = object : DefaultLifecycleObserver {
+            override fun onResume(owner: LifecycleOwner) = refreshGallery()
+        }
+        val changes = (context.applicationContext as com.lumi.camera.LumiApplication).galleryChange
+        val photoSaved = androidx.lifecycle.Observer<Uri> { refreshGallery() }
+        changes.observe(owner, photoSaved)
+        owner.lifecycle.addObserver(observer)
+        onDispose {
+            changes.removeObserver(photoSaved)
+            owner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -467,7 +501,13 @@ private fun CameraScreen(
                 frame = next
                 if (next.ring != null || !next.hasTarget) paintRing = next.ring
             },
-            { bound = it },
+            { available ->
+                bound = available
+                if (!available) {
+                    countdownSession = null
+                    countdownRemaining = 0
+                }
+            },
             onMessage,
             { recommendationStatus = it },
             config,
@@ -484,9 +524,9 @@ private fun CameraScreen(
                 } else {
                     reviewBannerVisible = true
                 }
-                refreshGallery()
             },
             onExposure = { nextExp ->
+                if (exposureMode != nextExp.mode) uiPrefs.edit().putString("exposure_mode", nextExp.mode.wire).apply()
                 exposureState = nextExp
                 exposureMode = nextExp.mode
             },
@@ -501,6 +541,9 @@ private fun CameraScreen(
                 filterState = nextFilter
             },
             onControls = { nextControls ->
+                if (nextControls.hasFlash && controlsState.flash != nextControls.flash) {
+                    uiPrefs.edit().putString("flash_option", nextControls.flash.wire).apply()
+                }
                 controlsState = nextControls
             },
             onCaptureQueue = { nextQueue ->
@@ -516,6 +559,23 @@ private fun CameraScreen(
             initialFlash = initialFlash,
             initialAspectRatio = initialAspectRatio,
         )
+    }
+
+    LaunchedEffect(session, firstLaunchConsentOpen) {
+        startConsentedNetwork(firstLaunchConsentOpen, session::enableModelNetwork) {
+            delay(1800L)
+            val result = withContext(Dispatchers.IO) {
+                AppUpdater.checkLatestRelease(currentVersion = BuildConfig.VERSION_NAME)
+            }
+            when (result) {
+                is UpdateCheckResult.UpdateAvailable -> availableUpdate = result.release
+                is UpdateCheckResult.UpToDate -> {
+                    availableUpdate = null
+                    withContext(Dispatchers.IO) { AppUpdater.cleanupOldApks(context) }
+                }
+                is UpdateCheckResult.Failed -> Unit
+            }
+        }
     }
 
     val pickReferenceLauncher = rememberLauncherForActivityResult(
@@ -536,19 +596,20 @@ private fun CameraScreen(
             reviewBannerVisible = false
         }
     }
-    fun shutterFeedback() {
-        hostView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-        shutterFlashJob?.cancel()
-        shutterFlashJob = scope.launch {
-            shutterFlashAlpha = 0.72f
-            delay(75L)
-            shutterFlashAlpha = 0f
+    fun fireImmediateShutter(action: PermittedShot = { granted, feedback ->
+        if (granted) session.save { started -> if (started) feedback() }
+    }) {
+        onShoot { granted ->
+            action(granted) {
+                hostView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                shutterFlashJob?.cancel()
+                shutterFlashJob = scope.launch {
+                    shutterFlashAlpha = 0.72f
+                    delay(75L)
+                    shutterFlashAlpha = 0f
+                }
+            }
         }
-    }
-
-    fun fireImmediateShutter() {
-        shutterFeedback()
-        onShoot(session::save)
     }
 
     fun triggerShutter() {
@@ -561,6 +622,7 @@ private fun CameraScreen(
         if (timerOption == TimerOption.OFF) {
             fireImmediateShutter()
         } else {
+            countdownSession = session.shutterSession() ?: return
             countdownRemaining = timerOption.seconds
         }
     }
@@ -587,8 +649,12 @@ private fun CameraScreen(
                 }
             }
         }
-        if (listener.canDetectOrientation()) listener.enable()
-        onDispose { listener.disable() }
+        val lifecycleObserver = OrientationLifecycle(
+            enable = { if (listener.canDetectOrientation()) listener.enable() },
+            disable = listener::disable,
+        )
+        owner.lifecycle.addObserver(lifecycleObserver)
+        onDispose { owner.lifecycle.removeObserver(lifecycleObserver); listener.disable() }
     }
 
     val onboardingVisible = !firstLaunchConsentOpen && onboardingFlow.isOverlayVisible
@@ -610,15 +676,20 @@ private fun CameraScreen(
             countdownRemaining = 0
             return@LaunchedEffect
         }
+        val started = countdownSession ?: return@LaunchedEffect
         hostView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         delay(1000L)
-        if (!bound || anyDialogOpen) {
+        if (!bound || anyDialogOpen || !started.canFire(session.shutterSession())) {
             countdownRemaining = 0
             return@LaunchedEffect
         }
         if (countdownRemaining == 1) {
             countdownRemaining = 0
-            if (!zoom.changing) fireImmediateShutter()
+            if (!zoom.changing) fireImmediateShutter { granted, feedback ->
+                if (granted && started.canFire(session.shutterSession())) session.save { accepted ->
+                    if (accepted) feedback()
+                }
+            }
         } else if (countdownRemaining > 1) {
             countdownRemaining -= 1
         }
@@ -655,7 +726,6 @@ private fun CameraScreen(
             hostView.performHapticFeedback(code)
         }
         wasReady = frame.ready
-        if (!frame.ready && frame.portraitGuideId == null) autoShotFired = false
     }
 
     LaunchedEffect(frame.rollDeg) {
@@ -663,14 +733,17 @@ private fun CameraScreen(
         val absRoll = abs(roll)
         if (!wasHorizonLevel && absRoll <= 0.8) {
             wasHorizonLevel = true
-            hostView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            val started = countdownSession ?: return@LaunchedEffect
+        hostView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         } else if (wasHorizonLevel && absRoll >= 2.2) {
             wasHorizonLevel = false
         }
     }
 
     LaunchedEffect(
-        frame.portraitGuideId,
+        frame.guideId,
+        captureQueue.pendingCount,
+        frame.autoShotPending,
         frame.ready,
         autoShoot,
         autoShotFired,
@@ -681,31 +754,37 @@ private fun CameraScreen(
         zoom.changing,
         countdownRemaining,
     ) {
-        if (!autoShoot || !frame.ready || autoShotFired || anyDialogOpen || !bound || zoom.changing ||
+        // The viewfinder may have advanced since this effect was scheduled.
+        if (!autoShoot || !frame.ready || frame.autoShotFired || frame.autoShotPending ||
+            anyDialogOpen || !bound || zoom.changing ||
             countdownRemaining > 0 || frame.suggestedZoom != null || frame.stepProgress?.satisfied == false
         ) {
             autoShootProgress = 0f
             return@LaunchedEffect
         }
-        val portraitGuideId = frame.portraitGuideId
+        val guideId = frame.guideId
         val totalMs = 450L
         val stepMs = 30L
         // A busy preview can resume a delay late. Don't add that lag to every tick.
-        val startedNs = android.os.SystemClock.elapsedRealtimeNanos()
-        while (true) {
-            val elapsedMs = (android.os.SystemClock.elapsedRealtimeNanos() - startedNs) / 1_000_000L
-            if (elapsedMs >= totalMs) break
-            autoShootProgress = elapsedMs.toFloat() / totalMs
-            delay(minOf(stepMs, totalMs - elapsedMs))
+        session.setAutoCountdown(guideId, true)
+        try {
+            val startedNs = android.os.SystemClock.elapsedRealtimeNanos()
+            while (true) {
+                val elapsedMs = (android.os.SystemClock.elapsedRealtimeNanos() - startedNs) / 1_000_000L
+                if (elapsedMs >= totalMs) break
+                autoShootProgress = elapsedMs.toFloat() / totalMs
+                delay(minOf(stepMs, totalMs - elapsedMs))
+            }
+            var shutter = session.autoShutterAction(guideId)
+            while (shutter == null) {
+                delay(stepMs)
+                shutter = session.autoShutterAction(guideId)
+            }
+            autoShootProgress = 1f
+            fireImmediateShutter(shutter)
+        } finally {
+            session.setAutoCountdown(guideId, false)
         }
-        fun request() = session.automaticShot(portraitGuideId, ::shutterFeedback) { autoShotFired = true }
-        var shot = request()
-        while (shot == null) {
-            delay(stepMs)
-            shot = request()
-        }
-        autoShootProgress = 1f
-        onShoot(shot)
     }
 
     var settled by remember { mutableStateOf(false) }
@@ -734,19 +813,46 @@ private fun CameraScreen(
         else -> "可用"
     }
 
-    LaunchedEffect(frame.referenceGuidance?.poseCue) {
-        if (!frame.referenceGuidance?.poseCue.isNullOrBlank()) {
+    var aiPosePlan by remember(session, frame.poseSelection, lens.front) { mutableStateOf<SelectedPosePlan?>(null) }
+    var aiPoseOptionIndex by remember(session, frame.poseSelection, lens.front) { mutableIntStateOf(0) }
+    var pendingPose by remember(session) { mutableStateOf<PoseSceneRequest?>(null) }
+    val aiPoseLoading = pendingPose != null
+    var aiPoseAnchorPose by remember(session, frame.poseSelection, lens.front) { mutableStateOf<com.lumi.camera.guidance.Pose?>(null) }
+    var recentAiPoseCues by remember(session, frame.poseSelection, lens.front) { mutableStateOf<List<String>>(emptyList()) }
+
+    LaunchedEffect(activeTray == BottomTray.POSE) {
+        session.setPoseCoachActive(activeTray == BottomTray.POSE)
+    }
+    LaunchedEffect(frame.poseSelection, frame.poseOptions, frame.referenceGuidance?.poseCue) {
+        if (frame.poseOptions.isNotEmpty()) {
+            aiPosePlan = SelectedPosePlan(AiPosePlan(
+                sceneSummary = "AI 构图实景同步",
+                group = frame.poseGender ?: preferredSinglePoseGroup,
+                options = frame.poseOptions,
+            ), frame.poseSelection, lens.front)
+            aiPoseOptionIndex = 0
+            aiPoseAnchorPose = session.latestCameraPose()
+            useCloudPoseCue = true
+            recentAiPoseCues = (recentAiPoseCues + frame.poseOptions.map { it.cue }).distinct().takeLast(8)
+        } else if (!frame.referenceGuidance?.poseCue.isNullOrBlank()) {
             useCloudPoseCue = true
         }
     }
     LaunchedEffect(lens.front) {
         manualPoseScene = null
+        aiPosePlan = null
+        aiPoseAnchorPose = null
+        aiPoseOptionIndex = 0
     }
-    val inferredPoseGroup = PoseCatalog.inferGroup(
-        faceCount = frame.liveFaceCount,
-        preferredSingle = preferredSinglePoseGroup,
-    )
-    val activePoseGroup = manualPoseGroup ?: frame.poseGender ?: inferredPoseGroup
+    fun currentPoseGroup() = manualPoseGroup ?: frame.poseGroupForTarget(preferredSinglePoseGroup)
+    val activePoseGroup = currentPoseGroup()
+    LaunchedEffect(session, activePoseGroup, lens.front, frame.poseSelection) {
+        val request = pendingPose
+        if (request != null && !request.matches(request, currentPoseGroup(), lens.front, session.poseSelection)) {
+            pendingPose = null
+            session.cancelAiPoses()
+        }
+    }
     val inferredPoseScene = PoseCatalog.inferScene(
         front = lens.front,
         faceBox = frame.livePrimaryFaceBox,
@@ -757,20 +863,76 @@ private fun CameraScreen(
     val activeCatalogPose = remember(activePoseGroup, activePoseScene, poseIndex) {
         PoseCatalog.pick(activePoseGroup, activePoseScene, poseIndex)
     }
-    val cloudPoseCue = frame.referenceGuidance?.poseCue?.takeIf { it.isNotBlank() && useCloudPoseCue }
+    val activeAiPlan = aiPosePlan?.forScene(activePoseGroup, frame.poseSelection, lens.front)
+    val activeAiOptions = activeAiPlan?.options.orEmpty()
+    val selectedAiOption = if (useCloudPoseCue && activeAiOptions.isNotEmpty()) {
+        activeAiOptions[aiPoseOptionIndex.coerceIn(0, activeAiOptions.lastIndex)]
+    } else null
+    val cloudPoseCue = selectedAiOption?.cue
+        ?: frame.referenceGuidance?.poseCue?.takeIf { it.isNotBlank() && useCloudPoseCue }
     val effectivePoseCue = cloudPoseCue ?: activeCatalogPose.cue
+    val effectivePoseTip = if (selectedAiOption != null && selectedAiOption.silhouette == null)
+        listOfNotNull(selectedAiOption.tip, "此口令无线稿").joinToString(" · ") else selectedAiOption?.tip
     val isCloudCustomPose = cloudPoseCue != null
+    val aiPoseStale = activeAiPlan?.let { plan ->
+        val ageExpired = System.currentTimeMillis() - plan.generatedAtMs > 45_000L
+        val turnDeg = aiPoseAnchorPose?.let { anchor ->
+            session.latestCameraPose()?.degreesTo(anchor)
+        } ?: 0.0
+        ageExpired || turnDeg > 35.0
+    } == true
+    val triggerAiPoseDirector: (Boolean) -> Unit = { avoidPrevious ->
+        if (!aiPoseLoading) {
+            val request = PoseSceneRequest(currentPoseGroup(), lens.front, android.os.SystemClock.elapsedRealtimeNanos(), frame.poseSelection)
+            pendingPose = request
+            val anchorNow = session.latestCameraPose()
+            val avoid = if (avoidPrevious) recentAiPoseCues else emptyList()
+            session.requestAiPoses(request, avoid) { res ->
+                if (pendingPose?.id != request.id) return@requestAiPoses
+                val current = request.matches(pendingPose, currentPoseGroup(), lens.front, session.poseSelection)
+                pendingPose = null
+                if (!current) return@requestAiPoses
+                res.onSuccess { plan ->
+                    aiPosePlan = SelectedPosePlan(plan, request.selection, request.front)
+                    aiPoseOptionIndex = 0
+                    aiPoseAnchorPose = anchorNow ?: session.latestCameraPose()
+                    useCloudPoseCue = true
+                    recentAiPoseCues = (recentAiPoseCues + plan.options.map { it.cue }).distinct().takeLast(8)
+                    onMessage("已结合现场生成 ${plan.options.size} 套摆姿方案")
+                }.onFailure { err ->
+                    onMessage(err.message ?: "现场摆姿请求失败，已使用离线词库")
+                }
+            }
+        }
+    }
+    val cycleNextPose: () -> Unit = {
+        if (useCloudPoseCue && activeAiOptions.size >= 2) {
+            aiPoseOptionIndex = (aiPoseOptionIndex + 1) % activeAiOptions.size
+        } else {
+            useCloudPoseCue = false
+            poseIndex += 1
+        }
+    }
     val hasPortraitContext = frame.liveFaceCount > 0 ||
         lens.front ||
         frame.poseSilhouette != null ||
         !frame.referenceGuidance?.poseCue.isNullOrBlank() ||
+        activeAiOptions.isNotEmpty() ||
         activeTray == BottomTray.POSE
     val displayedPoseSilhouette = if (!showPoseSilhouette || frame.subjectLost) {
         null
+    } else if (selectedAiOption != null) {
+        selectedAiOption.silhouette
     } else if (activeTray == BottomTray.POSE || poseIndex > 0 || manualPoseScene != null) {
         activeCatalogPose.silhouette
     } else {
         frame.poseSilhouette
+    }
+
+    val poseLayouts = remember(displayedPoseSilhouette, frame.lockedPoseFaces, deviceBucketDeg) {
+        val anchors = if (displayedPoseSilhouette == PoseSilhouette.COUPLE_GROUP) frame.lockedPoseFaces
+            else listOfNotNull(frame.lockedPoseFaces.singleOrNull())
+        displayedPoseSilhouette?.let { template -> anchors.map { template.layout(it, deviceBucketDeg) } }.orEmpty()
     }
 
     Box(
@@ -785,14 +947,12 @@ private fun CameraScreen(
             CaptureAspectRatio.FULL -> Modifier.fillMaxSize()
             CaptureAspectRatio.RATIO_9_16 -> Modifier
                 .align(Alignment.Center)
-                .fillMaxWidth()
                 .aspectRatio(9f / 16f)
             CaptureAspectRatio.RATIO_3_4, CaptureAspectRatio.RATIO_1_1 -> Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
                 .padding(top = 48.dp)
-                .fillMaxWidth()
-                .aspectRatio(3f / 4f)
+                .aspectRatio(requireNotNull(controlsState.aspectRatio.portraitRatio))
         }
         Box(
             modifier = viewfinderModifier
@@ -816,6 +976,7 @@ private fun CameraScreen(
                     .pointerInput(session) {
                         detectTapGestures(
                             onTap = { offset ->
+                                if (session.pickPoseFace(offset.x, offset.y)) return@detectTapGestures
                                 if (activeTray != BottomTray.NONE) activeTray = BottomTray.NONE
                                 if (quickControlsOpen) quickControlsOpen = false
                                 if (session.focusAt(offset.x, offset.y)) {
@@ -849,9 +1010,8 @@ private fun CameraScreen(
                         }
                     },
             ) {
-                drawAspectRatioMask(controlsState.aspectRatio)
-                drawCompositionGuides(presetSelection, showGrid, frame.meanLuma)
-                displayedPoseSilhouette?.let { drawPoseSilhouette(it) }
+                drawCompositionGuides(presetSelection, showGrid, frame.meanLuma, frame.axes)
+                poseLayouts.forEach { drawPoseSilhouette(it) }
                 drawCloseupFrames(frame.closeups)
                 drawCandidateBrackets(frame.candidates)
                 frame.tapPoint?.let { tap -> drawTapReticle(tap) }
@@ -880,7 +1040,9 @@ private fun CameraScreen(
                     )
                 }
                 val mid = center
-                frame.rollDeg?.let { roll -> drawHorizonLevel(mid, roll) }
+                frame.rollDeg?.let { roll ->
+                    rotate(DeviceOrientationHelper.toUiIconRotation(deviceBucketDeg), mid) { drawHorizonLevel(mid, roll) }
+                }
                 paintRing?.takeIf { ringAlpha > 0f }?.let {
                     val dx = it.x - mid.x
                     val dy = it.y - mid.y
@@ -895,6 +1057,32 @@ private fun CameraScreen(
                     drawCircle(green, radius, ring, alpha = ringAlpha, style = Stroke(2.2.dp.toPx()))
                 }
                 drawCircle(Color.White.copy(alpha = 0.9f), 2.5.dp.toPx(), mid)
+            }
+
+            // Phase 3.1: Transparent subject tag anchored at the top-left of the active outline
+            // so the user immediately sees which subject & category Lumi locked onto.
+            val subjectLabel = frame.subjectLabel?.takeIf { it.isNotBlank() }
+            if (subjectLabel != null && frame.outline.isNotEmpty() && viewfinderWidthPx > 0 && viewfinderHeightPx > 0) {
+                val nonNullPts = frame.outline.filterNotNull()
+                if (nonNullPts.isNotEmpty()) {
+                    val anchorX = nonNullPts.minOf { it.x }.coerceIn(12f, (viewfinderWidthPx - 120f).coerceAtLeast(12f))
+                    val anchorY = (nonNullPts.minOf { it.y } - 34f).coerceIn(72f, (viewfinderHeightPx - 80f).coerceAtLeast(72f))
+                    Surface(
+                        modifier = Modifier.offset { IntOffset(anchorX.toInt(), anchorY.toInt()) },
+                        shape = RoundedCornerShape(8.dp),
+                        color = Color(0xB809090B),
+                        border = BorderStroke(1.dp, Color(0xAA46A9FF)),
+                    ) {
+                        Text(
+                            text = "主角 · $subjectLabel",
+                            color = Color(0xFFEAF4FF),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                }
             }
 
             focusTap?.let { activeFocus ->
@@ -921,14 +1109,16 @@ private fun CameraScreen(
                 Box(
                     Modifier
                         .matchParentSize()
-                        .background(Color.Black.copy(alpha = shutterFlashAlpha)),
+                        .background(Color.White.copy(alpha = shutterFlashAlpha)),
                 )
             }
 
             // Single clean top-center frosted guidance pill + anti-flicker stabilizer (clears 46dp floating top bar)
             val step = frame.guidanceStep()
             // A held pan from the previous phase can point against the new step.
-            val bannerStabilizer = remember(step?.satisfied == false) { GuidanceBannerStabilizer() }
+            val bannerStabilizer = remember(frame.guideId, frame.axes, lens.front, step?.direction, step?.satisfied) {
+                GuidanceBannerStabilizer()
+            }
             val rawBanner = remember(
                 frame,
                 bound,
@@ -954,11 +1144,8 @@ private fun CameraScreen(
                     preset = presetSelection.preset,
                 )
             }
-            var primaryBanner by remember { mutableStateOf<GuidanceBanner?>(null) }
-            LaunchedEffect(lens.front) {
-                bannerStabilizer.reset()
-            }
-            LaunchedEffect(rawBanner, lens.front) {
+            var primaryBanner by remember(bannerStabilizer) { mutableStateOf(rawBanner) }
+            LaunchedEffect(rawBanner, bannerStabilizer) {
                 val holdMs = if (lens.front) {
                     GuidanceBannerStabilizer.SELFIE_HOLD_MS
                 } else {
@@ -1014,37 +1201,42 @@ private fun CameraScreen(
                 } else {
                     null
                 }
+                val targetZoom = frame.suggestedZoom
                 Box(
                     modifier = Modifier.onGloballyPositioned { coords ->
                         onboardingAnchors[OnboardingTarget.AI_GUIDANCE] = coords.boundsInRoot()
                     },
                 ) {
-                    displayedBanner?.let { banner ->
-                        ViewfinderGuidancePill(banner = banner)
+                    when {
+                        displayedBanner?.action == GuideAction.STEP && step != null -> StepProgressPill(step)
+                        displayedBanner?.action == GuideAction.ZOOM && targetZoom != null -> {
+                            Surface(
+                                onClick = session::applySuggestedZoom,
+                                shape = RoundedCornerShape(18.dp),
+                                color = LumiColors.GlassDark,
+                                border = BorderStroke(1.dp, LumiColors.Ivory),
+                            ) {
+                                Text(
+                                    text = "切至 ${SubjectCandidates.formatZoomLabel(targetZoom)} ›",
+                                    color = LumiColors.Ivory,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                                )
+                            }
+                        }
+                        displayedBanner != null -> ViewfinderGuidancePill(banner = displayedBanner)
                     }
                 }
-                val targetZoom = frame.suggestedZoom
                 val beyondTip = frame.referenceGuidance?.beyondTip
                 when {
-                    targetZoom != null -> {
-                        Surface(
-                            onClick = session::applySuggestedZoom,
-                            shape = RoundedCornerShape(18.dp),
-                            color = LumiColors.GlassDark,
-                            border = BorderStroke(1.dp, LumiColors.Ivory),
-                        ) {
-                            Text(
-                                text = "建议切至 ${SubjectCandidates.formatZoomLabel(targetZoom)} ›",
-                                color = LumiColors.Ivory,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp),
-                            )
+                    displayedBanner?.action != null || frame.autoShotPending -> Unit
+                    frame.confirmBackground -> {
+                        androidx.compose.material3.TextButton(onClick = { session.confirmBackground(frame.guideId) }) {
+                            Text("已检查背景", color = LumiColors.Ivory)
                         }
                     }
-                    step != null -> {
-                        StepProgressPill(step)
-                    }
+                    frame.ready -> Unit
                     beyondTip != null -> {
                         ReferenceCoachBanner(ReferenceGuidance(beyondTip = beyondTip))
                     }
@@ -1100,12 +1292,20 @@ private fun CameraScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     val allowModelConfig = BuildConfig.DEBUG || !config.managedGateway
+                    @OptIn(ExperimentalFoundationApi::class)
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))
-                            .clickable(enabled = allowModelConfig, role = Role.Button) {
-                                if (allowModelConfig) modelSettingsOpen = true
-                            }
+                            .combinedClickable(
+                                enabled = allowModelConfig || BuildConfig.DEBUG,
+                                role = Role.Button,
+                                onClick = {
+                                    if (allowModelConfig) modelSettingsOpen = true
+                                },
+                                onLongClick = {
+                                    if (BuildConfig.DEBUG) debugTriageOpen = true
+                                },
+                            )
                             .padding(horizontal = 4.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1163,9 +1363,7 @@ private fun CameraScreen(
                             active = flashActive,
                             enabled = bound && !zoom.changing,
                             onClick = {
-                                val next = session.cycleFlash()
-                                uiPrefs.edit().putString("flash_option", next.wire).apply()
-                                onMessage(next.label)
+                                session.cycleFlash()
                             },
                         ) {
                             Box(Modifier.graphicsLayer { rotationZ = uiIconRotation }) {
@@ -1180,12 +1378,16 @@ private fun CameraScreen(
                     if (lens.canSwitch) {
                         TopIconButton(
                             description = if (lens.front) "切换到后置摄像头" else "切换到前置摄像头",
-                            enabled = bound && !zoom.changing,
-                            onClick = session::switchCamera,
+                            enabled = !zoom.changing,
+                            onClick = {
+                                countdownSession = null
+                                countdownRemaining = 0
+                                session.switchCamera()
+                            },
                         ) {
                             Box(Modifier.graphicsLayer { rotationZ = uiIconRotation }) {
                                 LensFlipIcon(
-                                    tint = if (bound && !zoom.changing) LumiColors.TextPrimary else LumiColors.TextMuted,
+                                    tint = if (!zoom.changing) LumiColors.TextPrimary else LumiColors.TextMuted,
                                 )
                             }
                         }
@@ -1242,7 +1444,7 @@ private fun CameraScreen(
                                                 append("AI ${mode.label}模式")
                                                 append(
                                                     when (mode) {
-                                                        ProactivityMode.PROACTIVE -> "（停稳自动分析）"
+                                                        ProactivityMode.PROACTIVE -> "（停稳自动发送取景单帧）"
                                                         ProactivityMode.MANUAL -> "（点按触发）"
                                                         ProactivityMode.QUIET -> "（仅水平仪）"
                                                     },
@@ -1393,11 +1595,12 @@ private fun CameraScreen(
                             group = activePoseGroup,
                             cue = effectivePoseCue,
                             isCloudCustom = isCloudCustomPose,
+                            styleLabel = selectedAiOption?.style,
+                            optionCounter = if (selectedAiOption != null && activeAiOptions.size >= 2) {
+                                "${aiPoseOptionIndex.coerceIn(0, activeAiOptions.lastIndex) + 1}/${activeAiOptions.size}"
+                            } else null,
                             onOpenDrawer = { activeTray = BottomTray.POSE },
-                            onNextPose = {
-                                useCloudPoseCue = false
-                                poseIndex += 1
-                            },
+                            onNextPose = cycleNextPose,
                             modifier = Modifier.padding(horizontal = 16.dp),
                         )
                     }
@@ -1493,11 +1696,7 @@ private fun CameraScreen(
                 BottomTray.EXPOSURE -> {
                     ManualExposurePanel(
                         state = exposureState,
-                        onSelectMode = { next ->
-                            exposureMode = next
-                            uiPrefs.edit().putString("exposure_mode", next.wire).apply()
-                            session.setExposureMode(next)
-                        },
+                        onSelectMode = session::setExposureMode,
                         onUpdateManual = session::updateManualExposure,
                         onApplyAiToManual = session::applyLatestAiToManual,
                         onResetManual = session::resetManualExposure,
@@ -1508,14 +1707,27 @@ private fun CameraScreen(
                         activeGroup = activePoseGroup,
                         activeScene = activePoseScene,
                         activeCue = effectivePoseCue,
+                        activeTip = effectivePoseTip,
                         isCloudCustom = isCloudCustomPose,
+                        aiPlan = activeAiPlan,
+                        selectedAiOptionIndex = aiPoseOptionIndex,
+                        aiLoading = aiPoseLoading,
+                        aiStale = aiPoseStale,
                         showSilhouette = showPoseSilhouette,
+                        suggestFacePick = needsPoseFacePick(
+                            activePoseGroup, frame.lockedPoseFaces.size, frame.hasTarget, showPoseSilhouette,
+                        ),
                         onSelectGroup = { nextGroup ->
+                            if (nextGroup != currentPoseGroup()) {
+                                pendingPose = null
+                                session.cancelAiPoses()
+                            }
                             manualPoseGroup = nextGroup
                             if (nextGroup == PoseSubjectGroup.FEMALE || nextGroup == PoseSubjectGroup.MALE) {
                                 preferredSinglePoseGroup = nextGroup
                                 uiPrefs.edit().putString("pose_group", nextGroup.wireName).apply()
                             }
+                            aiPosePlan = null
                             useCloudPoseCue = false
                             poseIndex = 0
                         },
@@ -1524,10 +1736,12 @@ private fun CameraScreen(
                             useCloudPoseCue = false
                             poseIndex = 0
                         },
-                        onNextPose = {
-                            useCloudPoseCue = false
-                            poseIndex += 1
+                        onSelectAiOption = { idx ->
+                            aiPoseOptionIndex = idx
+                            useCloudPoseCue = true
                         },
+                        onRequestAiPoses = triggerAiPoseDirector,
+                        onNextPose = cycleNextPose,
                         onToggleSilhouette = {
                             showPoseSilhouette = !showPoseSilhouette
                             uiPrefs.edit().putBoolean("show_pose_silhouette", showPoseSilhouette).apply()
@@ -1563,11 +1777,7 @@ private fun CameraScreen(
                             processingCount = captureQueue.pendingCount,
                             onClick = {
                                 reviewBannerVisible = false
-                                if (galleryPhotos.isNotEmpty()) {
-                                    galleryViewerOpen = true
-                                } else if (lastReview != null) {
-                                    activeReviewDialogTarget = lastReview
-                                }
+                                refreshGallery(open = true)
                             },
                         )
                     }
@@ -1730,6 +1940,58 @@ private fun CameraScreen(
             onDismiss = { updateDialogOpen = false },
         )
     }
+    if (BuildConfig.DEBUG && debugTriageOpen) {
+        @OptIn(ExperimentalLayoutApi::class)
+        val snap = LumiTelemetry.snapshot()
+        val savedCount = remember(debugTriageOpen) { DebugSampleStore.sampleCount(context) }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { debugTriageOpen = false },
+            containerColor = Color(0xFF15161A),
+            titleContentColor = LumiColors.TextPrimary,
+            textContentColor = LumiColors.TextSecondary,
+            title = { Text("Phase 0 诊断与不爽标记（Debug）", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        "点按下方标签，自动保存当前分析帧 + 候选框 + 原始回复到 files/debug_samples（已存 $savedCount 条）：",
+                        fontSize = 12.sp,
+                        color = LumiColors.TextSecondary,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        DiscomfortTag.entries.forEach { tag ->
+                            FilterChip(
+                                selected = false,
+                                onClick = {
+                                    DebugSampleStore.saveDiscomfortSample(context, tag)
+                                    onMessage("已记录「${tag.label}」样本（可通过 adb pull 导出）")
+                                    debugTriageOpen = false
+                                },
+                                label = { Text(tag.label, fontSize = 12.sp) },
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = LumiColors.Hairline)
+                    Text(
+                        snap.detailedReport(),
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        color = LumiColors.TextPrimary,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { debugTriageOpen = false }) {
+                    Text("关闭", color = LumiColors.Ivory)
+                }
+            },
+        )
+    }
     if (modelSettingsOpen) {
         ModelSettingsDialog(
             config,
@@ -1737,7 +1999,7 @@ private fun CameraScreen(
             onDismiss = { modelSettingsOpen = false },
             onTested = { draft, result -> if (draft == config) setFailure(result != ConnectionResult.SUCCESS) },
             onSaved = { saved, result ->
-                setFailure(result?.let { it != ConnectionResult.SUCCESS } ?: (saved == config && lastFailed))
+                setFailure(result?.let { it != ConnectionResult.SUCCESS } ?: (saved == config && store.lastFailed))
                 session.useModelConfig(saved)
                 config = saved
                 modelSettingsOpen = false
@@ -1771,6 +2033,7 @@ private fun CameraScreen(
             },
             onDeletePhoto = { item ->
                 if (item.id in deletingPhotoIds) return@LumiGalleryViewerDialog
+                galleryQueries.begin()
                 deletingPhotoIds = deletingPhotoIds + item.id
                 scope.launch {
                     val deleted = try {
@@ -1780,6 +2043,7 @@ private fun CameraScreen(
                     } finally {
                         deletingPhotoIds = deletingPhotoIds - item.id
                     }
+                    refreshGallery()
                     if (deleted) {
                         session.recordPhotoDeleted(item.uri)
                         if (lastReview?.photoUri == item.uri) lastReview = null
@@ -1800,17 +2064,15 @@ private fun CameraScreen(
             review = activeReview,
             preferenceSummary = session.preferenceSummary(),
             onDismiss = { activeReviewDialogTarget = null },
-            onSavedCopy = { proposalId, msg ->
+            onSavedCopy = { uri, proposalId, msg ->
+                if (uri != null) refreshGallery()
                 if (proposalId != null) {
                     session.recordRecropPreference(proposalId, isPortrait = activeReview.faceBox != null)
-                    refreshGallery()
                 }
                 onMessage(msg)
             },
             onResetPreferences = session::resetPreferences,
-            onRequestAiCritique = { bmp ->
-                withContext(Dispatchers.IO) { session.critiquePhoto(bmp) }
-            },
+            onRequestAiCritique = session::critiquePhoto,
         )
     }
     if (referenceDialogOpen && referenceState.hasReference) {

@@ -71,6 +71,7 @@ import com.lumi.camera.shotplan.PhotoCritique
 import com.lumi.camera.shotplan.PhotoQualityEvaluator
 import com.lumi.camera.shotplan.PhotoQualityScore
 import com.lumi.camera.shotplan.SavedDiagnostic
+import com.lumi.camera.vision.StraightenGeometry
 import com.lumi.camera.vision.FaceBox
 import com.lumi.camera.vision.NormalizedCrop
 import com.lumi.camera.vision.PostShotRecrop
@@ -237,15 +238,14 @@ internal fun PostShotReviewDialog(
     review: PostShotReview,
     preferenceSummary: String,
     onDismiss: () -> Unit,
-    onSavedCopy: (String?, String) -> Unit,
+    onSavedCopy: (android.net.Uri?, String?, String) -> Unit,
     onResetPreferences: () -> Unit,
     onRequestAiCritique: (suspend (Bitmap) -> Result<PhotoCritique>)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val previewBitmap by produceState<Bitmap?>(null, review.photoUri) {
-        value = withContext(Dispatchers.IO) { PostShotRecrop.loadPreviewBitmap(context, review.photoUri, maxEdge = 1080) }
-    }
+    val preview = galleryPreview(review.photoUri, 1080)
+    val previewBitmap = (preview as? GalleryPreview.Loaded)?.bitmap
 
     // Subject bounds: use capture-time metadata when present, or run on-device ML Kit detection for gallery history photos.
     var detectedSubject by remember(review.photoUri) { mutableStateOf<FaceBox?>(review.subjectBounds) }
@@ -258,11 +258,20 @@ internal fun PostShotReviewDialog(
     var aiCritiqueError by remember(review.photoUri) { mutableStateOf<String?>(null) }
     var aiCritiqueExpanded by remember(review.photoUri) { mutableStateOf(false) }
 
+    LaunchedEffect(review.photoUri, aiCritiqueLoading) {
+        val bitmap = previewBitmap
+        if (aiCritiqueLoading && bitmap != null && onRequestAiCritique != null) {
+            onRequestAiCritique(bitmap).onSuccess { aiCritique = it }
+                .onFailure { aiCritiqueError = it.message ?: "AI 点评暂不可用" }
+            aiCritiqueLoading = false
+        }
+    }
+
     LaunchedEffect(previewBitmap, review.photoUri) {
         val bmp = previewBitmap ?: return@LaunchedEffect
         var subj = detectedSubject
         var face = detectedFace
-        if (subj == null && face == null) {
+        if (subj == null && face == null && review.allowReviewDetection) {
             detectingSubject = true
             val found = withContext(Dispatchers.IO) { PostShotRecrop.detectSubjectInBitmap(bmp) }
             detectingSubject = false
@@ -280,31 +289,34 @@ internal fun PostShotReviewDialog(
         }
     }
 
-    val imageAspect = remember(previewBitmap) {
-        previewBitmap?.let { it.width.toFloat() / it.height.toFloat().coerceAtLeast(1f) } ?: (3f / 4f)
-    }
-
     var selectedAspect by remember(review.photoUri) { mutableStateOf(RecropAspect.ORIGINAL) }
     var straightenDeg by remember(review.photoUri) { mutableFloatStateOf(review.recommendedStraightenDeg) }
-    var crop by remember(review.photoUri) { mutableStateOf(NormalizedCrop.FULL) }
+    var manualCrop by remember(review.photoUri) { mutableStateOf(NormalizedCrop.FULL) }
     var selectedProposalId by remember(review.photoUri) { mutableStateOf<String?>(null) }
     var scoreExpanded by remember(review.photoUri) { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var prefText by remember(preferenceSummary) { mutableStateOf(preferenceSummary) }
 
-    val proposals = remember(detectedSubject, detectedFace, imageAspect, selectedAspect) {
+    val size = (preview as? GalleryPreview.Loaded)?.exportSize
+    val geometry = remember(size, straightenDeg) { StraightenGeometry(size?.width ?: 900, size?.height ?: 1200, straightenDeg) }
+    val imageAspect = geometry.aspect
+    val subject = geometry.visibleBox(detectedSubject)
+    val face = geometry.visibleBox(detectedFace)
+    val eye = geometry.eye(detectedFace)
+    val proposals = remember(geometry, detectedSubject, detectedFace, selectedAspect) {
         PostShotRecrop.generateProposals(
-            subjectBounds = detectedSubject,
-            faceBox = detectedFace,
-            imageAspect = imageAspect,
-            aspect = selectedAspect,
+            subjectBounds = subject, faceBox = face, eye = eye,
+            imageAspect = imageAspect, aspect = selectedAspect,
         )
     }
     val activeProposal = proposals.firstOrNull { it.id == selectedProposalId }
-    val hasEdit = !crop.isNearFullFrame() || abs(straightenDeg) >= 0.1f
+    val fallback = if (selectedProposalId == "custom") manualCrop
+        else PostShotRecrop.cropForAspect(subject, face, imageAspect, selectedAspect, eye)
+    val crop = PostShotRecrop.selectedCrop(selectedProposalId, proposals, fallback)
+    val hasEdit = PostShotRecrop.hasEdit(crop, selectedAspect, straightenDeg)
 
     val lockedNormRatio = remember(selectedAspect, imageAspect) {
-        selectedAspect.ratioWOverH?.let { it / imageAspect.coerceIn(0.25f, 4.0f) }
+        selectedAspect.ratioWOverH?.let { it / imageAspect }
     }
 
     Dialog(
@@ -375,7 +387,10 @@ internal fun PostShotReviewDialog(
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                     onClick = {
                         saving = true
-                        val suffix = selectedProposalId ?: selectedAspect.wire
+                        val proposalId = selectedProposalId
+                        val savedCrop = crop
+                        val savedAngle = straightenDeg
+                        val suffix = proposalId ?: selectedAspect.wire
                         val label = activeProposal?.title ?: when {
                             abs(straightenDeg) >= 0.1f && crop.isNearFullFrame() -> "拉平精修"
                             selectedAspect != RecropAspect.ORIGINAL -> "${selectedAspect.label} 精裁"
@@ -387,16 +402,19 @@ internal fun PostShotReviewDialog(
                                     PostShotRecrop.saveCroppedCopy(
                                         context = context,
                                         sourceUri = review.photoUri,
-                                        crop = crop,
+                                        crop = savedCrop,
                                         suffix = suffix,
-                                        straightenDeg = straightenDeg,
-                                    )
+                                        straightenDeg = savedAngle,
+                                    )?.also { uri ->
+                                        (context.applicationContext as com.lumi.camera.LumiApplication).galleryChange.postValue(uri)
+                                    }
                                 }
                             } finally {
                                 saving = false
                             }
                             onSavedCopy(
-                                if (saved != null) selectedProposalId else null,
+                                saved,
+                                if (saved != null) proposalId else null,
                                 if (saved != null) "已保存「$label」高清副本（原图已保留）"
                                 else "保存裁切副本失败，请检查存储权限。",
                             )
@@ -443,16 +461,9 @@ internal fun PostShotReviewDialog(
                                     if (aiCritique != null) {
                                         aiCritiqueExpanded = !aiCritiqueExpanded
                                     } else if (!aiCritiqueLoading) {
-                                        val targetBmp = previewBitmap ?: return@Surface
                                         aiCritiqueLoading = true
                                         aiCritiqueError = null
                                         aiCritiqueExpanded = true
-                                        scope.launch {
-                                            val res = onRequestAiCritique(targetBmp)
-                                            aiCritiqueLoading = false
-                                            res.onSuccess { aiCritique = it }
-                                                .onFailure { aiCritiqueError = it.message ?: "AI 点评暂不可用" }
-                                        }
                                     }
                                 },
                                 shape = RoundedCornerShape(12.dp),
@@ -532,14 +543,6 @@ internal fun PostShotReviewDialog(
             ) {
                 val bmp = previewBitmap
                 if (bmp != null) {
-                    val inscribedScale = remember(bmp, straightenDeg) {
-                        PostShotRecrop.inscribedScaleForRotation(
-                            imageW = bmp.width.toFloat(),
-                            imageH = bmp.height.toFloat(),
-                            angleDeg = straightenDeg,
-                        )
-                    }
-                    val zoomForInscribed = (1f / inscribedScale).coerceIn(1f, 2.2f)
                     Box(
                         modifier = Modifier
                             .aspectRatio(imageAspect)
@@ -555,8 +558,8 @@ internal fun PostShotReviewDialog(
                                 .fillMaxSize()
                                 .graphicsLayer {
                                     rotationZ = straightenDeg
-                                    scaleX = zoomForInscribed
-                                    scaleY = zoomForInscribed
+                                    scaleX = geometry.width.toFloat() / geometry.outputWidth
+                                    scaleY = geometry.height.toFloat() / geometry.outputHeight
                                 },
                         )
 
@@ -564,14 +567,14 @@ internal fun PostShotReviewDialog(
                             crop = crop,
                             lockedNormRatio = lockedNormRatio,
                             onCropChange = { updated ->
-                                crop = updated
+                                manualCrop = updated
                                 selectedProposalId = "custom"
                             },
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
                 } else {
-                    Text("正在加载照片…", color = LumiColors.TextMuted, fontSize = 13.sp)
+                    Text(if (preview == GalleryPreview.Failed) "照片无法读取，可能已删除或损坏" else "正在加载照片…", color = LumiColors.TextMuted, fontSize = 13.sp)
                 }
             }
 
@@ -597,7 +600,6 @@ internal fun PostShotReviewDialog(
                         onClick = {
                             selectedAspect = RecropAspect.ORIGINAL
                             selectedProposalId = null
-                            crop = NormalizedCrop.FULL
                         },
                     )
                     proposals.forEach { proposal ->
@@ -607,7 +609,6 @@ internal fun PostShotReviewDialog(
                             accentEmerald = true,
                             onClick = {
                                 selectedProposalId = proposal.id
-                                crop = proposal.crop
                             },
                         )
                     }
@@ -629,12 +630,6 @@ internal fun PostShotReviewDialog(
                             onClick = {
                                 selectedAspect = aspect
                                 selectedProposalId = null
-                                crop = PostShotRecrop.cropForAspect(
-                                    subjectBounds = detectedSubject,
-                                    faceBox = detectedFace,
-                                    imageAspect = imageAspect,
-                                    aspect = aspect,
-                                )
                             },
                         )
                     }
@@ -920,22 +915,20 @@ private fun resizeFromAnchor(
     leftFromAnchor: Boolean,
     topFromAnchor: Boolean,
 ): NormalizedCrop {
-    val safeMaxW = maxW.coerceAtLeast(minCrop)
-    val safeMaxH = maxH.coerceAtLeast(minCrop)
     val (w, h) = if (lockedRatio == null) {
-        rawW.coerceIn(minCrop, safeMaxW) to rawH.coerceIn(minCrop, safeMaxH)
+        rawW.coerceIn(minCrop.coerceAtMost(maxW), maxW) to rawH.coerceIn(minCrop.coerceAtMost(maxH), maxH)
     } else {
-        val maxHForRatio = min(safeMaxH, safeMaxW / lockedRatio)
+        val maxHForRatio = min(maxH, maxW / lockedRatio)
         val minHForRatio = max(minCrop, minCrop / lockedRatio).coerceAtMost(maxHForRatio)
         val blendedH = ((rawH + rawW / lockedRatio) * 0.5f).coerceIn(minHForRatio, maxHForRatio)
-        (blendedH * lockedRatio) to blendedH
+        (blendedH * lockedRatio).coerceAtMost(maxW) to blendedH
     }
     val left = if (leftFromAnchor) (anchorX - w).coerceIn(0f, 1f - w) else anchorX.coerceIn(0f, 1f - w)
     val top = if (topFromAnchor) (anchorY - h).coerceIn(0f, 1f - h) else anchorY.coerceIn(0f, 1f - h)
     return NormalizedCrop(
         left = left,
         top = top,
-        right = (left + w).coerceIn(left + 0.05f, 1f),
-        bottom = (top + h).coerceIn(top + 0.05f, 1f),
+        right = (left + w).coerceAtMost(1f),
+        bottom = (top + h).coerceAtMost(1f),
     )
 }

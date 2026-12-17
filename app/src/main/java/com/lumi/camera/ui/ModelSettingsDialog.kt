@@ -29,14 +29,27 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+internal class ModelAddressField(initial: ModelConfig, private val debug: Boolean) {
+    var address by mutableStateOf(initial.address)
+        private set
+    var key by mutableStateOf(TextFieldState(initial.apiKey))
+        private set
+
+    fun change(next: String) {
+        // A fresh secure field also discards selection and undo history from the previous origin.
+        if (!sameModelOrigin(address, next, debug)) key = TextFieldState()
+        address = next
+    }
+}
+
 @Composable
 internal fun ModelSettingsDialog(current: ModelConfig, store: ModelConfigStore, onDismiss: () -> Unit,
     onTested: (ModelConfig, ConnectionResult) -> Unit, onSaved: (ModelConfig, ConnectionResult?) -> Unit) {
-    var address by remember { mutableStateOf(current.address) }
+    val service = remember { ModelAddressField(current, BuildConfig.DEBUG) }
     var model by remember { mutableStateOf(current.model) }
     // Keep the key out of saved instance state, even when the dialog is recreated.
-    val key = remember { TextFieldState(current.apiKey) }
-    val draft = ModelConfig(address.trim(), model.trim(), key.text.toString())
+    val key = service.key
+    val draft = ModelConfig(service.address.trim(), model.trim(), key.text.toString())
     val error = draft.validationError(BuildConfig.DEBUG)
     val endpoint = chatEndpoint(draft.address, BuildConfig.DEBUG)
     var reveal by remember { mutableStateOf(false) }
@@ -64,7 +77,10 @@ internal fun ModelSettingsDialog(current: ModelConfig, store: ModelConfigStore, 
             Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("模型设置", style = MaterialTheme.typography.titleLarge)
-                OutlinedTextField(address, { address = it }, Modifier.fillMaxWidth(),
+                OutlinedTextField(service.address, { next ->
+                    service.change(next)
+                    if (service.key !== key) reveal = false
+                }, Modifier.fillMaxWidth(),
                     label = { Text("接口地址") }, singleLine = true, enabled = !saving,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
                 if (endpoint?.protocol == "http" && endpoint.host != "127.0.0.1")
@@ -99,6 +115,16 @@ internal fun ModelSettingsDialog(current: ModelConfig, store: ModelConfigStore, 
                     reveal = false
                     testing = true
                 }, enabled = error == null && !testing && !saving) { Text("测试连接") }
+                TextButton({
+                    saving = true
+                    testing = false
+                    reveal = false
+                    scope.launch {
+                        val restored = withContext(Dispatchers.IO) { if (store.clear()) store.read() else null }
+                        if (restored != null) onSaved(restored, null)
+                        else { saving = false; saveError = true }
+                    }
+                }, enabled = !saving) { Text("清除自定义配置 · 恢复默认") }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     TextButton(onDismiss, enabled = !saving) { Text("取消") }
                     Button({

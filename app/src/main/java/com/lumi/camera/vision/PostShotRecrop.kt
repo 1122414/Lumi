@@ -1,6 +1,10 @@
 package com.lumi.camera.vision
 
-import android.content.ContentValues
+import com.lumi.camera.guidance.Uv
+import com.lumi.camera.camera.Extent
+import android.view.Surface
+import com.lumi.camera.camera.CaptureAspectRatio
+import com.lumi.camera.gallery.GalleryJpeg
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -9,8 +13,6 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.media.ExifInterface
 import android.net.Uri
-import android.os.Build
-import android.os.Environment
 import android.provider.MediaStore
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
@@ -18,6 +20,9 @@ import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.google.mlkit.vision.objects.ObjectDetection
 import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
+import com.lumi.camera.shotplan.CompositionChoice
+import com.lumi.camera.shotplan.CompositionPreset
+import com.lumi.camera.shotplan.PhotoSceneKind
 import com.lumi.camera.shotplan.DirectorCue
 import com.lumi.camera.shotplan.PhotoQualityEvaluator
 import com.lumi.camera.shotplan.PhotoQualityScore
@@ -65,6 +70,38 @@ internal data class NormalizedCrop(
     }
 }
 
+internal class StraightenGeometry(val width: Int, val height: Int, angle: Float) {
+    val degrees = if (abs(angle) < 0.05f) 0f else angle
+    private val scale = PostShotRecrop.inscribedScaleForRotation(width.toFloat(), height.toFloat(), degrees)
+    val outputWidth = (width * scale).toInt().coerceIn(1, width)
+    val outputHeight = (height * scale).toInt().coerceIn(1, height)
+    val aspect = outputWidth.toFloat() / outputHeight
+    private val radians = Math.toRadians(degrees.toDouble())
+    private val c = cos(radians)
+    private val s = sin(radians)
+    private val tx = (outputWidth - c * width + s * height) / 2
+    private val ty = (outputHeight - s * width - c * height) / 2
+
+    fun matrixValues() = floatArrayOf(c.toFloat(), -s.toFloat(), tx.toFloat(),
+        s.toFloat(), c.toFloat(), ty.toFloat(), 0f, 0f, 1f)
+
+    fun point(x: Double, y: Double) = Uv((c * width * x - s * height * y + tx) / outputWidth,
+        (s * width * x + c * height * y + ty) / outputHeight)
+
+    fun visibleBox(box: FaceBox?): FaceBox? {
+        if (box == null || degrees == 0f) return box
+        val corners = listOf(point(box.left, box.top), point(box.right, box.top),
+            point(box.left, box.bottom), point(box.right, box.bottom))
+        val visible = FaceBox(corners.minOf { it.x }.coerceAtLeast(0.0), corners.minOf { it.y }.coerceAtLeast(0.0),
+            corners.maxOf { it.x }.coerceAtMost(1.0), corners.maxOf { it.y }.coerceAtMost(1.0))
+        return visible.takeIf { it.left < it.right && it.top < it.bottom }
+    }
+
+    fun eye(face: FaceBox?) = face?.takeIf { degrees != 0f }?.let {
+        point((it.left + it.right) / 2, it.top + (it.bottom - it.top) * 0.38)
+    }
+}
+
 internal data class RecropProposal(
     val id: String,
     val title: String,
@@ -78,6 +115,7 @@ internal data class PostShotReview(
     val proposals: List<RecropProposal>,
     val qualityScore: PhotoQualityScore? = null,
     val capturedAtMs: Long = System.currentTimeMillis(),
+    val allowReviewDetection: Boolean = true,
     val rollDeg: Double? = null,
     val subjectBounds: FaceBox? = null,
     val faceBox: FaceBox? = null,
@@ -87,15 +125,59 @@ internal data class PostShotReview(
      * Active when camera tilt was noticeably off-level (1.5°..12°).
      */
     val recommendedStraightenDeg: Float
-        get() {
-            val r = rollDeg ?: return 0f
-            if (abs(r) < 1.5 || abs(r) > 12.0) return 0f
-            return ((-r * 10.0).roundToInt() / 10.0).toFloat()
+        get() = PostShotRecrop.straightenCorrection(rollDeg)
+}
+
+// Preview, analysis and capture share the CameraX ViewPort. Normalized boxes already
+// exclude the sensor crop. Only the change from display to saved orientation remains.
+internal data class ShotViewport(val surfaceRotation: Int, val imageAspect: Float,
+    private val finalCrop: FaceBox = FaceBox(0.0, 0.0, 1.0, 1.0)) {
+    companion object {
+        fun fromOutput(surfaceRotation: Int, width: Int, height: Int, jpegRotationDegrees: Int,
+            aspect: CaptureAspectRatio? = null): ShotViewport {
+            require(width > 0 && height > 0)
+            val w = if (jpegRotationDegrees % 180 == 0) width else height
+            val h = if (jpegRotationDegrees % 180 == 0) height else width
+            if (aspect != CaptureAspectRatio.RATIO_1_1 || w == h) {
+                return ShotViewport(surfaceRotation, w.toFloat() / h)
+            }
+            // The square renderer can trim a rounding pixel from CameraX's integer viewport.
+            val crop = aspect.cropRectFor(w, h)
+            return ShotViewport(surfaceRotation, 1f, FaceBox(crop.left.toDouble() / w, crop.top.toDouble() / h,
+                (crop.left + crop.width).toDouble() / w, (crop.top + crop.height).toDouble() / h))
         }
+    }
+
+    fun map(box: FaceBox): FaceBox? {
+        val l = box.left.coerceIn(0.0, 1.0)
+        val t = box.top.coerceIn(0.0, 1.0)
+        val r = box.right.coerceIn(0.0, 1.0)
+        val b = box.bottom.coerceIn(0.0, 1.0)
+        if (l >= r || t >= b) return null
+        val rotated = when (surfaceRotation) {
+            Surface.ROTATION_90 -> FaceBox(t, 1 - r, b, 1 - l)
+            Surface.ROTATION_180 -> FaceBox(1 - r, 1 - b, 1 - l, 1 - t)
+            Surface.ROTATION_270 -> FaceBox(1 - b, l, 1 - t, r)
+            else -> FaceBox(l, t, r, b)
+        }
+        fun x(u: Double) = ((u - finalCrop.left) / (finalCrop.right - finalCrop.left)).coerceIn(0.0, 1.0)
+        fun y(v: Double) = ((v - finalCrop.top) / (finalCrop.bottom - finalCrop.top)).coerceIn(0.0, 1.0)
+        return FaceBox(x(rotated.left), y(rotated.top), x(rotated.right), y(rotated.bottom))
+            .takeIf { it.left < it.right && it.top < it.bottom }
+    }
 }
 
 internal object PostShotRecrop {
     private const val MAX_RECROP_EDGE = 4096
+
+    internal fun hasEdit(crop: NormalizedCrop, aspect: RecropAspect, straightenDeg: Float) =
+        crop != NormalizedCrop.FULL || aspect != RecropAspect.ORIGINAL || abs(straightenDeg) >= 0.1f
+
+    internal fun straightenCorrection(effectiveRollDeg: Double?): Float {
+        val roll = effectiveRollDeg ?: return 0f
+        if (abs(roll) !in 1.5..12.0) return 0f
+        return ((-roll * 10.0).roundToInt() / 10.0).toFloat()
+    }
 
     fun buildReview(
         photoUri: Uri,
@@ -109,27 +191,24 @@ internal object PostShotRecrop {
         backgroundClutter: Double? = null,
         unresolvedStep: Boolean = false,
         faceBox: FaceBox? = null,
-        surfaceRotation: Int = android.view.Surface.ROTATION_0,
-        aspectRatio: com.lumi.camera.camera.CaptureAspectRatio = com.lumi.camera.camera.CaptureAspectRatio.RATIO_3_4,
+        output: ShotViewport = ShotViewport(0, 3f / 4f),
         subjectVsBgDiff: Int? = null,
         highlightClipPct: Int? = null,
         shadowClipPct: Int? = null,
         isStaticEstimate: Boolean = false,
+        allowReviewDetection: Boolean = true,
+        capturedAtMs: Long = System.currentTimeMillis(),
+        selectedKind: PhotoSceneKind? = null,
+        choice: CompositionChoice? = null,
+        preset: CompositionPreset = CompositionPreset.AUTO,
     ): PostShotReview {
-        val mappedSubject = subjectBounds?.let { mapPortraitBoxToSavedPhoto(it, surfaceRotation, aspectRatio) }
-        val mappedFace = faceBox?.let { mapPortraitBoxToSavedPhoto(it, surfaceRotation, aspectRatio) }
-        val isLandscape = surfaceRotation == android.view.Surface.ROTATION_90 ||
-            surfaceRotation == android.view.Surface.ROTATION_270
-        val imageAspect = when (aspectRatio) {
-            com.lumi.camera.camera.CaptureAspectRatio.FULL -> if (isLandscape) 20f / 9f else 9f / 20f
-            com.lumi.camera.camera.CaptureAspectRatio.RATIO_1_1 -> 1f
-            com.lumi.camera.camera.CaptureAspectRatio.RATIO_9_16 -> if (isLandscape) 16f / 9f else 9f / 16f
-            com.lumi.camera.camera.CaptureAspectRatio.RATIO_3_4 -> if (isLandscape) 4f / 3f else 3f / 4f
-        }
+        val mappedSubject = subjectBounds?.let(output::map)
+        val mappedFace = faceBox?.let(output::map)
+        val imageAspect = output.imageAspect
         val summary = reviewSummary(mappedSubject, rollDeg, wasReady, reason, directorCue)
         val proposals = generateProposals(mappedSubject, mappedFace, imageAspect = imageAspect)
         val quality = PhotoQualityEvaluator.evaluate(
-            subjectBounds = subjectBounds,
+            subjectBounds = mappedSubject,
             rollDeg = rollDeg,
             wasReady = wasReady,
             meanLuma = meanLuma,
@@ -137,7 +216,7 @@ internal object PostShotRecrop {
             backgroundClutter = backgroundClutter,
             unresolvedStep = unresolvedStep,
             directorCue = directorCue,
-            hasFace = mappedFace != null || faceBox != null,
+            hasFace = mappedFace != null, selectedKind = selectedKind, choice = choice, preset = preset,
             subjectVsBgDiff = subjectVsBgDiff,
             highlightClipPct = highlightClipPct,
             shadowClipPct = shadowClipPct,
@@ -145,12 +224,14 @@ internal object PostShotRecrop {
         )
         return PostShotReview(
             photoUri = photoUri,
+            capturedAtMs = capturedAtMs,
             summary = summary,
             proposals = proposals,
             qualityScore = quality,
             rollDeg = rollDeg,
             subjectBounds = mappedSubject,
             faceBox = mappedFace,
+            allowReviewDetection = allowReviewDetection && subjectBounds == null && faceBox == null,
         )
     }
 
@@ -160,13 +241,13 @@ internal object PostShotRecrop {
      */
     internal fun inscribedScaleForRotation(imageW: Float, imageH: Float, angleDeg: Float): Float {
         if (imageW <= 0f || imageH <= 0f) return 1f
-        val absAngle = abs(angleDeg).coerceAtMost(25f)
+        val absAngle = abs(angleDeg)
         if (absAngle < 0.05f) return 1f
         val rad = Math.toRadians(absAngle.toDouble())
-        val c = cos(rad)
-        val s = sin(rad)
+        val c = abs(cos(rad))
+        val s = abs(sin(rad))
         val maxRatio = max(imageW / imageH, imageH / imageW).toDouble()
-        return (1.0 / (c + maxRatio * s)).toFloat().coerceIn(0.45f, 1.0f)
+        return (1.0 / (c + maxRatio * s)).toFloat().coerceAtMost(1f)
     }
 
     /**
@@ -175,12 +256,12 @@ internal object PostShotRecrop {
      */
     internal fun maxNormalizedBoxForAspect(imageAspect: Float, aspect: RecropAspect): Pair<Float, Float> {
         val target = aspect.ratioWOverH ?: return 1f to 1f
-        val safeImg = imageAspect.coerceIn(0.25f, 4.0f)
+        val safeImg = imageAspect.takeIf { it.isFinite() && it > 0f } ?: 1f
         val normRatio = target / safeImg
         return if (normRatio >= 1f) {
-            1f to (1f / normRatio).coerceIn(0.20f, 1f)
+            1f to (1f / normRatio)
         } else {
-            normRatio.coerceIn(0.20f, 1f) to 1f
+            normRatio to 1f
         }
     }
 
@@ -193,15 +274,16 @@ internal object PostShotRecrop {
         faceBox: FaceBox?,
         imageAspect: Float,
         aspect: RecropAspect,
+        eye: Uv? = null,
     ): NormalizedCrop {
         if (aspect == RecropAspect.ORIGINAL) return NormalizedCrop.FULL
         val (maxW, maxH) = maxNormalizedBoxForAspect(imageAspect, aspect)
         val anchor = faceBox ?: subjectBounds
-        val cx = anchor?.let { ((it.left + it.right) * 0.5).toFloat() } ?: 0.5f
+        val cx = eye?.x?.toFloat() ?: anchor?.let { ((it.left + it.right) * 0.5).toFloat() } ?: 0.5f
         val cy = if (faceBox != null) {
             // Keep eyes near upper third when switching to 1:1 / 16:9 / 4:5
             val fh = (faceBox.bottom - faceBox.top).toFloat()
-            val eyeY = faceBox.top.toFloat() + fh * 0.38f
+            val eyeY = eye?.y?.toFloat() ?: (faceBox.top.toFloat() + fh * 0.38f)
             (eyeY + (0.5f - 0.36f) * maxH).coerceIn(0.15f, 0.85f)
         } else {
             anchor?.let { ((it.top + it.bottom) * 0.5).toFloat() } ?: 0.5f
@@ -214,59 +296,6 @@ internal object PostShotRecrop {
             right = (left + maxW).coerceAtMost(1f),
             bottom = (top + maxH).coerceAtMost(1f),
         )
-    }
-
-    /**
-     * Remaps portrait 3:4 ImageAnalysis UV boxes into the upright saved-photo UV coordinate space
-     * after accounting for device orientation (landscape/upside-down captures) and aspect-ratio
-     * center cropping (1:1 / 9:16).
-     */
-    internal fun mapPortraitBoxToSavedPhoto(
-        box: FaceBox,
-        surfaceRotation: Int,
-        aspectRatio: com.lumi.camera.camera.CaptureAspectRatio,
-    ): FaceBox? {
-        val rotated = when (surfaceRotation) {
-            android.view.Surface.ROTATION_90 -> FaceBox(
-                left = box.top,
-                top = 1.0 - box.right,
-                right = box.bottom,
-                bottom = 1.0 - box.left,
-            )
-            android.view.Surface.ROTATION_270 -> FaceBox(
-                left = 1.0 - box.bottom,
-                top = box.left,
-                right = 1.0 - box.top,
-                bottom = box.right,
-            )
-            android.view.Surface.ROTATION_180 -> FaceBox(
-                left = 1.0 - box.right,
-                top = 1.0 - box.bottom,
-                right = 1.0 - box.left,
-                bottom = 1.0 - box.top,
-            )
-            else -> box
-        }
-        if (aspectRatio == com.lumi.camera.camera.CaptureAspectRatio.RATIO_3_4 ||
-            aspectRatio == com.lumi.camera.camera.CaptureAspectRatio.FULL) {
-            return rotated
-        }
-        val isLandscape = surfaceRotation == android.view.Surface.ROTATION_90 ||
-            surfaceRotation == android.view.Surface.ROTATION_270
-        val baseW = if (isLandscape) 4000 else 3000
-        val baseH = if (isLandscape) 3000 else 4000
-        val cropRect = aspectRatio.cropRectFor(baseW, baseH)
-        val cLeft = cropRect.left.toDouble() / baseW
-        val cTop = cropRect.top.toDouble() / baseH
-        val cW = cropRect.width.toDouble() / baseW
-        val cH = cropRect.height.toDouble() / baseH
-        if (cW <= 0.0 || cH <= 0.0) return rotated
-        val mappedLeft = ((rotated.left - cLeft) / cW).coerceIn(0.0, 1.0)
-        val mappedTop = ((rotated.top - cTop) / cH).coerceIn(0.0, 1.0)
-        val mappedRight = ((rotated.right - cLeft) / cW).coerceIn(0.0, 1.0)
-        val mappedBottom = ((rotated.bottom - cTop) / cH).coerceIn(0.0, 1.0)
-        if (mappedRight - mappedLeft < 0.02 || mappedBottom - mappedTop < 0.02) return null
-        return FaceBox(mappedLeft, mappedTop, mappedRight, mappedBottom)
     }
 
     internal fun reviewSummary(
@@ -298,6 +327,7 @@ internal object PostShotRecrop {
         faceBox: FaceBox? = null,
         imageAspect: Float = 3f / 4f,
         aspect: RecropAspect = RecropAspect.ORIGINAL,
+        eye: Uv? = null,
     ): List<RecropProposal> {
         val box = subjectBounds ?: faceBox ?: FaceBox(0.30, 0.24, 0.70, 0.78)
         val cx = ((box.left + box.right) / 2.0).toFloat().coerceIn(0.10f, 0.90f)
@@ -312,13 +342,13 @@ internal object PostShotRecrop {
         if (faceBox != null) {
             val fw = (faceBox.right - faceBox.left).toFloat().coerceIn(0.04f, 0.90f)
             val fh = (faceBox.bottom - faceBox.top).toFloat().coerceIn(0.04f, 0.90f)
-            val fcx = ((faceBox.left + faceBox.right) / 2.0).toFloat()
-            val eyeY = (faceBox.top.toFloat() + fh * 0.38f).coerceIn(0.08f, 0.88f)
+            val fcx = eye?.x?.toFloat() ?: ((faceBox.left + faceBox.right) / 2.0).toFloat()
+            val eyeY = (eye?.y?.toFloat() ?: (faceBox.top.toFloat() + fh * 0.38f)).coerceIn(0.08f, 0.88f)
 
             if (fw <= 0.34f && fh <= 0.36f) {
                 val scale = max(fw * 3.0f / maxAspectW, fh * 2.85f / maxAspectH).coerceIn(0.40f, 0.72f)
-                val cropW = (maxAspectW * scale).coerceIn(0.32f, maxAspectW)
-                val cropH = (maxAspectH * scale).coerceIn(0.32f, maxAspectH)
+                val cropW = maxAspectW * scale
+                val cropH = maxAspectH * scale
                 // Anchor eye line near upper third (y ≈ 0.34) with 14–18% headroom
                 val halfCrop = fitCropWithAspect(
                     desiredCenterX = fcx,
@@ -338,8 +368,8 @@ internal object PostShotRecrop {
             }
             if (fw <= 0.28f && fh <= 0.30f) {
                 val scale = max(fw * 2.05f / maxAspectW, fh * 2.05f / maxAspectH).coerceIn(0.30f, 0.50f)
-                val cropW = (maxAspectW * scale).coerceIn(0.26f, maxAspectW)
-                val cropH = (maxAspectH * scale).coerceIn(0.26f, maxAspectH)
+                val cropW = maxAspectW * scale
+                val cropH = maxAspectH * scale
                 val faceCrop = fitCropWithAspect(
                     desiredCenterX = fcx,
                     desiredCenterY = eyeY + (0.5f - 0.36f) * cropH,
@@ -364,11 +394,11 @@ internal object PostShotRecrop {
         val placeLeft = if (abs(openRight - openLeft) >= 0.06) openRight > openLeft else cx <= 0.5f
         val targetThirdX = if (placeLeft) 0.34f else 0.66f
         val thirdScale = max(0.64f, min(0.82f, max(sw / (0.56f * maxAspectW), sh / (0.72f * maxAspectH))))
-        val thirdW = (maxAspectW * thirdScale).coerceIn(0.34f, maxAspectW)
-        val thirdH = (maxAspectH * thirdScale).coerceIn(0.34f, maxAspectH)
+        val thirdW = maxAspectW * thirdScale
+        val thirdH = maxAspectH * thirdScale
         val thirdCenterY = if (faceBox != null) {
             val fh = (faceBox.bottom - faceBox.top).toFloat()
-            val eyeY = faceBox.top.toFloat() + fh * 0.38f
+            val eyeY = eye?.y?.toFloat() ?: (faceBox.top.toFloat() + fh * 0.38f)
             eyeY + (0.5f - 0.35f) * thirdH
         } else {
             cy + (0.5f - 0.46f) * thirdH
@@ -392,8 +422,8 @@ internal object PostShotRecrop {
 
         // 3. Decisive tight subject focus (trims cluttered borders cleanly).
         val tightScale = max(0.56f, min(0.76f, max(sw * 1.38f / maxAspectW, sh * 1.24f / maxAspectH)))
-        val tightW = (maxAspectW * tightScale).coerceIn(0.32f, maxAspectW)
-        val tightH = (maxAspectH * tightScale).coerceIn(0.32f, maxAspectH)
+        val tightW = maxAspectW * tightScale
+        val tightH = maxAspectH * tightScale
         val tightCrop = fitCropWithAspect(
             desiredCenterX = cx,
             desiredCenterY = (cy - sh * 0.04f).coerceIn(0.14f, 0.86f),
@@ -413,8 +443,8 @@ internal object PostShotRecrop {
         // 4. Fallback balanced trim if subject already dominates frame.
         if (candidates.size < 2) {
             val centerScale = max(0.74f, min(0.86f, max(sw * 1.18f / maxAspectW, sh * 1.14f / maxAspectH)))
-            val cW = (maxAspectW * centerScale).coerceIn(0.34f, maxAspectW)
-            val cH = (maxAspectH * centerScale).coerceIn(0.34f, maxAspectH)
+            val cW = maxAspectW * centerScale
+            val cH = maxAspectH * centerScale
             val centerCrop = fitCropWithAspect(
                 desiredCenterX = cx,
                 desiredCenterY = cy,
@@ -435,6 +465,9 @@ internal object PostShotRecrop {
         return candidates.take(3)
     }
 
+    fun selectedCrop(proposalId: String?, proposals: List<RecropProposal>, fallback: NormalizedCrop) =
+        proposals.firstOrNull { it.id == proposalId }?.crop ?: fallback
+
     private fun fitCropWithAspect(
         desiredCenterX: Float,
         desiredCenterY: Float,
@@ -445,11 +478,11 @@ internal object PostShotRecrop {
         val margin = 0.03f
         val needW = ((containBox.right - containBox.left).toFloat() + margin * 2f).coerceIn(0.24f, 1.0f)
         val needH = ((containBox.bottom - containBox.top).toFloat() + margin * 2f).coerceIn(0.24f, 1.0f)
-        val growFactor = max(1f, max(needW / cropW.coerceAtLeast(0.05f), needH / cropH.coerceAtLeast(0.05f)))
-        val maxGrow = min(1f / cropW.coerceAtLeast(0.05f), 1f / cropH.coerceAtLeast(0.05f))
+        val growFactor = max(1f, max(needW / cropW, needH / cropH))
+        val maxGrow = min(1f / cropW, 1f / cropH)
         val appliedGrow = min(growFactor, maxGrow)
-        val w = (cropW * appliedGrow).coerceIn(0.24f, 1.0f)
-        val h = (cropH * appliedGrow).coerceIn(0.24f, 1.0f)
+        val w = (cropW * appliedGrow).coerceAtMost(1f)
+        val h = (cropH * appliedGrow).coerceAtMost(1f)
 
         var left = (desiredCenterX - w / 2f).coerceIn(0f, 1f - w)
         var top = (desiredCenterY - h / 2f).coerceIn(0f, 1f - h)
@@ -545,33 +578,44 @@ internal object PostShotRecrop {
      */
     internal fun straightenBitmapInscribed(src: Bitmap, straightenDeg: Float): Bitmap {
         if (abs(straightenDeg) < 0.05f) return src
-        val scale = inscribedScaleForRotation(src.width.toFloat(), src.height.toFloat(), straightenDeg)
-        val outW = (src.width * scale).roundToInt().coerceIn(1, src.width)
-        val outH = (src.height * scale).roundToInt().coerceIn(1, src.height)
-        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val geometry = StraightenGeometry(src.width, src.height, straightenDeg)
+        val out = Bitmap.createBitmap(geometry.outputWidth, geometry.outputHeight, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
-        val matrix = Matrix().apply {
-            postTranslate(-src.width / 2f, -src.height / 2f)
-            postRotate(straightenDeg)
-            postTranslate(outW / 2f, outH / 2f)
-        }
+        val matrix = Matrix().apply { setValues(geometry.matrixValues()) }
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         canvas.drawBitmap(src, matrix, paint)
         return out
     }
 
-    fun loadPreviewBitmap(context: Context, uri: Uri, maxEdge: Int = 1080): Bitmap? = try {
+    internal fun previewSampleSize(longEdge: Int, maxEdge: Int): Int {
+        require(maxEdge > 0)
+        var sample = 1
+        while (sample < (1 shl 30) && longEdge.toLong() > maxEdge.toLong() * sample) sample *= 2
+        return sample
+    }
+
+    fun loadPreviewBitmap(context: Context, uri: Uri, maxEdge: Int = 1080,
+        onExportSize: ((Extent) -> Unit)? = null): Bitmap? = try {
         val resolver = context.contentResolver
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
             null
         } else {
-            var sample = 1
-            while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxEdge) sample *= 2
+            val sample = previewSampleSize(max(bounds.outWidth, bounds.outHeight), maxEdge)
             val decode = BitmapFactory.Options().apply { inSampleSize = sample }
             val raw = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decode) }
-            raw?.let { applyExifOrientation(context, uri, it) }
+            raw?.let {
+                val rotation = exifOrientation(context, uri)
+                if (onExportSize != null) {
+                    val n = exportSampleSize(bounds.outWidth, bounds.outHeight)
+                    val w = (bounds.outWidth + n - 1) / n
+                    val h = (bounds.outHeight + n - 1) / n
+                    onExportSize(if (rotation in ExifInterface.ORIENTATION_TRANSPOSE..ExifInterface.ORIENTATION_ROTATE_270)
+                        Extent(h, w) else Extent(w, h))
+                }
+                applyExifOrientation(rotation, it)
+            }
         }
     } catch (_: Throwable) {
         null
@@ -588,21 +632,19 @@ internal object PostShotRecrop {
         var upright: Bitmap? = null
         var straightened: Bitmap? = null
         var cropped: Bitmap? = null
-        var insertedUri: Uri? = null
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             resolver.openInputStream(sourceUri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
-            var sample = 1
-            while (max(bounds.outWidth, bounds.outHeight) / sample > MAX_RECROP_EDGE) sample *= 2
+            val sample = exportSampleSize(bounds.outWidth, bounds.outHeight)
             val decodeOpts = BitmapFactory.Options().apply {
                 inSampleSize = sample
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
             val full = resolver.openInputStream(sourceUri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
                 ?: return null
-            upright = applyExifOrientation(context, sourceUri, full)
+            upright = applyExifOrientation(exifOrientation(context, sourceUri), full)
             straightened = straightenBitmapInscribed(upright!!, straightenDeg)
             val src = straightened!!
             val x = (crop.left * src.width).roundToInt().coerceIn(0, src.width - 1)
@@ -611,39 +653,14 @@ internal object PostShotRecrop {
             val h = (crop.height * src.height).roundToInt().coerceIn(1, src.height - y)
             cropped = Bitmap.createBitmap(src, x, y, w, h)
 
-            val displayName = "Lumi_${suffix}_${System.currentTimeMillis()}.jpg"
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                if (Build.VERSION.SDK_INT >= 29) {
-                    put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Lumi")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                } else {
-                    @Suppress("DEPRECATION")
-                    val dir = java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Lumi")
-                    runCatching { dir.mkdirs() }
-                    @Suppress("DEPRECATION")
-                    put(MediaStore.Images.Media.DATA, java.io.File(dir, displayName).absolutePath)
-                }
+            val tags = checkNotNull(resolver.openInputStream(sourceUri)).use(GalleryJpeg::read)
+            val sourceTime = resolver.query(sourceUri, arrayOf(MediaStore.Images.Media.DATE_TAKEN,
+                MediaStore.Images.Media.DATE_ADDED), null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) null else cursor.getLong(0).takeIf { it > 0 }
+                    ?: GalleryJpeg.originalTime(tags) ?: (cursor.getLong(1) * 1000L).takeIf { it > 0 }
             }
-            val dest = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-            insertedUri = dest
-            val ok = resolver.openOutputStream(dest)?.use { out ->
-                cropped!!.compress(Bitmap.CompressFormat.JPEG, 94, out)
-            } == true
-            if (!ok) {
-                runCatching { resolver.delete(dest, null, null) }
-                insertedUri = null
-                return null
-            }
-            if (Build.VERSION.SDK_INT >= 29) {
-                val publish = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
-                resolver.update(dest, publish, null, null)
-            }
-            insertedUri = null
-            dest
+            GalleryJpeg.save(context, cropped, tags, "Lumi_$suffix", sourceTime ?: GalleryJpeg.originalTime(tags))
         } catch (_: Throwable) {
-            insertedUri?.let { orphan -> runCatching { resolver.delete(orphan, null, null) } }
             null
         } finally {
             if (cropped != null && cropped !== straightened && cropped !== upright && !cropped!!.isRecycled) cropped!!.recycle()
@@ -652,12 +669,19 @@ internal object PostShotRecrop {
         }
     }
 
-    private fun applyExifOrientation(context: Context, uri: Uri, bitmap: Bitmap): Bitmap {
-        val orientation = runCatching {
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                ExifInterface(stream).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-            }
-        }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+    private fun exportSampleSize(width: Int, height: Int): Int {
+        var sample = 1
+        while (max(width, height) / sample > MAX_RECROP_EDGE) sample *= 2
+        return sample
+    }
+
+    private fun exifOrientation(context: Context, uri: Uri): Int = runCatching {
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            ExifInterface(stream).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        }
+    }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+
+    private fun applyExifOrientation(orientation: Int, bitmap: Bitmap): Bitmap {
         val matrix = Matrix()
         when (orientation) {
             ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)

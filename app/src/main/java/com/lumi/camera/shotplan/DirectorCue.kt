@@ -1,5 +1,7 @@
 package com.lumi.camera.shotplan
 
+import com.lumi.camera.vision.HeadLine
+
 internal enum class DirectorCategory(val wire: String, val badge: String) {
     FRAMING("framing", "构图"),
     BACKGROUND("background", "背景"),
@@ -20,6 +22,7 @@ internal data class DirectorCue(
 ) {
     companion object {
         const val MAX_TIP_CHARS = 12
+        val HEAD_HORIZON = DirectorCue(DirectorCategory.FRAMING, HeadLine.CHECK.tip)
 
         fun parse(categoryRaw: Any?, tipRaw: Any?): DirectorCue? {
             val rawTip = (tipRaw as? String)?.trim().orEmpty()

@@ -6,6 +6,78 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SubjectCandidatesTest {
+    @Test fun livePortraitPromptDescribesThePhotoAndKeepsPoseRequestsSeparate() {
+        val people = SubjectCandidates.build(listOf(FaceBox(.2,.2,.3,.34), FaceBox(.61,.21,.73,.35)), emptyList())
+        val prompt = ChatProtocol.promptFor(CompositionPreset.AUTO, people, separatePoseChannel = true)
+        assertTrue("整组外轮廓" in prompt && "忽略个人表情" in prompt)
+        assertTrue("left_third指人放左侧" in prompt && "向右看" in prompt)
+        assertTrue("远景值得保留" in prompt && "画面已经平衡选keep" in prompt)
+        assertTrue("边缘亮斑" in prompt && "保留有意义的环境" in prompt)
+        assertFalse("lighting/pose" in prompt)
+        val solo = people.map { it.copy(userPicked = it.id == 2) }
+        val explicit = ChatProtocol.promptFor(CompositionPreset.SYMMETRY, solo, separatePoseChannel = true)
+        assertFalse("整组外轮廓" in explicit || "left_third" in explicit || "scenic_portrait" in explicit)
+    }
+
+    @Test fun livePromptMakesTheFieldsUsedByTheParserMandatory() {
+        val bag = SubjectCandidate(2, "包", false, FaceBox(.1,.2,.5,.8), Uv(.28,.4))
+        val group = SubjectCandidate(1, "人物", true, FaceBox(.2,.1,.92,.9), Uv(.4,.2))
+        for (items in listOf(listOf(bag), listOf(group,bag), listOf(group, bag.copy(userPicked = true)))) {
+            val prompt = ChatProtocol.promptFor(CompositionPreset.AUTO, items,
+                telemetrySummary = "本次取景", separatePoseChannel = true)
+            val required = prompt.substringAfterLast("顶层必填")
+            assertTrue(prompt.indexOf("顶层必填") > prompt.indexOf("本次取景"))
+            assertTrue(required.startsWith("\"candidate\""))
+            assertTrue("\"choice\"" in required && "\"reason\"" in required)
+            assertFalse("\"subject\"" in required || "\"confidence\"" in required)
+        }
+        val free = ChatProtocol.promptFor(CompositionPreset.AUTO, separatePoseChannel = true)
+            .substringAfterLast("顶层必填")
+        assertTrue(free.startsWith("\"subject\"") && "\"confidence\"" in free)
+        assertTrue("\"choice\"" in free && "\"reason\"" in free)
+        assertFalse("candidate" in free)
+    }
+
+    @Test fun livePromptSeparatesAnExplicitSelectionFromInferringTheModel() {
+        val person = SubjectCandidate(1, "人物", true, FaceBox(.15,.1,.5,.7), Uv(.3,.3))
+        val bag = SubjectCandidate(2, "手袋", false, FaceBox(.58,.4,.82,.6), Uv(.7,.5))
+        val choices = listOf(person, bag)
+        val auto = ChatProtocol.promptFor(CompositionPreset.AUTO, candidates = choices)
+        assertTrue("不带引号的整数" in auto)
+        assertTrue("被拍者" in auto)
+        assertTrue("candidate=0" in auto)
+        val locked = listOf(person, bag.copy(userPicked = true))
+        val explicit = ChatProtocol.promptFor(CompositionPreset.AUTO, candidates = locked)
+        assertTrue("\"candidate\":2" in explicit)
+        assertFalse("被拍者" in explicit)
+        assertFalse("candidate=0" in explicit)
+        assertFalse("不带引号的整数" in ChatProtocol.prompt)
+        for (id in listOf("2", 1, 0, 2.5, 3)) {
+            val response = mapOf("candidate" to id, "choice" to "keep", "reason" to "手袋完整")
+            assertTrue(Recommendation.evaluateCandidate(response, locked) is PlanResult.Rejected)
+        }
+    }
+
+    @Test fun livePromptMakesWalkingOptionalAndKeepsTipsReadable() {
+        val frame = SubjectCandidate(1, "相机", false, FaceBox(.15,.1,.5,.7), Uv(.3,.3))
+        for (choices in listOf(emptyList(), listOf(frame))) {
+            val prompt = ChatProtocol.promptFor(CompositionPreset.AUTO, candidates = choices)
+            assertTrue("默认省略step" in prompt)
+            assertTrue("与tip一致" in prompt)
+            assertTrue("tip限${DirectorCue.MAX_TIP_CHARS}字" in prompt)
+            assertTrue("left/right/closer/back" in prompt)
+        }
+    }
+
+    @Test fun weakCategoryIsNotSuggestedAsAnAnswerToTheModel() {
+        val uncertain = SubjectCandidate(1, "猫", false, FaceBox(.1,.2,.9,.8), Uv(.5,.5), confidence = .32f)
+        val prompt = ChatProtocol.promptFor(CompositionPreset.AUTO, candidates = listOf(uncertain))
+        assertTrue("1号(前景主体)" in prompt)
+        assertFalse("猫" in prompt)
+        val strong = uncertain.copy(confidence = .81f)
+        assertTrue("1号(猫)" in ChatProtocol.promptFor(CompositionPreset.AUTO, candidates = listOf(strong)))
+        assertEquals("猫", uncertain.label)
+    }
 
     @Test fun ranksMultiFaceGroupPortraitAndDeduplicatesOverlappingObjects() {
         val leftFace = FaceBox(0.24, 0.25, 0.34, 0.38)
@@ -208,7 +280,7 @@ class SubjectCandidatesTest {
         )
         assertNull("tiny background face (w=0.05 vs anchor w=0.17) must not hijack foreground portrait", noHijack)
 
-        // If ML Kit reassigns a new tracking ID to the boy himself (same size, right at predicted), still tracks smoothly.
+        // A replacement ID at exactly the predicted location cannot confirm identity.
         val boyReId = com.lumi.camera.vision.TrackedFace(99, FaceBox(0.41, 0.30, 0.58, 0.45))
         val recovered = RememberedComposition.matchLiveFace(
             anchor = boyAnchor,
@@ -216,7 +288,9 @@ class SubjectCandidatesTest {
             trackedFaces = listOf(boyReId, rightQueue),
             lensScale = 1.0,
         )
-        assertNotNull(recovered)
-        assertEquals(0.495, recovered!!.x, 0.01)
+        assertNull(recovered)
+        assertNull(RememberedComposition.matchLiveFace(boyAnchor, predicted, listOf(boyReId)))
+        assertNull(RememberedComposition.matchLiveFace(boyAnchor, predicted, listOf(boyReId.copy(id = null))))
+        assertEquals(matched, RememberedComposition.matchLiveFace(boyAnchor, predicted, listOf(boyReId, boyLive)))
     }
 }

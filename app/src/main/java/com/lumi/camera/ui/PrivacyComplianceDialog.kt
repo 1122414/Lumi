@@ -35,10 +35,29 @@ import com.lumi.camera.camera.DeviceQuirks
 import com.lumi.camera.observability.LumiCrashGuard
 import com.lumi.camera.observability.LumiTelemetry
 
+internal const val CLOUD_PHOTO_DISCLOSURE =
+    "启用云端模型后，以下功能会向配置的模型服务发送一张压缩图像：\n" +
+    "• 手动点击 AI 构图，发送当前取景单帧。\n" +
+    "• 主动模式需由你开启。取景停稳并满足分析条件时，会自动发送取景单帧。\n" +
+    "• 载入参考图分析时，发送所选参考图的压缩副本。\n" +
+    "• 点击 AI 摆姿的「看现场」，发送当前取景单帧以推荐摆姿。\n" +
+    "• 拍后点击 AI 点评，发送所选照片的压缩预览。"
+
+// Both automatic network actions share the first-launch consent transition.
+internal suspend fun startConsentedNetwork(
+    consentOpen: Boolean,
+    enableModelNetwork: () -> Unit,
+    checkUpdates: suspend () -> Unit,
+) {
+    if (consentOpen) return
+    enableModelNetwork()
+    checkUpdates()
+}
+
 internal object PrivacyConsentStore {
     private const val PREFS = "lumi_privacy_prefs"
     private const val KEY_VERSION = "accepted_policy_version"
-    const val CURRENT_POLICY_VERSION = 1
+    const val CURRENT_POLICY_VERSION = 2
 
     fun hasAccepted(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -94,9 +113,9 @@ internal fun PrivacyAndHealthDialog(
                 ) {
                     Text("隐私保护承诺", color = LumiColors.Ivory, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     Text(
-                        text = "• 实时取景、端侧离线构图、3D LUT 滤镜与相册管理均在本地完成，不静默上传照片。\n" +
-                            "• 仅当你主动触发「AI 构图」或载入参考图且启用云端服务时，才会发送经压缩的低分辨率单帧用于实时构图分析。\n" +
-                            "• 异常日志与性能打点均自动脱敏，不收集任何个人身份信息或密钥。",
+                        text = "实时取景、端侧离线构图、滤镜与相册管理在本地完成。\n" +
+                            CLOUD_PHOTO_DISCLOSURE + "\n同意后，Lumi 会向 GitHub 检查应用更新，并预连接已配置的模型端点。以上两项均不发送图像。\n" +
+                            "异常日志与性能打点均自动脱敏。",
                         color = LumiColors.TextSecondary,
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
@@ -144,7 +163,7 @@ internal fun PrivacyAndHealthDialog(
                                 onClick = {
                                     val full = LumiCrashGuard.latestCrashDetail(context) ?: latestCrashSummary
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("Lumi Crash Log", full))
+                                    cm?.setPrimaryClip(ClipData.newPlainText("Lumi Crash Log", LumiCrashGuard.sanitize(full)))
                                     Toast.makeText(context, "已复制脱敏异常日志", Toast.LENGTH_SHORT).show()
                                 },
                             ) {
@@ -165,7 +184,7 @@ internal fun PrivacyAndHealthDialog(
                         }
                     }
                     Button(onClick = onAcceptOrClose) {
-                        Text(if (firstLaunch) "知晓并开始拍摄" else "完成")
+                        Text(if (firstLaunch) "同意并开始拍摄" else "完成")
                     }
                 }
             }

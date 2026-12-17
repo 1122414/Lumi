@@ -68,7 +68,7 @@ internal fun resolveZoomStops(
     maxZoom: Float,
     rear: Boolean = true,
 ): List<Float> {
-    if (!minZoom.isFinite() || !maxZoom.isFinite() || maxZoom <= minZoom) return listOf(1f)
+    if (!minZoom.isFinite() || !maxZoom.isFinite() || maxZoom < minZoom) return listOf(1f)
     val range = minZoom..maxZoom
     val stops = sortedSetOf<Float>()
     for (s in physicalStops) {
@@ -79,21 +79,21 @@ internal fun resolveZoomStops(
 
     // Ultrawide shortcut whenever the camera supports wide-angle zoom (< 0.95×).
     if (minZoom <= 0.92f && stops.none { it < 0.95f }) {
-        val wide = (round(minZoom * 10f) / 10f).coerceIn(minZoom, 0.9f)
+        val wide = (round(minZoom * 10f) / 10f).coerceAtMost(0.9f).coerceIn(range)
         stops.add(wide)
     }
 
     if (rear) {
         // Standard 2× portrait/in-sensor crop stop.
-        if (maxZoom >= 2f && stops.none { it in 1.7f..2.4f }) {
+        if (2f in range && stops.none { it in 1.7f..2.4f }) {
             stops.add(2f)
         }
         // Mid-telephoto 3× stop when no native telephoto >= 2.7× is exposed.
-        if (stops.size < 4 && maxZoom >= 3f && stops.none { it >= 2.7f }) {
+        if (stops.size < 4 && 3f in range && stops.none { it >= 2.7f }) {
             stops.add(3f)
         }
         // Longer 5× shortcut when room remains and no >= 4× stop is already present.
-        if (stops.size < 4 && maxZoom >= 5f && stops.none { it >= 4f }) {
+        if (stops.size < 4 && 5f in range && stops.none { it >= 4f }) {
             stops.add(5f)
         }
     }

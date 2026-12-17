@@ -1,7 +1,9 @@
 package com.lumi.camera.shotplan
 
 import com.lumi.camera.guidance.*
+import com.lumi.camera.vision.CaptureAxes
 import com.lumi.camera.vision.FaceBox
+import com.lumi.camera.vision.TrackedFace
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.tan
@@ -12,6 +14,81 @@ private val ModelReply.plan get() = (decision as? PlanResult.Accepted)?.value
 internal fun validatedPlan(fields: Map<String, Any?>) = ModelReply.from(fields, complete = true)?.plan
 
 class RecommendationTest {
+    private val nightGroup = listOf(
+        TrackedFace(41, FaceBox(.22, .25, .37, .46)),
+        TrackedFace(52, FaceBox(.64, .25, .80, .50)),
+    )
+
+    private fun nightReply(
+        faces: List<TrackedFace> = nightGroup,
+        box: List<Int> = listOf(60, 250, 920, 940),
+        kind: String = "person",
+        rotation: Int = 0,
+    ): ModelReply {
+        val items = SubjectCandidates.build(faces.map { it.box }, emptyList(), trackedFaces = faces)
+        val axes = CaptureAxes(rotation)
+        val free = mapOf("name" to "双人夜拍", "kind" to kind, "box" to box, "point" to listOf(500, 520))
+        val fields = mapOf("candidate" to 0, "choice" to "center", "subject" to free, "reason" to "人物均衡")
+        return requireNotNull(ModelReply.from(fields, true, candidates = items.map(axes::candidate))).toPreview(axes, items)
+    }
+
+    @Test fun aCenteredGroupUsesGroupAnchorsEvenWithoutAnExplicitPose() {
+        assertEquals(PoseSilhouette.COUPLE_GROUP, nightReply().plan?.poseSilhouette)
+        assertEquals(PoseSilhouette.CENTER_PORTRAIT, nightReply(faces = nightGroup.take(1)).plan?.poseSilhouette)
+        assertNull(nightReply(kind = "object").plan?.poseSilhouette)
+    }
+
+    @Test fun aVerifiedGroupIsNotTheOfflineSubstituteForAnInvalidRedraw() {
+        val matched = nightReply()
+        val invalid = nightReply(box = listOf(5, 5, 995, 995))
+        assertTrue(matched.usedFallback)
+        assertTrue(invalid.usedFallback)
+        assertTrue(matched.plan?.candidate?.isGroup == true)
+        assertEquals(matched.candidateId, invalid.candidateId)
+        assertFalse(matched.unconfirmedFallback)
+        assertTrue(invalid.unconfirmedFallback)
+        assertFalse(nightReply(kind = "object").unconfirmedFallback)
+    }
+
+    @Test fun overlappingFreePortraitKeepsEveryGroupMember() {
+        val reply = nightReply()
+        val group = requireNotNull(reply.plan?.candidate)
+        assertTrue(group.isGroup)
+        assertEquals(group.id, reply.candidateId)
+        assertEquals(setOf(41, 52), group.members.map { it.associatedTrackingId }.toSet())
+        assertEquals(CompositionChoice.CENTER, reply.plan?.choice)
+        assertTrue(reply.usedFallback)
+        val turned = nightReply(box = listOf(250, 80, 940, 940), rotation = 1)
+        assertEquals(group, turned.plan?.candidate)
+    }
+
+    @Test fun freePortraitNeedsOverlappingBoundsAndDistinctVisibleFaces() {
+        fun checkFree(reply: ModelReply) {
+            assertNotNull(reply.plan)
+            assertNull(reply.plan?.candidate)
+            assertNull(reply.candidateId)
+        }
+        checkFree(nightReply(box = listOf(310, 250, 950, 920)))
+        checkFree(nightReply(box = listOf(110, 220, 910, 540)))
+        checkFree(nightReply(kind = "object"))
+        checkFree(nightReply(nightGroup.map { it.copy(id = null) }))
+        checkFree(nightReply(nightGroup.map { it.copy(id = 41) }))
+        checkFree(nightReply(nightGroup.take(1)))
+    }
+
+    @Test fun aFreeGroupCannotReplaceAnExplicitPortrait() {
+        val selected = SubjectCandidates.build(nightGroup.map { it.box }, emptyList(),
+            tapUv = Uv(.29, .37), trackedFaces = nightGroup)
+        assertTrue(selected.any { it.userPicked })
+        val free = mapOf("name" to "合照", "kind" to "person", "box" to listOf(60, 250, 920, 940),
+            "point" to listOf(500, 520))
+        val fields = mapOf("candidate" to 0, "choice" to "center", "subject" to free, "reason" to "人物均衡")
+        assertTrue(Recommendation.evaluateCandidate(fields, selected) is PlanResult.Rejected)
+        val explicit = selected.single { it.userPicked }
+        val response = ModelReply.from(fields + ("candidate" to explicit.id), true, candidates = selected)
+        assertEquals(explicit, response?.plan?.candidate)
+    }
+
     private val source = Observation(10L, Pose(1.0, 0.0, 0.0, 0.0), Lens(1.1, 0.9, 0.5, 0.5),
         SubjectPosition(7, Uv(0.55, 0.48), 0.14))
     private val box = FaceBox(0.48, 0.38, 0.62, 0.58)

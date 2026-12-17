@@ -9,6 +9,7 @@ internal enum class LightPosition(val label: String, val arrow: String) {
     TOP_HARSH("顶光较硬", "↓"),
     BACKLIT("强逆光", "☀"),
     LOW_LIGHT("环境偏暗", "☾"),
+    UNCERTAIN("光向不确定", "◇"),
     EVEN("光线均匀", "◎"),
 }
 
@@ -32,16 +33,25 @@ internal data class LightGuidance(
     val sourceUv: Uv? = null,
     val tip: String,
     val isActionable: Boolean,
+    val ambientDark: Boolean = false,
+    val faceBackgroundContrast: Int? = null,
+    val cheekDifference: Int? = null,
 ) {
     val badgeText: String
-        get() = "${position.arrow} ${position.label}"
+        get() = "${position.arrow} ${position.label}" + if (ambientDark && position != LightPosition.LOW_LIGHT) " · 环境偏暗" else ""
 
     val promptTag: String
-        get() = "主光方位:${position.label}"
+        get() = "主光方位:${position.label}" + if (ambientDark && position != LightPosition.LOW_LIGHT) "，环境偏暗" else ""
 }
 
 internal object LightFinder {
     fun analyze(sample: LightSample): LightGuidance {
+        val result = classify(sample)
+        return result.copy(ambientDark = sample.meanLuma < 52, faceBackgroundContrast = sample.subjectVsBgDiff,
+            cheekDifference = sample.subjectLeftMean?.let { l -> sample.subjectRightMean?.let { l - it } })
+    }
+
+    private fun classify(sample: LightSample): LightGuidance {
         val diff = sample.subjectVsBgDiff
         val sideGrad = sample.leftMean - sample.rightMean
         val faceSideGrad = if (sample.subjectLeftMean != null && sample.subjectRightMean != null) {
@@ -53,7 +63,7 @@ internal object LightFinder {
         val topGrad = sample.topMean - sample.bottomMean
 
         // 1. Severe low light
-        if (sample.meanLuma < 52) {
+        if (sample.meanLuma < 52 && (diff == null || diff > -24)) {
             return LightGuidance(
                 position = LightPosition.LOW_LIGHT,
                 sourceUv = sample.highlightSpot,
@@ -72,6 +82,11 @@ internal object LightFinder {
             )
         }
 
+        if (sample.hasFace && kotlin.math.abs(sideGrad) >= 22 &&
+            (kotlin.math.abs(faceSideGrad) < 12 || sideGrad * faceSideGrad < 0)) {
+            return LightGuidance(LightPosition.UNCERTAIN, tip = "脸部与背景光线不同，暂无法确定主光方向", isActionable = false)
+        }
+
         // 3. Harsh overhead top light (forehead/top noticeably brighter than chin/bottom)
         if ((sample.hasFace && faceTopGrad >= 24) || (topGrad >= 42 && sample.topMean >= 165)) {
             return LightGuidance(
@@ -83,20 +98,20 @@ internal object LightFinder {
         }
 
         // 4. Clear left or right directional side light (great for sculpting portraits!)
-        val effectiveSide = if (sample.hasFace && kotlin.math.abs(faceSideGrad) >= 16) faceSideGrad else sideGrad
+        val effectiveSide = if (sample.hasFace) faceSideGrad else sideGrad
         if (effectiveSide >= 22) {
             return LightGuidance(
                 position = LightPosition.LEFT_SIDE,
-                sourceUv = sample.highlightSpot ?: Uv(0.14, 0.35),
-                tip = if (sample.hasFace) "左侧窗/侧光 · 脸微转向左借光" else "左侧主光 · 顺着光影层次构图",
+                sourceUv = Uv(0.14, 0.35),
+                tip = if (sample.hasFace) "左侧光 · 脸微转向左借光" else "左侧主光 · 顺着光影层次构图",
                 isActionable = true,
             )
         }
         if (effectiveSide <= -22) {
             return LightGuidance(
                 position = LightPosition.RIGHT_SIDE,
-                sourceUv = sample.highlightSpot ?: Uv(0.86, 0.35),
-                tip = if (sample.hasFace) "右侧窗/侧光 · 脸微转向右借光" else "右侧主光 · 顺着光影层次构图",
+                sourceUv = Uv(0.86, 0.35),
+                tip = if (sample.hasFace) "右侧光 · 脸微转向右借光" else "右侧主光 · 顺着光影层次构图",
                 isActionable = true,
             )
         }
@@ -130,7 +145,7 @@ internal class LightGuidanceStabilizer(
     fun update(candidate: LightGuidance?, nowNs: Long): LightGuidance? {
         if (candidate == null) return stable
         val current = stable
-        if (current == null) {
+        if (current == null || candidate.position == LightPosition.UNCERTAIN) {
             stable = candidate
             pendingPosition = null
             return stable

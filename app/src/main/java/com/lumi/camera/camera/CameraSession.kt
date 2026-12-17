@@ -1,5 +1,6 @@
 package com.lumi.camera.camera
 
+import com.lumi.camera.shotplan.previewPoseAnchors
 import android.content.ContentValues
 import android.content.Context
 import android.hardware.camera2.CaptureRequest
@@ -42,6 +43,7 @@ import androidx.lifecycle.Observer
 import com.lumi.camera.BuildConfig
 import com.lumi.camera.filter.AiFilterSuggestion
 import com.lumi.camera.filter.FilterAdjuster
+import com.lumi.camera.filter.PresentedFilterFrame
 import com.lumi.camera.filter.FilterPreset
 import com.lumi.camera.filter.FilterSelectionMode
 import com.lumi.camera.filter.FilterSessionController
@@ -52,24 +54,36 @@ import com.lumi.camera.filter.PreviewFilterEffect
 import com.lumi.camera.guidance.GuideEvidence
 import com.lumi.camera.guidance.Lens
 import com.lumi.camera.guidance.Observation
+import com.lumi.camera.guidance.Pose
 import com.lumi.camera.guidance.ParallaxStepTracker
 import com.lumi.camera.guidance.PoseGuide
 import com.lumi.camera.guidance.PoseGuidance
 import com.lumi.camera.guidance.RotationGuidance
 import com.lumi.camera.guidance.RotationProjection
 import com.lumi.camera.guidance.StepProgress
+import com.lumi.camera.vision.TrackingSubject
+import com.lumi.camera.vision.reanchorShift
+import com.lumi.camera.vision.CaptureAxes
 import com.lumi.camera.guidance.Uv
+import com.lumi.camera.observability.DebugSampleStore
 import com.lumi.camera.observability.LumiTelemetry
 import com.lumi.camera.shotplan.AestheticPreferenceStore
 import com.lumi.camera.shotplan.AiExposureSuggestion
+import com.lumi.camera.shotplan.AiPoseOption
+import com.lumi.camera.shotplan.AiPosePlan
 import com.lumi.camera.shotplan.CompositionChoice
 import com.lumi.camera.shotplan.CompositionDiagnostic
 import com.lumi.camera.shotplan.CompositionPreset
 import com.lumi.camera.shotplan.ConnectionResult
 import com.lumi.camera.shotplan.DiagnosticInput
+import com.lumi.camera.shotplan.DirectorCategory
 import com.lumi.camera.shotplan.DirectorCue
 import com.lumi.camera.shotplan.ModelConfig
 import com.lumi.camera.shotplan.ModelFailure
+import com.lumi.camera.shotplan.PhotoSceneKind
+import com.lumi.camera.shotplan.ShotScale
+import com.lumi.camera.shotplan.FramingGeometry
+import com.lumi.camera.shotplan.closeupFallback
 import com.lumi.camera.shotplan.ModelReply
 import com.lumi.camera.shotplan.OnDeviceCompositionAdvisor
 import com.lumi.camera.shotplan.PhotoCritique
@@ -77,10 +91,18 @@ import com.lumi.camera.shotplan.PhotoCritiqueProtocol
 import com.lumi.camera.shotplan.PlanProblem
 import com.lumi.camera.shotplan.PlanResult
 import com.lumi.camera.shotplan.PoseScene
+import com.lumi.camera.filter.FaceLightKey
+import com.lumi.camera.filter.FaceContrastMemory
+import com.lumi.camera.shotplan.PoseSelection
+import com.lumi.camera.shotplan.PoseSceneRequest
 import com.lumi.camera.shotplan.PoseSilhouette
+import com.lumi.camera.shotplan.PoseFaceAnchor
+import com.lumi.camera.shotplan.lockedPoseAnchors
 import com.lumi.camera.shotplan.PoseSubjectGroup
 import com.lumi.camera.shotplan.PresetSelection
 import com.lumi.camera.shotplan.ProactiveTrigger
+import com.lumi.camera.shotplan.ShotOrder
+import com.lumi.camera.LumiApplication
 import com.lumi.camera.shotplan.SessionShotMemory
 import com.lumi.camera.shotplan.SessionShotRecord
 import com.lumi.camera.shotplan.ProactivityMode
@@ -90,6 +112,8 @@ import com.lumi.camera.shotplan.ReferenceImageLoader
 import com.lumi.camera.shotplan.RememberedComposition
 import com.lumi.camera.shotplan.RequestToken
 import com.lumi.camera.shotplan.SubjectCandidate
+import com.lumi.camera.shotplan.CandidateSelection
+import com.lumi.camera.shotplan.SubjectCandidates
 import com.lumi.camera.shotplan.VisionChat
 import com.lumi.camera.ui.ExposureUiState
 import com.lumi.camera.ui.ReferenceUiState
@@ -97,6 +121,7 @@ import com.lumi.camera.vision.CloseupFraming
 import com.lumi.camera.vision.CloseupProposal
 import com.lumi.camera.vision.CompositionAnalyzer
 import com.lumi.camera.vision.FaceBox
+import com.lumi.camera.vision.HeadLine
 import com.lumi.camera.vision.LightGuidance
 import com.lumi.camera.vision.LightGuidanceStabilizer
 import com.lumi.camera.vision.OutlineAttempt
@@ -106,6 +131,9 @@ import com.lumi.camera.vision.RecommendationFrame
 import com.lumi.camera.vision.SubjectOutline
 import com.lumi.camera.vision.SubjectTracker
 import com.lumi.camera.vision.SceneFrame
+import com.lumi.camera.vision.ShotViewport
+import com.lumi.camera.vision.TrackedFace
+import com.lumi.camera.vision.TapMetering
 import com.lumi.camera.vision.TrackedShift
 import java.net.SocketTimeoutException
 import java.util.concurrent.Executors
@@ -143,17 +171,19 @@ internal fun buildSubjectChoiceChips(
     activeCandidateId: Int?,
 ): List<SubjectChoiceChip> {
     if (candidates.size < 2) return emptyList()
-    val counts = candidates.groupingBy { it.label }.eachCount()
+    val counts = candidates.groupingBy { it.displayLabel }.eachCount()
     return candidates.map { c ->
-        val display = if ((counts[c.label] ?: 0) > 1) {
+        val display = if (c.isGroup && (counts[c.displayLabel] ?: 0) > 1) {
+            "${c.members.size}人合照"
+        } else if ((counts[c.displayLabel] ?: 0) > 1) {
             val side = when {
                 c.seed.x < 0.38 -> "左"
                 c.seed.x > 0.62 -> "右"
                 else -> "中"
             }
-            "$side·${c.label}"
+            "$side·${c.displayLabel}"
         } else {
-            c.label
+            c.displayLabel
         }
         SubjectChoiceChip(
             id = c.id,
@@ -200,19 +230,48 @@ internal fun subjectExpectedInView(tracked: Uv?, portraitAnchor: Uv?): Boolean =
     (tracked != null && tracked.x in 0.05..0.95 && tracked.y in 0.05..0.95) ||
         (portraitAnchor != null && portraitAnchor.x in 0.0..1.0 && portraitAnchor.y in 0.0..1.0)
 
+// A missing analysis result can briefly keep the projection steady. A new
+// observation without the locked face invalidates it immediately.
+internal fun TrackedShift.bridgeMissingObservation(observation: Observation?, nowNs: Long) =
+    observation == null && matched && faceConfirmed && nowNs - timeNs in 0..RotationGuidance.FRESH_NS
+
+// A missing observation can interrupt drawing between two successful face samples.
+// Reuse only the sample that confirmed the current lock, never a new observation's empty result.
+internal fun SceneFrame.poseFrameForDisplay(
+    previous: SceneFrame?, shift: TrackedShift?, generation: Long?, nowNs: Long,
+): SceneFrame? {
+    if (observation != null) return this
+    if (sampledFaces || shift == null || !shift.bridgeMissingObservation(observation, nowNs)) return null
+    return previous?.takeIf {
+        it.sampledFaces && it.observation?.timeNs == shift.timeNs && it.capturedNs <= capturedNs &&
+            it.subjectGeneration == generation && subjectGeneration == generation &&
+            it.geometry == geometry && it.axes == axes
+    }
+}
+
 // Once lost, a face near the old position is insufficient. Anonymous faces require reselection.
 internal fun canResumeFaceLock(anchorId: Int?, visibleIds: List<Int?>, groupIds: Set<Int> = emptySet()): Boolean =
     if (anchorId == RememberedComposition.GROUP_FACE_ID) groupIds.size >= 2 && visibleIds.containsAll(groupIds)
     else anchorId != null && anchorId >= 0 && anchorId in visibleIds
 
 internal data class Viewfinder(
+    val axes: CaptureAxes = CaptureAxes(),
     val canRemember: Boolean = false,
     val hasTarget: Boolean = false,
-    val portraitGuideId: Long? = null,
     val subjectLost: Boolean = false,
     val ring: Point? = null,
     val ready: Boolean = false,
     val merged: Boolean = false,
+    val guideId: Long = 0L,
+    val compositionChoice: CompositionChoice? = null,
+    val autoShotFired: Boolean = false,
+    val autoShotPending: Boolean = false,
+    val incompleteGroup: Boolean = false,
+    val settling: Boolean = false,
+    val portraitCount: Int? = null,
+    val confirmBackground: Boolean = false,
+    val headLine: HeadLine? = null,
+    val alignedHint: String? = null,
     val reason: String? = null,
     val outline: List<Point?> = emptyList(),
     val evidence: GuideEvidence = GuideEvidence.NO_OBSERVATION,
@@ -232,10 +291,103 @@ internal data class Viewfinder(
     val isOfflineBaseline: Boolean = false,
     val meanLuma: Int? = null,
     val liveFaceCount: Int = 0,
+    val lockedPoseFaces: List<PoseFaceAnchor> = emptyList(),
     val livePrimaryFaceBox: FaceBox? = null,
     val poseScene: PoseScene? = null,
+    val poseSelection: PoseSelection = PoseSelection(),
     val poseGender: PoseSubjectGroup? = null,
+    val poseOptions: List<AiPoseOption> = emptyList(),
+    val subjectLabel: String? = null,
 )
+
+internal class ReadyDisplay {
+    private var lastReadyNs: Long? = null
+
+    fun displayReady(ready: Boolean, ageGap: Boolean, now: Long): Boolean {
+        if (ready) lastReadyNs = now else if (!ageGap) lastReadyNs = null
+        return ready || lastReadyNs?.let { now - it in 0..150_000_000L } == true
+    }
+}
+
+internal typealias PermittedShot = (granted: Boolean, onStarted: () -> Unit) -> Unit
+
+// CameraX callbacks are serialized on main before resolving admission.
+internal class CaptureAdmission(private val notify: (Boolean) -> Unit) {
+    private var resolved = false
+
+    fun finish(started: Boolean) {
+        if (resolved) return
+        resolved = true
+        notify(started)
+    }
+}
+
+internal class GuideShutter(val id: Long) {
+    var countingDown = false
+    val framingCommitted get() = countingDown || reserved || fired
+    var fired = false
+        private set
+    var reserved = false
+        private set
+
+    fun claim(ready: Boolean): Boolean {
+        if (fired || reserved || !ready) return false
+        reserved = true
+        return true
+    }
+
+    fun reserve(ready: Boolean, stillReady: () -> Boolean, start: ((Boolean) -> Unit) -> Unit): PermittedShot? {
+        if (!claim(ready)) return null
+        var answered = false
+        return finish@{ granted, feedback ->
+            if (answered) return@finish
+            answered = true
+            if (!granted || !stillReady()) {
+                reserved = false
+                return@finish
+            }
+            start { accepted ->
+                reserved = false
+                if (accepted) {
+                    fired = true
+                    feedback()
+                }
+            }
+        }
+    }
+}
+
+internal fun subjectLostInView(expectedInView: Boolean, missingSinceNs: Long?, nowNs: Long) =
+    expectedInView && missingSinceNs != null && nowNs - missingSinceNs >= 1_200_000_000L
+
+internal data class CaptureReadiness(val ready: Boolean = false, val alignedHint: String? = null)
+
+internal fun captureReadiness(
+    guide: PoseGuide,
+    nowNs: Long,
+    subjectEvidenceNs: Long?,
+    stepProgress: StepProgress?,
+    suggestedZoom: Float?,
+    cue: DirectorCue?,
+    offlineBaseline: Boolean,
+    faceIdentityConfirmed: Boolean = true,
+    backgroundConfirmed: Boolean = false,
+    headLine: HeadLine? = null,
+): CaptureReadiness = when {
+    !guide.ready -> CaptureReadiness()
+    !faceIdentityConfirmed || subjectEvidenceNs == null || nowNs - subjectEvidenceNs !in 0..RotationGuidance.FRESH_NS ->
+        CaptureReadiness(alignedHint = "已对齐 · 正在确认主体")
+    headLine != null -> CaptureReadiness(alignedHint = headLine.tip)
+    stepProgress?.satisfied == false -> CaptureReadiness(alignedHint = "已对齐 · ${stepProgress.direction.label}")
+    suggestedZoom != null -> CaptureReadiness(alignedHint = "已对齐 · 请切至 ${SubjectCandidates.formatZoomLabel(suggestedZoom)}")
+    cue?.category == DirectorCategory.BACKGROUND && stepProgress == null && !backgroundConfirmed -> {
+        // A standalone director instruction has no completion signal. The offline
+        // clutter heuristic is advisory; it cannot identify an actual obstruction.
+        if (offlineBaseline) CaptureReadiness(ready = true, alignedHint = "已对齐 · 检查背景")
+        else CaptureReadiness(alignedHint = "已对齐 · ${cue.tip}")
+    }
+    else -> CaptureReadiness(ready = true)
+}
 
 internal data class ViewfinderZoom(val ratio: Float = 1f, val min: Float = 1f, val max: Float = 1f,
     val changing: Boolean = false, val keyRatios: List<Float> = listOf(1f))
@@ -285,13 +437,9 @@ internal class CameraSession(
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val network = Executors.newFixedThreadPool(4)
-    private val capturePipeline = CapturePipeline(
-        maxPending = 4,
-        callbackExecutor = main,
-        onStateChanged = { state -> if (!disposed) onCaptureQueue(state) },
-        onError = { err -> Log.e("LumiCamera", "Capture pipeline processing failed", err) },
-    )
-    private var inFlightFilteredCaptures = 0
+    private val app = context.applicationContext as LumiApplication
+    private val queueObserver = Observer<CaptureQueueState> { onCaptureQueue(it) }
+    private val shotOrder = ShotOrder()
     private val requests = RecommendationRequests(initialConfig)
     private var call: VisionChat? = null
     private var requestGeometry: FrameGeometry? = null
@@ -306,13 +454,17 @@ internal class CameraSession(
     }
     private val future = ProcessCameraProvider.getInstance(context)
     private val displays = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-    private class Run(var target: RememberedComposition, val originalReason: String?, val subjectName: String? = null) {
+    private var guideSerial = 0L
+    private class Run(val shutter: GuideShutter, var target: RememberedComposition, val originalReason: String?, val subjectName: String? = null) {
+        val display = ReadyDisplay()
+        var backgroundConfirmed = false
         var reason: String? = originalReason
         var onFirstRing: (() -> Unit)? = null
         var latestCaptureNs = -1L
         var explainedRejection = false
         val guidance = PoseGuidance(target.observation)
-        val portrait = if (target.outline?.person == true) PortraitStillness() else null
+        var lastObservationNs = target.backgroundSource.timeNs
+        val portrait = if (target.outline?.person ?: (target.backgroundSource.subject != null)) PortraitStillness() else null
         var lastOutlineMatchNs: Long? = null
         var hadFaceLock = target.backgroundSource.subject?.let {
             it.id >= 0 || it.id == RememberedComposition.SINGLE_FACE_NO_ID
@@ -322,17 +474,18 @@ internal class CameraSession(
         private var lastOutline = false
         private var lastLogNs = 0L
 
-        fun trace(guide: PoseGuide, outlined: Boolean, nowNs: Long) {
-            if (!BuildConfig.DEBUG || (guide.offscreen == lastOffscreen && guide.ready == lastReady && outlined == lastOutline) ||
+        fun trace(guide: PoseGuide, captureReady: Boolean, outlined: Boolean, nowNs: Long) {
+            if (!BuildConfig.DEBUG || (guide.offscreen == lastOffscreen && captureReady == lastReady && outlined == lastOutline) ||
                 nowNs - lastLogNs < 500_000_000L) return
             lastOffscreen = guide.offscreen
             lastOutline = outlined
-            lastReady = guide.ready
+            lastReady = captureReady
             lastLogNs = nowNs
-            Log.d("LumiGuidance", "ring=${guide.ring != null} offscreen=${guide.offscreen} ready=${guide.ready} angle=${"%.1f".format(guide.angleDeg)} outline=$outlined")
+            Log.d("LumiGuidance", "ring=${guide.ring != null} offscreen=${guide.offscreen} ready=$captureReady angle=${"%.1f".format(guide.angleDeg)} outline=$outlined")
         }
     }
     private data class Selection(val name: String, val geometry: FrameGeometry, val source: Observation?, val outline: SubjectOutline?)
+    private val thirdSideMemory = OnDeviceCompositionAdvisor.ThirdSideMemory()
     private var presetSelection = PresetSelection()
     private var proactivityMode = initialProactivity
     private val proactiveTrigger = ProactiveTrigger()
@@ -341,7 +494,7 @@ internal class CameraSession(
     private var lastReadyState = false
     private var selection: Selection? = null
     private var run: Run? = null
-    private var guideSerial = 0L
+    private var installRefinement: ((TrackedShift) -> Unit)? = null
     private var pendingCandidates: List<SubjectCandidate> = emptyList()
     private var pendingCandidateGeometry: FrameGeometry? = null
     private var lastCandidateFrame: SceneFrame? = null
@@ -350,11 +503,35 @@ internal class CameraSession(
     private var pendingTapPreview: Point? = null
     private var latestCloseups: List<CloseupProposal> = emptyList()
     private var latestCloseupFrame: SceneFrame? = null
+    var poseSelection = PoseSelection()
+        private set
+
+    private fun publishViewfinder(frame: Viewfinder) {
+        val ids = poseMemberIds()
+        val trackedGeneration = observer?.subject?.takeIf { ids.isEmpty() &&
+            run?.target?.outline?.person == true }?.generation
+        if (poseSelection.memberIds != ids || poseSelection.trackedGeneration != trackedGeneration) {
+            poseSelection = PoseSelection(poseSelection.generation + 1, ids, trackedGeneration)
+            cancelAiPoses()
+            refreshFilterState()
+        }
+        onFrame(frame.copy(poseSelection = poseSelection))
+    }
+
+    private var poseCoachOpen = false
+    private var poseFaceId: Int? = null
+    private var lastFaceSample: SceneFrame? = null
+    private var lastMeterRegions = emptyList<MeterRegion>()
     private var latest: SceneFrame? = null
     private var latestLens: Lens? = null
     private var latestLensZoom = 1f
     private var latestShift: TrackedShift? = null
-    private var lastFaceTrackedNs: Long = 0L
+    private val faceContrast = FaceContrastMemory()
+    private fun faceLightKey(generation: Long, tapNs: Long?) =
+        FaceLightKey(generation, tapNs, poseMemberIds())
+
+    private var lastPortraitEvidenceNs = -1L
+    private var pendingFilterRequest: FilterSessionController.AdviceRequest? = null
     private var latestStepProgress: StepProgress? = null
     private var stepSatisfiedSinceNs: Long? = null
     private val lightStabilizer = LightGuidanceStabilizer()
@@ -380,10 +557,16 @@ internal class CameraSession(
     private val referenceController = ReferenceSessionController(
         context = context,
         mainExecutor = main,
-        workerExecutor = worker,
         networkExecutor = network,
-        currentConfig = { requests.config },
-        isDisposed = { disposed },
+        initialConfig = initialConfig,
+        onReferenceChanged = {
+            if (requests.active != null) {
+                cancelRecommendation()
+                onRecommendationStatus(null)
+                render()
+            }
+            requests.referenceChanged()
+        },
         onStateChanged = onReference,
         onMessage = onMessage,
         onRecipeExposure = { exp ->
@@ -438,7 +621,10 @@ internal class CameraSession(
     }
     private var flashOption = initialFlash
     private var hasFlashUnit = false
-    private var torchEnabled = false
+    private var confirmedFlash = FlashOption.OFF
+    private var torchObserver: Observer<Int>? = null
+    private val torchRequests = HardwareRequests()
+    private var torchPending = false
     private var aspectRatio = initialAspectRatio
     private var deviceSurfaceRotation = Surface.ROTATION_0
     private var lastTelemetryPushNs = 0L
@@ -449,10 +635,12 @@ internal class CameraSession(
     private var uses = emptyArray<UseCase>()
     private var capture: ImageCapture? = null
     private var camera: Camera? = null
-    private var lensFacing = CameraSelector.LENS_FACING_BACK
+    private val lensChoice = LensBindingChoice(CameraSelector.LENS_FACING_BACK)
+    private val lensFacing get() = lensChoice.active
+    internal fun shutterSession() = binding?.let { ShutterSession(it.lensFacing, frames.session) }
     private var canSwitchLens = false
     private var zoomObserver: Observer<ZoomState>? = null
-    private val readings = FocalReadings()
+    private var readings = FocalReadings()
     private var zoom = ViewfinderZoom()
     private var appliedZoom = 1f
     private var desiredZoom = 1f
@@ -460,6 +648,14 @@ internal class CameraSession(
     private var zoomSinceNs = 0L
     private var zoomSettleUntilNs = 0L
     private var logZoomFrame = true
+    private var modelNetworkEnabled = false
+
+    fun enableModelNetwork() {
+        if (disposed || modelNetworkEnabled) return
+        modelNetworkEnabled = true
+        if (binding != null) VisionChat.warmup(requests.config, network)
+    }
+
     private var disposed = false
     private val drawDirection = object : Runnable {
         override fun run() {
@@ -470,6 +666,7 @@ internal class CameraSession(
     }
     private val expire = Runnable {
         latest = null
+        invalidateFilterScene()
         render()
     }
     private val clearPendingTap = Runnable {
@@ -481,6 +678,7 @@ internal class CameraSession(
     private val layout = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> bind() }
 
     fun attach() {
+        app.saveQueueState.observe(owner, queueObserver)
         view.addOnLayoutChangeListener(layout)
         displays.registerDisplayListener(this, handler)
         owner.lifecycle.addObserver(this)
@@ -490,7 +688,7 @@ internal class CameraSession(
                     val cameraProvider = future.get()
                     val hasBack = runCatching { cameraProvider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA) }.getOrDefault(false)
                     val hasFront = runCatching { cameraProvider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) }.getOrDefault(false)
-                    if (!hasBack && hasFront) lensFacing = CameraSelector.LENS_FACING_FRONT
+                    if (!hasBack && hasFront) lensChoice.bound(CameraSelector.LENS_FACING_FRONT)
                     canSwitchLens = hasBack && hasFront
                     onLens(ViewfinderLens(lensFacing == CameraSelector.LENS_FACING_FRONT, canSwitchLens))
                     val extFuture = ExtensionsManager.getInstanceAsync(context, cameraProvider)
@@ -544,11 +742,13 @@ internal class CameraSession(
 
     fun selectAiSmartFilter() {
         filterController.selectAiSmart(currentTelemetry(), previewFilterEffect)
+        updateFaceSampling()
         syncFilterPreviewBinding()
     }
 
     fun selectFilterPreset(preset: FilterPreset) {
         filterController.selectPreset(preset, currentTelemetry(), previewFilterEffect)
+        updateFaceSampling()
         syncFilterPreviewBinding()
     }
 
@@ -577,10 +777,14 @@ internal class CameraSession(
         val rotation = view.display?.rotation ?: return
         if (disposed || !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
             view.width <= 0 || view.height <= 0) return
-        val front = lensFacing == CameraSelector.LENS_FACING_FRONT
+        val expectedRatio = aspectRatio.portraitRatio
+        if (expectedRatio != null && abs(view.width - view.height * expectedRatio) > 2f) return
+        referenceController.setViewport(view.width.toFloat() / view.height, captureAxes(rotation))
+        val targetFacing = lensChoice.target
+        val front = targetFacing == CameraSelector.LENS_FACING_FRONT
         val baseSelector = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
-        val supportedExts = if (extensionsDisabledForSession) emptySet() else probeSupportedExtensions(baseSelector)
-        val tentativeCap = exposureController.nativeCapability.copy(supportedExtensions = supportedExts)
+        val supportedExts = probeSupportedExtensions(baseSelector)
+        val tentativeCap = exposureController.nativeCapability.copy(supportedExtensions = if (extensionsDisabledForSession) emptySet() else supportedExts)
         val initialPlan = NativeProcessingPolicy.resolve(
             exposureController.nativeProcessingMode,
             exposureController.exposureMode,
@@ -593,7 +797,7 @@ internal class CameraSession(
         val next = Binding(
             size = Extent(view.width, view.height),
             rotation = rotation,
-            lensFacing = lensFacing,
+            lensFacing = targetFacing,
             extensionMode = initialPlan.extensionMode,
             minimizeLatency = initialPlan.minimizeCaptureLatency,
             useFilterEffect = useFilterEffect,
@@ -601,12 +805,24 @@ internal class CameraSession(
         )
         if (next == binding) return
         val viewport = view.getViewPort(rotation) ?: return
-        releaseBinding()
+        val sameLens = binding?.lensFacing == targetFacing
+        val filterOnlyRebind = binding?.copy(useFilterEffect = useFilterEffect) == next
+        // Detector IDs belong to the old detector instance. Restore static targets only.
+        val retainedGuide = run?.takeIf { filterOnlyRebind &&
+            it.target.stepDirection == null && (it.target.poseOnly || it.target.outline?.person == false) }
+        val retainedTracking = retainedGuide?.let { observer?.subject }
+        val retainedSelection = selection.takeIf { retainedGuide != null }
+        val retainedShift = latestShift.takeIf { retainedGuide?.target?.outline != null }
+        val candidateFrame = lastCandidateFrame
+        val candidates = lastCandidates
+        val candidateId = activeCandidateId
+        releaseBinding(preserveExposure = sameLens)
+        if (modelNetworkEnabled) VisionChat.warmup(requests.config, network)
         val generation = frames.session
-        val effectiveSelector = initialPlan.extensionMode?.let { extMode ->
-            runCatching { extensionsManager?.getExtensionEnabledCameraSelector(baseSelector, extMode) }
-                .getOrNull()
-        } ?: baseSelector
+        val (effectiveSelector, selectedMode) = NativeProcessingPolicy.selectExtension(baseSelector, initialPlan.extensionMode) {
+            extensionsManager?.getExtensionEnabledCameraSelector(baseSelector, it)
+        }
+        if (initialPlan.extensionMode != null && selectedMode == null) extensionsDisabledForSession = true
         val preview = Preview.Builder().setTargetRotation(rotation).build()
         val analysisBuilder = ImageAnalysis.Builder().setTargetRotation(rotation)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
@@ -651,8 +867,7 @@ internal class CameraSession(
         val group = buildUseCaseGroup(actualFilterEffect)
         uses = arrayOf(preview, analysis, photo)
         try {
-            var actualExtensionMode = initialPlan.extensionMode
-            var extensionBindFailed = false
+            var actualExtensionMode = selectedMode
             val camera = try {
                 p.bindToLifecycle(owner, effectiveSelector, group)
             } catch (e: RuntimeException) {
@@ -660,7 +875,6 @@ internal class CameraSession(
                 if (effectiveSelector !== baseSelector) {
                     Log.w("LumiCamera", "Extension bind failed (mode=$actualExtensionMode), falling back to standard pipeline", e)
                     actualExtensionMode = null
-                    extensionBindFailed = true
                     extensionsDisabledForSession = true
                     boundCamera = runCatching { p.bindToLifecycle(owner, baseSelector, group) }.getOrNull()
                 }
@@ -689,19 +903,22 @@ internal class CameraSession(
             luxSensor.start()
             val optics = CameraOptics(camera.cameraInfo, readings)
             exposureController.capabilities = optics.capabilities()
+            exposureController.actualExtensionMode = actualExtensionMode
             exposureController.nativeCapability = NativeProcessingCapability(
-                supportedExtensions = if (extensionBindFailed) emptySet() else supportedExts,
+                supportedExtensions = supportedExts,
                 isp = optics.processingModes(),
             )
             val analyzer = CompositionAnalyzer(context, optics, sensors,
                 mirrored = front,
                 modelFrameReady = { token, sample -> main.execute { sendRecommendation(token, sample) } }) { result ->
                 main.execute {
-                    if (frames.accept(generation, 0, result.sequence)) receive(result)
+                    if (frames.accept(generation, 0, result.sequence) && result.subjectGeneration == observer?.subject?.generation) receive(result)
                 }
             }
+            analyzer.poseCoachActive = poseCoachOpen
+            analyzer.captureQuarterTurns = captureAxes(rotation).turns
             observer = analyzer
-            analyzer.proactiveMonitor = proactivityMode == ProactivityMode.PROACTIVE
+            updateFaceSampling()
             analyzer.filterPreviewEnabled = filterController.previewRequested
             analysis.setAnalyzer(worker, analyzer)
             binding = next.copy(
@@ -715,6 +932,18 @@ internal class CameraSession(
                 flashOption = FlashOption.OFF
             }
             applyFlashToHardware()
+            val torchStateObserver = Observer<Int> { state ->
+                if (this.camera === camera && !torchPending) {
+                    val on = state == androidx.camera.core.TorchState.ON
+                    if (on != confirmedFlash.usesTorch) {
+                        confirmedFlash = if (on) FlashOption.TORCH else FlashOption.OFF
+                        flashOption = confirmedFlash
+                        publishControlsState()
+                    }
+                }
+            }
+            torchObserver = torchStateObserver
+            camera.cameraInfo.torchState.observe(owner, torchStateObserver)
             applyExposureToHardware()
             publishExposureState()
             publishNativeProcessingState()
@@ -735,11 +964,31 @@ internal class CameraSession(
             }
             zoomObserver = ranges
             camera.cameraInfo.zoomState.observe(owner, ranges)
+            if (targetFacing != lensFacing) {
+                shotOrder.switchLens()
+                sessionMemory.clear()
+            }
+            lensChoice.bound(targetFacing)
+            if (retainedGuide != null) {
+                analyzer.replaceSubject(retainedTracking?.tracker, retainedTracking?.step, retainedGuide.target)
+                selection = retainedSelection
+                latestShift = retainedShift
+                if (retainedShift != null) trackerLostSinceNs = SystemClock.elapsedRealtimeNanos()
+                lastCandidateFrame = candidateFrame
+                lastCandidates = candidates
+                activeCandidateId = candidateId
+                startGuide(retainedGuide.target, retainedGuide.reason, retainedGuide.subjectName, retainedGuide.shutter)
+            }
             onLens(ViewfinderLens(front, canSwitchLens))
             onBound(true)
         } catch (e: RuntimeException) {
             Log.e("LumiCamera", "Unable to bind ${if (front) "front" else "rear"} camera", e)
             releaseBinding()
+            if (lensChoice.fallback()) {
+                onMessage("目标镜头不可用，正在恢复上一镜头。")
+                bind()
+                return
+            }
             onMessage(if (front) "未能打开前置相机，请检查相机是否可用。" else "未能打开后置相机，请检查相机是否可用。")
         }
     }
@@ -752,10 +1001,9 @@ internal class CameraSession(
         val selector = if (nextFacing == CameraSelector.LENS_FACING_FRONT)
             CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
         if (!runCatching { p.hasCamera(selector) }.getOrDefault(false)) return
-        lensFacing = nextFacing
+        cancelAiPoses()
+        lensChoice.request(nextFacing)
         desiredZoom = 1f
-        sessionMemory.clear()
-        onLens(ViewfinderLens(lensFacing == CameraSelector.LENS_FACING_FRONT, canSwitchLens))
         bind()
     }
 
@@ -786,87 +1034,65 @@ internal class CameraSession(
         handler.removeCallbacks(expire)
         val now = SystemClock.elapsedRealtimeNanos()
         val age = now - frame.capturedNs
-        if (requestGeometry?.let { it != frame.geometry } == true) {
+        if (requestGeometry?.let { it != frame.geometry || lastCandidateFrame?.axes != frame.axes } == true) {
             cancelRecommendation()
-            onRecommendationStatus("取景尺寸已变化，请重新推荐。")
+            onRecommendationStatus("取景方向或尺寸已变化，请重新推荐。")
         }
-        if ((run?.target?.geometry ?: selection?.geometry)?.let { it != frame.geometry } == true) {
+        if ((run?.target?.geometry ?: selection?.geometry)?.let { it != frame.geometry } == true ||
+            run?.target?.let { it.choice != null && it.framing.axes != frame.axes } == true) {
             run = null
             selection = null
             latestShift = null
-            lastFaceTrackedNs = 0L
             latestStepProgress = null
             trackerLostSinceNs = null
             subjectLostNotified = false
+            invalidateFilterScene()
             onRecommendationStatus(null)
-            observer?.apply { watchPerson = false; tracker = null; stepTracker = null }
+            observer?.apply { watchPerson = false; replaceSubject() }
         }
         if (age !in 0..RotationGuidance.FRESH_NS) {
             expire.run()
             return
         }
         latest = frame
+        val measured = frame.currentRefinement(observer?.refinement)
+        if (measured != null && installRefinement != null) {
+            installRefinement?.invoke(measured)
+            return
+        }
+        if (exposureController.needsMeterUpdate(readings)) applyExposureToHardware()
+        val lightKey = faceLightKey(frame.subjectGeneration, frame.meteringTapNs)
+        val sameMembers = lightKey.lockedIds.isEmpty() || lightKey.lockedIds == frame.meteredMemberIds
+        faceContrast.observe(lightKey, frame.capturedNs, frame.sampledFaces,
+            frame.lumaStats?.subjectVsBgDiff?.takeIf { sameMembers })
+        if (frame.sampledFaces) lastFaceSample = frame
+        if (frame.faces.isNotEmpty() || frame.detectedObjects.any { it.isPerson && it.score >= SubjectCandidates.MIN_BODY_CONFIDENCE }) {
+            lastPortraitEvidenceNs = frame.capturedNs
+        }
         val active = run
         val obs = frame.observation
+        if (obs != null) active?.lastObservationNs = obs.timeNs
         var faceTracked = false
+        var meterRegions = emptyList<MeterRegion>()
         val activeOutline = active?.target?.outline
         val canFollowFace = !subjectLostNotified || canResumeFaceLock(
-            active?.target?.backgroundSource?.subject?.id, frame.trackedFaces.map { it.id },
+            active?.target?.backgroundSource?.subject?.id, frame.trackedFaces.map { it.id }, active?.target?.groupFaceIds.orEmpty(),
         )
-        if (activeOutline?.person == true && obs != null && canFollowFace) {
-            val anchorFace = active.target.backgroundSource.subject
-            if (anchorFace != null) {
-                val predicted = RotationProjection(active.target.backgroundSource, obs).project(anchorFace.center)
-                val lensScale = obs.lens.fx / active.target.backgroundSource.lens.fx
-                val liveCenter = RememberedComposition.matchLiveFace(anchorFace, predicted, frame.trackedFaces, lensScale)
-                if (liveCenter != null) {
-                    val ob = activeOutline.bounds
-                    val bodyC0 = Uv((ob.left + ob.right) / 2.0, (ob.top + ob.bottom) / 2.0)
-                    val offsetX = (bodyC0.x - anchorFace.center.x) * lensScale
-                    val offsetY = (bodyC0.y - anchorFace.center.y) * (obs.lens.fy / active.target.backgroundSource.lens.fy)
-                    val rawBodyCenter = Uv(
-                        (liveCenter.x + offsetX).coerceIn(0.02, 0.98),
-                        (liveCenter.y + offsetY).coerceIn(0.02, 0.98),
-                    )
-                    val prev = latestShift
-                    val prevBody = prev?.directSubjectCenter
-                    val smoothedBody = if (prevBody != null) {
-                        Uv(
-                            prevBody.x + 0.55 * (rawBodyCenter.x - prevBody.x),
-                            prevBody.y + 0.55 * (rawBodyCenter.y - prevBody.y),
-                        )
-                    } else rawBodyCenter
-                    val rawDx = if (predicted != null) liveCenter.x - predicted.x else 0.0
-                    val rawDy = if (predicted != null) liveCenter.y - predicted.y else 0.0
-                    val dx = if (prev != null && predicted != null) {
-                        val initDx = prev.dx * (obs.lens.fx / prev.lens.fx)
-                        initDx + 0.55 * (rawDx - initDx)
-                    } else rawDx
-                    val dy = if (prev != null && predicted != null) {
-                        val initDy = prev.dy * (obs.lens.fy / prev.lens.fy)
-                        initDy + 0.55 * (rawDy - initDy)
-                    } else rawDy
-                    latestShift = TrackedShift(
-                        dx = dx,
-                        dy = dy,
-                        lens = obs.lens,
-                        timeNs = obs.timeNs,
-                        matched = true,
-                        faceConfirmed = true,
-                        directSubjectCenter = smoothedBody,
-                    )
-                    lastFaceTrackedNs = now
-                    trackerLostSinceNs = null
-                    if (subjectLostNotified) {
-                        subjectLostNotified = false
-                        onRecommendationStatus(null)
-                    }
-                    faceTracked = true
+        if (active != null && activeOutline?.person != false && obs != null && canFollowFace) {
+            val direct = active.target.directFaceShift(obs, frame.trackedFaces, latestShift)
+            if (direct != null) {
+                latestShift = direct
+                trackerLostSinceNs = null
+                if (subjectLostNotified) {
+                    subjectLostNotified = false
+                    onRecommendationStatus(null)
                 }
+                meterRegions = faceRegions(active.target.meteringMembers(obs, frame.trackedFaces))
+                faceTracked = true
             }
         }
         if (faceTracked) active?.hadFaceLock = true
-        val shift = frame.shift
+        val shift = frame.shift?.takeIf { activeOutline != null && frame.follower === activeOutline }
             ?.let { estimate ->
                 if (faceTracked || activeOutline?.person != true || !estimate.matched) return@let estimate
                 val bounds = if (active.hadFaceLock && obs != null && frame.faces.isNotEmpty())
@@ -874,10 +1100,10 @@ internal class CameraSession(
                 if (estimate.supportsPortrait(frame.capturedNs, active.hadFaceLock, subjectLostNotified, frame.faces, bounds))
                     estimate else estimate.copy(matched = false)
             }
-        val holdRecentFace = active?.target?.outline?.person == true &&
-            latestShift?.faceConfirmed == true &&
-            (now - lastFaceTrackedNs) in 0L..450_000_000L
-        if (!faceTracked && !holdRecentFace && shift != null && now >= zoomSettleUntilNs) {
+        if (!faceTracked && latestShift?.let { it.faceConfirmed && !it.bridgeMissingObservation(obs, now) } == true) {
+            latestShift = null
+        }
+        if (!faceTracked && shift != null && now >= zoomSettleUntilNs) {
             if (shift.matched) {
                 latestShift = shift
                 trackerLostSinceNs = null
@@ -897,16 +1123,29 @@ internal class CameraSession(
         active?.portrait?.let { motion ->
             // A template can still measure movement between identity confirmations.
             // Only the confirmed lock below can authorize an automatic exposure.
-            val estimate = if (faceTracked) latestShift else frame.shift
+            val estimate = if (faceTracked) latestShift else frame.shift?.takeIf { frame.follower === activeOutline }
             if (obs != null && frame.pixels != null && estimate?.matched == true &&
                 frame.capturedNs - estimate.timeNs in 0..RotationGuidance.FRESH_NS) {
                 motion.observe(estimate.timeNs,
-                    active.target.liveSubjectBounds(obs.pose, obs.lens, estimate))
+                    active.target.liveSubjectBounds(obs.pose, obs.lens, estimate)
+                        ?: SubjectCandidates.unionOf(frame.meteredFaces))
             } else if (subjectLostNotified) {
                 motion.observe(frame.capturedNs, null)
             }
         }
-        if (active?.target?.stepDirection != null && frame.stepProgress != null) {
+        if (!faceTracked && shift?.matched == true && activeOutline != null &&
+            frame.capturedNs - shift.timeNs in 0..RotationGuidance.FRESH_NS && obs != null &&
+            (!activeOutline.person || active.target.backgroundSource.subject?.id == RememberedComposition.BODY_OUTLINE_ID)) {
+            meterRegions = listOfNotNull(active.target.predictedSubjectCenter(obs.pose, obs.lens, shift)?.let {
+                MeterRegion(it, af = true, ae = true)
+            })
+        }
+        val focusTap = observer?.tapMetering?.get()
+        if (active == null && focusTap?.id != null && focusTap.started == frame.meteringTapNs) {
+            meterRegions = faceRegions(frame.trackedFaces.filter { it.id == focusTap.id })
+        }
+        if (meterRegions.isEmpty()) clearSubjectMetering() else meterLiveRegions(frame, meterRegions)
+        if (active?.target?.stepDirection != null && frame.follower === activeOutline && frame.stepProgress != null) {
             latestStepProgress = frame.stepProgress
         }
         if (now - lastTelemetryPushNs >= 250_000_000L) {
@@ -915,12 +1154,12 @@ internal class CameraSession(
             refreshFilterState()
         }
         render()
-        if (proactivityMode == ProactivityMode.PROACTIVE &&
+        if (modelNetworkEnabled && proactivityMode == ProactivityMode.PROACTIVE &&
             requests.config.validationError(BuildConfig.DEBUG) == null) {
             val trigger = proactiveTrigger.evaluate(
                 nowNs = now,
                 pose = poses?.latestAt(now) ?: frame.observation?.pose,
-                rollDeg = (poses?.latestAt(now) ?: frame.observation?.pose)?.horizonRollDeg(),
+                rollDeg = poses?.effectiveRollDeg(poses?.latestAt(now) ?: frame.observation?.pose, deviceSurfaceRotation),
                 faces = frame.faces,
                 meanLuma = frame.meanLuma,
                 hasActiveGuidance = run != null,
@@ -940,8 +1179,9 @@ internal class CameraSession(
         val current = fresh?.observation
         val active = run
         val identified = selection
-        val pose = poses?.latestAt(now) ?: current?.pose
-        val rollDeg = pose?.horizonRollDeg()
+        val poseSample = poses?.latestSample(now)
+        val pose = poseSample?.second ?: current?.pose
+        val rollDeg = poses?.effectiveRollDeg(pose, deviceSurfaceRotation)
         val pitchDeg = pose?.elevationDeg(front = lensFacing == CameraSelector.LENS_FACING_FRONT)
         val candidateOverlays = pendingCandidateGeometry?.let { candGeom ->
             if (pendingCandidates.isEmpty()) emptyList() else {
@@ -954,12 +1194,18 @@ internal class CameraSession(
                 }
             }
         }.orEmpty()
+        val faceSample = lastFaceSample?.takeIf {
+            !zoom.changing && it.capturedNs >= zoomSinceNs && now - it.capturedNs in 0..RotationGuidance.FRESH_NS
+        }
+        val poseFaces = faceSample?.trackedFaces.orEmpty().filter { poseFaceId == null || it.id == poseFaceId }
         val stabilizedLight = lightStabilizer.update(fresh?.lumaStats?.lightGuidance, now)
         val geometry = active?.target?.geometry ?: identified?.geometry
         if (geometry == null) {
+            lastReadyState = false
             latestCloseups = emptyList()
             latestCloseupFrame = null
-            onFrame(Viewfinder(
+            publishViewfinder(Viewfinder(
+                axes = captureAxes(),
                 canRemember = current != null,
                 rollDeg = rollDeg,
                 pitchDeg = pitchDeg,
@@ -968,8 +1214,10 @@ internal class CameraSession(
                 tapPoint = pendingTapPreview,
                 lightGuidance = null,
                 meanLuma = fresh?.meanLuma,
-                liveFaceCount = fresh?.faces?.size ?: 0,
-                livePrimaryFaceBox = fresh?.faces?.maxByOrNull { (it.right - it.left) * (it.bottom - it.top) },
+                liveFaceCount = poseFaces.size,
+                livePrimaryFaceBox = poseFaces.singleOrNull()?.box,
+                lockedPoseFaces = if (poseCoachOpen && faceSample != null)
+                    previewPoseAnchors(poseFaces, FrameMapping(faceSample.geometry, size)) else emptyList(),
             ))
             return
         }
@@ -980,27 +1228,34 @@ internal class CameraSession(
         val portraitAnchor = if (trackerLostSinceNs != null && active?.target?.outline?.person == true &&
             pose != null && lens != null) active.target.predictedSubjectCenter(pose, lens, null) else null
         val expectedInView = subjectExpectedInView(expectedCenter, portraitAnchor)
-        val lostInView = active?.target?.outline != null && expectedInView &&
-            trackerLostSinceNs?.let { now - it >= SUBJECT_LOST_NS } == true
+        val lostInView = active?.target?.outline != null && subjectLostInView(expectedInView, trackerLostSinceNs, now)
         if (lostInView) {
             active?.guidance?.resetHold()
             if (!subjectLostNotified) {
                 subjectLostNotified = true
+                invalidateFilterScene()
+                LumiTelemetry.recordTrackingLost()
                 onRecommendationStatus("未检测到主体，移回画面或长按重选")
             }
-        } else if (subjectLostNotified && !expectedInView) {
+        } else if (subjectLostNotified && pose != null && lens != null && !expectedInView) {
             subjectLostNotified = false
             onRecommendationStatus(null)
         }
-        val trackedOutline = active?.target?.outline?.let { it.person || observer?.tracker != null } == true
+        // A sensor pose alone cannot confirm the portrait. Hide stale guidance
+        // without treating an analysis gap as proof that the person walked away.
+        val stalePortrait = active?.target?.outline?.person == true &&
+            now - active.lastObservationNs !in 0..(2 * RotationGuidance.FRESH_NS)
+        val trackedOutline = active?.target?.outline?.let { it.person || observer?.subject?.tracker?.outline === it } == true
         val staleMatch = active != null && trackedOutline && outlineMatchExpired(
             expectedInView, active.lastOutlineMatchNs ?: active.target.backgroundSource.timeNs, now,
         )
-        if (staleMatch) active?.guidance?.resetHold()
-        val subjectLost = lostInView || staleMatch
-        val guide = if (active != null && pose != null && lens != null && !subjectLost) {
+        val subjectLost = lostInView || stalePortrait || staleMatch
+        val closeupFaceMissing = active?.target?.isCloseup == true &&
+            (latestShift?.faceConfirmed != true || current == null)
+        if (closeupFaceMissing || stalePortrait || staleMatch) active?.guidance?.resetHold()
+        val guide = if (active != null && pose != null && lens != null && !subjectLost && !closeupFaceMissing) {
             val liveTarget = active.target.targetFor(pose, lens, latestShift)
-            active.guidance.update(pose, lens, now, liveTarget)
+            active.guidance.update(pose, lens, now, liveTarget, rollDeg)
         } else PoseGuide(null, rollDeg = rollDeg)
         if (guide.ring != null && active != null) {
             active.onFirstRing?.invoke()
@@ -1016,9 +1271,9 @@ internal class CameraSession(
             val shift = latestShift
             val ob = outlineSource.bounds
             val directCenter = if (shift?.faceConfirmed == true) shift.directSubjectCenter else null
-            if (directCenter != null) {
-                val scaleX = lens.fx / outlineSource.sourceObservation.lens.fx
-                val scaleY = lens.fy / outlineSource.sourceObservation.lens.fy
+            if (directCenter != null && shift != null) {
+                val scaleX = shift.scale * lens.fx / outlineSource.sourceObservation.lens.fx
+                val scaleY = shift.scale * lens.fy / outlineSource.sourceObservation.lens.fy
                 val c0x = (ob.left + ob.right) / 2.0
                 val c0y = (ob.top + ob.bottom) / 2.0
                 outlineSource.capturePoints.map { point ->
@@ -1036,7 +1291,7 @@ internal class CameraSession(
                 val projection = RotationProjection(outlineSource.sourceObservation, liveObs)
                 val shiftDx = if (shift != null) shift.dx * (lens.fx / shift.lens.fx) else 0.0
                 val shiftDy = if (shift != null) shift.dy * (lens.fy / shift.lens.fy) else 0.0
-                val apparentScale = (shift?.scale ?: 1.0).coerceIn(0.55, 1.55)
+                val apparentScale = (shift?.scale ?: 1.0).coerceIn(0.5, 2.0)
                 val anchorCenter = projection.project(Uv((ob.left + ob.right) / 2.0, (ob.top + ob.bottom) / 2.0))
                 outlineSource.capturePoints.map { point ->
                     point?.let(projection::project)?.let { p ->
@@ -1052,6 +1307,8 @@ internal class CameraSession(
             }
         }
         val activePersonOutline = active?.target?.outline?.takeIf { it.person }
+        val poseFrame = fresh?.poseFrameForDisplay(faceSample, latestShift, observer?.subject?.generation, now)
+        val poseObservation = poseFrame?.observation
         val closeupOverlays = if (fresh != null &&
             active != null &&
             activePersonOutline != null &&
@@ -1064,9 +1321,13 @@ internal class CameraSession(
             val livePersonBounds = if (pose != null && lens != null) {
                 active.target.liveSubjectBounds(pose, lens, latestShift)
             } else activePersonOutline.bounds
+            val lockedFace = fresh.observation?.let { active.target.meteringFaces(it, fresh.trackedFaces).singleOrNull() }
             val proposals = CloseupFraming.generateForSelectedPerson(
                 selectedPersonBounds = livePersonBounds,
-                faces = fresh.faces,
+                faces = listOfNotNull(lockedFace),
+                lockedFace = lockedFace,
+                axes = fresh.axes,
+                lens = fresh.observation?.lens ?: active.target.observation.lens,
                 currentZoom = zoom.ratio,
                 zoomStops = zoom.keyRatios,
                 maxZoom = zoom.max,
@@ -1095,52 +1356,85 @@ internal class CameraSession(
             latestCloseupFrame = null
             emptyList()
         }
-        active?.trace(guide, outline.any { it != null }, now)
-        val evidence = when {
-            active == null -> GuideEvidence.NO_OBSERVATION
-            guide.ring == null -> GuideEvidence.STALE
-            guide.ready -> GuideEvidence.CONFIRMED
-            guide.offscreen -> GuideEvidence.RETURN_DIRECTION
-            else -> GuideEvidence.VERIFYING_COMPOSITION
-        }
-        val activeSuggestedZoom = active?.target?.suggestedZoom?.takeIf { targetZoom ->
+        val activeSuggestedZoom = (if (pose != null && lens != null && !subjectLost)
+            active?.target?.liveSuggestedZoom(pose, lens, zoom.ratio, latestShift) else null)?.takeIf { targetZoom ->
             abs(zoom.ratio - targetZoom) > 0.15f && targetZoom in zoom.min..zoom.max
         }
-        val viewpointDrifted = active != null && pose != null && lens != null &&
+        val viewpointDrifted = active != null && !subjectLost && pose != null && lens != null &&
             latestShift?.faceConfirmed != true &&
             active.target.isViewpointDrifted(pose, lens)
-        val rawStep = if (active?.target?.stepDirection != null) latestStepProgress else null
+        val rawStep = active?.target?.stepDirection?.let { direction ->
+            latestStepProgress?.takeIf { it.direction == direction } ?: StepProgress(direction, 0f, satisfied = false)
+        }
         val visibleStep = when {
-            rawStep == null || viewpointDrifted -> {
-                stepSatisfiedSinceNs = null
-                null
-            }
-            rawStep.satisfied -> {
+            rawStep == null || viewpointDrifted -> null
+            rawStep.completedOnce && rawStep.satisfied -> {
                 val since = stepSatisfiedSinceNs ?: now.also { stepSatisfiedSinceNs = it }
                 if (now - since < STEP_SATISFIED_DISPLAY_NS) rawStep else null
             }
-            else -> {
-                stepSatisfiedSinceNs = null
-                rawStep
-            }
+            else -> rawStep
         }
-        if (guide.ready && !lastReadyState) {
+        // The visible step can disappear on viewpoint drift. Its required action still applies.
+        val trackedEvidenceNs = if (current != null && !zoom.changing && !subjectLost && trackerLostSinceNs == null) {
+            val tracked = fresh.shift?.takeIf { it.matched && fresh.follower != null && fresh.follower === active?.target?.outline }
+            maxOf(latestShift?.timeNs ?: -1L, tracked?.timeNs ?: -1L).takeIf { it >= zoomSinceNs }
+        } else null
+        val poseEvidenceNs = poseSample?.first?.takeIf { !zoom.changing && it >= zoomSinceNs }
+        val evidenceNs = active?.target?.readinessEvidence(poseEvidenceNs, trackedEvidenceNs)
+        val anchor = active?.target?.backgroundSource?.subject
+        val requiresFace = active?.target?.outline?.person != false && anchor != null && anchor.id != RememberedComposition.BODY_OUTLINE_ID
+        val faceIdentityConfirmed = !requiresFace || latestShift?.let { it.faceConfirmed && it.timeNs == current?.timeNs } == true
+        val headLine = fresh?.takeIf { it.subjectGeneration == observer?.subject?.generation }?.lumaStats?.headLine
+        val readiness = captureReadiness(guide, now, evidenceNs, rawStep, activeSuggestedZoom,
+            active?.target?.directorCue, active?.target?.isOfflineBaseline == true, faceIdentityConfirmed, active?.backgroundConfirmed == true,
+            headLine)
+        val captureReady = readiness.ready
+        val displayReady = active?.display?.displayReady(captureReady,
+            ageGap = !active.target.isCloseup && current == null && guide.ready && !zoom.changing && !subjectLost && trackerLostSinceNs == null,
+            now = now) == true
+        active?.trace(guide, captureReady, outline.any { it != null }, now)
+        val evidence = when {
+            active == null -> GuideEvidence.NO_OBSERVATION
+            guide.ring == null -> GuideEvidence.STALE
+            captureReady -> GuideEvidence.CONFIRMED
+            guide.offscreen -> GuideEvidence.RETURN_DIRECTION
+            else -> GuideEvidence.VERIFYING_COMPOSITION
+        }
+        if (captureReady && !lastReadyState) {
             LumiTelemetry.recordGuidanceReady()
         }
-        lastReadyState = guide.ready
+        lastReadyState = captureReady
         val subjectChoices = if (active != null && !subjectLost && lastCandidates.size >= 2) {
             buildSubjectChoiceChips(lastCandidates, activeCandidateId)
         } else {
             emptyList()
         }
-        onFrame(Viewfinder(
+        publishViewfinder(Viewfinder(
+            axes = captureAxes(),
             canRemember = current != null,
             hasTarget = active != null,
-            portraitGuideId = if (active?.portrait != null) guideSerial else null,
             subjectLost = subjectLost,
             ring = guide.ring?.let(::preview),
-            ready = guide.ready,
-            merged = guide.ready,
+            ready = displayReady,
+            merged = displayReady,
+            guideId = active?.shutter?.id ?: 0,
+            compositionChoice = active?.target?.choice,
+            autoShotFired = active?.shutter?.fired == true,
+            autoShotPending = active?.shutter?.reserved == true,
+            incompleteGroup = anchor?.id == RememberedComposition.GROUP_FACE_ID &&
+                active.target.groupFaceIds.size < 2,
+            settling = guide.settling && !zoom.changing && !subjectLost && trackerLostSinceNs == null,
+            portraitCount = when {
+                anchor?.id == RememberedComposition.GROUP_FACE_ID ->
+                    maxOf(2, active.target.groupFaceIds.size, lastCandidates.firstOrNull { it.id == activeCandidateId }?.members?.size ?: 0)
+                activePersonOutline != null -> 1
+                else -> null
+            },
+            confirmBackground = active?.target?.directorCue?.category == DirectorCategory.BACKGROUND &&
+                active.target.stepDirection == null && !active.target.isOfflineBaseline && !active.backgroundConfirmed,
+            alignedHint = readiness.alignedHint.takeUnless { displayReady && !captureReady },
+            headLine = headLine?.takeIf { faceIdentityConfirmed && evidenceNs != null &&
+                now - evidenceNs in 0..RotationGuidance.FRESH_NS && !zoom.changing && trackerLostSinceNs == null },
             reason = active?.reason ?: identified?.name,
             outline = outline,
             evidence = evidence,
@@ -1152,31 +1446,45 @@ internal class CameraSession(
             closeups = closeupOverlays,
             tapPoint = pendingTapPreview,
             viewpointDrifted = viewpointDrifted,
-            directorCue = active?.target?.directorCue,
+            directorCue = active?.target?.directorCue?.takeUnless { it == DirectorCue.HEAD_HORIZON },
             stepProgress = visibleStep,
             referenceGuidance = active?.target?.referenceGuidance,
             lightGuidance = if (active != null) stabilizedLight else null,
             poseSilhouette = active?.target?.poseSilhouette,
+            lockedPoseFaces = if (activePersonOutline != null && poseFrame != null && poseObservation != null &&
+                !subjectLost && !zoom.changing && poseFrame.capturedNs >= zoomSinceNs && poseFrame.geometry == geometry) {
+                val source = active.target.backgroundSource
+                val anchor = source.subject
+                lockedPoseAnchors(anchor, active.target.groupFaceIds,
+                    anchor?.let { RotationProjection(source, poseObservation).project(it.center) },
+                    poseObservation.lens.fx / source.lens.fx, poseFrame.trackedFaces, mapping)
+            } else if (poseCoachOpen && !requiresFace && activePersonOutline == null && faceSample != null) {
+                previewPoseAnchors(poseFaces, FrameMapping(faceSample.geometry, size))
+            } else emptyList(),
             isOfflineBaseline = active?.target?.isOfflineBaseline == true,
             meanLuma = fresh?.meanLuma,
             liveFaceCount = fresh?.faces?.size ?: 0,
-            livePrimaryFaceBox = fresh?.faces?.maxByOrNull { (it.right - it.left) * (it.bottom - it.top) },
+            livePrimaryFaceBox = fresh?.meteredFaces?.firstOrNull(),
             poseScene = active?.target?.poseScene,
             poseGender = active?.target?.poseGender,
+            poseOptions = active?.target?.poseOptions.orEmpty(),
+            subjectLabel = active?.subjectName ?: identified?.name,
         ))
     }
 
     private fun startGuide(target: RememberedComposition, reason: String? = null, subjectName: String? = null,
-        refining: Boolean = false, firstRing: (() -> Unit)? = null) {
-        if (!refining) guideSerial++
-        observer?.watchPerson = target.outline?.person == true
-        run = Run(target, reason, subjectName).also { it.onFirstRing = firstRing }
+        shutter: GuideShutter = GuideShutter(++guideSerial), firstRing: (() -> Unit)? = null) {
+        clearSubjectMetering()
+        observer?.watchPerson = target.outline?.person ?: (target.backgroundSource.subject != null)
+        run = Run(shutter, target, reason, subjectName).also { it.onFirstRing = firstRing }
         view.removeCallbacks(drawDirection)
         view.postOnAnimation(drawDirection)
         render()
     }
 
     fun selectPreset(preset: CompositionPreset) {
+        installRefinement = null
+        observer?.refinement = null
         val active = run
         val nextThird = when {
             preset != CompositionPreset.RULE_OF_THIRDS -> presetSelection.thirdChoice
@@ -1226,15 +1534,14 @@ internal class CameraSession(
         aestheticPrefs.recordPhotoDeleted(uri.toString())
     }
 
-    fun critiquePhoto(bitmap: android.graphics.Bitmap): Result<PhotoCritique> {
+    suspend fun critiquePhoto(bitmap: android.graphics.Bitmap): Result<PhotoCritique> {
         val cfg = requests.config
         cfg.validationError(BuildConfig.DEBUG)?.let {
             return Result.failure(IllegalStateException(it))
         }
-        return runCatching {
-            val jpeg = PhotoCritiqueProtocol.encodeForCritique(bitmap)
-            val deadlineNs = SystemClock.elapsedRealtimeNanos() + TimeUnit.SECONDS.toNanos(20)
-            VisionChat(cfg, deadlineNs).critiquePhoto(jpeg)
+        val chat = VisionChat(cfg, SystemClock.elapsedRealtimeNanos() + TimeUnit.SECONDS.toNanos(20))
+        return chat.executeCancellable(network) {
+            chat.critiquePhoto(PhotoCritiqueProtocol.encodeForCritique(bitmap))
         }
     }
 
@@ -1265,23 +1572,25 @@ internal class CameraSession(
         latestStepProgress = null
         trackerLostSinceNs = null
         subjectLostNotified = false
-        observer?.apply { tracker = null; stepTracker = null }
+        observer?.replaceSubject(target = target)
         startGuide(target)
     }
 
     fun useModelConfig(config: ModelConfig) {
         cancelRecommendation()
         requests.useConfig(config)
+        referenceController.useConfig(config)
         view.removeCallbacks(drawDirection)
         run = null
+        lastReadyState = false
         selection = null
         latestShift = null
         latestStepProgress = null
         trackerLostSinceNs = null
         subjectLostNotified = false
-        observer?.apply { watchPerson = false; tracker = null; stepTracker = null }
+        observer?.apply { watchPerson = false; replaceSubject() }
         onRecommendationStatus(null)
-        onFrame(Viewfinder(canRemember = latest?.observation != null))
+        publishViewfinder(Viewfinder(canRemember = latest?.observation != null))
     }
 
     private fun focusOnPreviewPoint(x: Float, y: Float) {
@@ -1294,10 +1603,43 @@ internal class CameraSession(
         runCatching { cam.cameraControl.startFocusAndMetering(action) }
     }
 
+    private fun faceRegions(members: List<TrackedFace>) = exposureController.capabilities.let {
+        faceMeterRegions(members, it.maxAfRegions, it.maxAeRegions)
+    }
+
+    private fun meterLiveRegions(frame: SceneFrame, regions: List<MeterRegion>) {
+        if (regions.isEmpty()) return
+        val cam = camera ?: return
+        val size = binding?.size ?: return
+        val ref = frame.geometry.referenceSize
+        val mapping = FrameMapping(frame.geometry, size)
+        if (regions.size == lastMeterRegions.size && regions.indices.all { i ->
+                val old = lastMeterRegions[i]
+                val new = regions[i]
+                old.af == new.af && old.ae == new.ae && old.center.distance(new.center) < 0.05 &&
+                    (new.face?.let { old.center.x in it.left..it.right && old.center.y in it.top..it.bottom } != false)
+            }) return
+        var action: FocusMeteringAction.Builder? = null
+        for (region in regions) {
+            val p = mapping.referenceToPreview(Point((region.center.x * ref.width).toFloat(), (region.center.y * ref.height).toFloat()))
+            val sizeFraction = region.face?.let { minOf(it.right - it.left, it.bottom - it.top).toFloat() } ?: 0.15f
+            val point = view.meteringPointFactory.createPoint(p.x, p.y, sizeFraction.coerceIn(0.001f, 0.15f))
+            val flags = (if (region.af) FocusMeteringAction.FLAG_AF else 0) or (if (region.ae) FocusMeteringAction.FLAG_AE else 0)
+            action = action?.addPoint(point, flags) ?: FocusMeteringAction.Builder(point, flags)
+        }
+        runCatching { cam.cameraControl.startFocusAndMetering(checkNotNull(action).disableAutoCancel().build()) }
+            .onSuccess { lastMeterRegions = regions }
+    }
+
+    private fun clearSubjectMetering() {
+        if (lastMeterRegions.isNotEmpty()) runCatching { camera?.cameraControl?.cancelFocusAndMetering() }
+        lastMeterRegions = emptyList()
+    }
+
     fun setProactivityMode(mode: ProactivityMode) {
         if (proactivityMode == mode) return
         proactivityMode = mode
-        observer?.proactiveMonitor = mode == ProactivityMode.PROACTIVE
+        updateFaceSampling()
         proactiveTrigger.reset()
         if (mode == ProactivityMode.QUIET) {
             cancelRecommendation()
@@ -1305,21 +1647,42 @@ internal class CameraSession(
             run = null
             selection = null
             latestShift = null
-            lastFaceTrackedNs = 0L
             latestStepProgress = null
             trackerLostSinceNs = null
             subjectLostNotified = false
             lastReadyState = false
             exposureController.clearPendingAiExposure()
-            observer?.apply { watchPerson = false; tracker = null; stepTracker = null }
+            observer?.apply { watchPerson = false; replaceSubject() }
             onRecommendationStatus(null)
             publishExposureState()
             render()
         }
     }
 
-    private fun currentTelemetry(frame: SceneFrame? = latest): LiveTelemetry =
-        exposureController.buildTelemetry(readings, lightSensor?.latestLux, frame)
+    private fun updateFaceSampling() {
+        observer?.proactiveMonitor = proactivityMode == ProactivityMode.PROACTIVE || filterController.mode == FilterSelectionMode.AI_SMART
+    }
+
+    private fun currentTelemetry(frame: SceneFrame? = latest): LiveTelemetry {
+        // The periodic face detector skips intervening analysis frames. Hold positive evidence for two samples.
+        val portrait = frame != null && (frame.faces.isNotEmpty() ||
+            frame.detectedObjects.any { it.isPerson && it.score >= SubjectCandidates.MIN_BODY_CONFIDENCE } ||
+            (lastPortraitEvidenceNs >= 0 && frame.capturedNs - lastPortraitEvidenceNs in 0..800_000_000L) ||
+            (frame.follower?.person == true && frame.shift?.matched == true))
+        val measured = exposureController.buildTelemetry(readings, lightSensor?.latestLux, frame)
+        val analyzer = observer
+        val diff = if (frame === latest && analyzer != null) {
+            faceContrast.value(faceLightKey(analyzer.subject.generation, analyzer.tapMetering.get()?.started),
+                SystemClock.elapsedRealtimeNanos())
+        } else measured.subjectVsBgDiff
+        return measured.copy(hasPerson = portrait, subjectVsBgDiff = diff)
+    }
+
+    private fun invalidateFilterScene() {
+        faceContrast.clear()
+        lastPortraitEvidenceNs = -1L
+        filterController.invalidateScene(currentTelemetry(), previewFilterEffect)
+    }
 
     private fun publishExposureState() = exposureController.publishExposure(currentTelemetry())
 
@@ -1383,29 +1746,46 @@ internal class CameraSession(
 
     fun clearReferenceImage() = referenceController.clear()
 
-    private fun applyExposureToHardware() = exposureController.applyToHardware(camera, readings)
+    private fun applyExposureToHardware() {
+        exposureController.applyToHardware(camera, readings, main, onRollback = { needsRebind ->
+            publishExposureState()
+            publishControlsState()
+            if (needsRebind) bind()
+        })
+    }
 
     private fun applyFlashToHardware() {
         val cam = camera ?: return
-        val photo = capture
-        if (!hasFlashUnit) {
-            photo?.flashMode = ImageCapture.FLASH_MODE_OFF
-            torchEnabled = false
+        torchRequests.invalidate()
+        val pending = torchPending
+        val want = flashOption
+        val actualTorch = cam.cameraInfo.torchState.value == androidx.camera.core.TorchState.ON
+        if (!hasFlashUnit || (!pending && actualTorch == want.usesTorch)) {
+            confirmedFlash = if (hasFlashUnit) want else FlashOption.OFF
+            torchPending = false
+            capture?.flashMode = confirmedFlash.toImageCaptureFlashMode()
             return
         }
-        val wantTorch = flashOption.usesTorch
-        if (wantTorch != torchEnabled) {
-            torchEnabled = wantTorch
-            runCatching { cam.cameraControl.enableTorch(wantTorch) }
+        torchPending = true
+        fun complete(success: Boolean) {
+            torchPending = false
+            confirmedFlash = if (success) want
+                else if (cam.cameraInfo.torchState.value == androidx.camera.core.TorchState.ON) FlashOption.TORCH
+                else confirmedFlash.takeUnless { it.usesTorch } ?: FlashOption.OFF
+            flashOption = confirmedFlash
+            capture?.flashMode = confirmedFlash.toImageCaptureFlashMode()
+            publishControlsState()
+            if (!success) onMessage("相机未能切换补光，请重试。")
         }
-        photo?.flashMode = flashOption.toImageCaptureFlashMode()
+        torchRequests.apply(main, submit = { listOf(cam.cameraControl.enableTorch(want.usesTorch)) },
+            confirmed = { complete(true) }, rejected = { complete(false) })
     }
 
     private fun publishControlsState() {
         val caps = exposureController.capabilities
         onControls(
             CameraControlsUiState(
-                flash = if (hasFlashUnit) flashOption else FlashOption.OFF,
+                flash = if (hasFlashUnit) confirmedFlash else FlashOption.OFF,
                 hasFlash = hasFlashUnit,
                 aspectRatio = aspectRatio,
                 quickEvSteps = exposureController.quickEvSteps,
@@ -1433,25 +1813,41 @@ internal class CameraSession(
 
     fun setAspectRatio(next: CaptureAspectRatio) {
         if (aspectRatio == next) return
+        releaseBinding()
         aspectRatio = next
         publishControlsState()
+        // The next layout supplies the new viewport. Also handle modes with equal dimensions.
+        view.postOnAnimation { if (!disposed) bind() }
     }
+
+    private fun captureAxes(rotation: Int = binding?.rotation ?: 0) =
+        CaptureAxes((deviceSurfaceRotation - rotation + 4) % 4)
 
     fun setDeviceOrientationDegrees(bucketDegrees: Int) {
         val nextRotation = DeviceOrientationHelper.toSurfaceRotation(bucketDegrees)
         if (deviceSurfaceRotation == nextRotation) return
         deviceSurfaceRotation = nextRotation
+        val axes = captureAxes()
+        observer?.captureQuarterTurns = axes.turns
+        if (view.width > 0 && view.height > 0) referenceController.setViewport(view.width.toFloat() / view.height, axes)
         capture?.targetRotation = nextRotation
+        render()
     }
 
     fun focusAt(x: Float, y: Float): Boolean {
-        val cam = camera ?: return false
-        if (zoom.changing || view.width <= 0 || view.height <= 0) return false
-        focusOnPreviewPoint(x, y)
-        if (exposureController.exposureMode != ExposureControlMode.MANUAL && exposureController.quickEvSteps != 0f) {
-            exposureController.resetQuickEv()
-            runCatching { cam.cameraControl.setExposureCompensationIndex(0) }
-            publishControlsState()
+        if (camera == null || zoom.changing || view.width <= 0 || view.height <= 0) return false
+        val frame = latest
+        val active = run?.target
+        if (active?.backgroundSource?.subject?.let { it.id != RememberedComposition.BODY_OUTLINE_ID } == true && active.outline?.person != false) {
+            val current = frame?.takeIf { it.subjectGeneration == observer?.subject?.generation } ?: return false
+            val regions = faceRegions(active.meteringMembers(current.observation ?: return false, current.trackedFaces))
+            if (regions.isEmpty()) return false
+            lastMeterRegions = emptyList()
+            meterLiveRegions(current, regions)
+        } else {
+            val uv = Uv(x.toDouble() / view.width, y.toDouble() / view.height)
+            observer?.tapMetering?.set(TapMetering(uv, SystemClock.elapsedRealtimeNanos()))
+            focusOnPreviewPoint(x, y)
         }
         return true
     }
@@ -1474,9 +1870,9 @@ internal class CameraSession(
         val tapUv = if (geometry != null) {
             val ref = FrameMapping(geometry, size).previewToReference(Point(x, y))
             val refSize = geometry.referenceSize
-            ref?.let { Uv((it.x / refSize.width).toDouble().coerceIn(0.01, 0.99), (it.y / refSize.height).toDouble().coerceIn(0.01, 0.99)) }
+            ref?.let { Uv((it.x / refSize.width).toDouble().coerceIn(0.0, Math.nextDown(1.0)), (it.y / refSize.height).toDouble().coerceIn(0.0, Math.nextDown(1.0))) }
         } else {
-            Uv((x / size.width).toDouble().coerceIn(0.01, 0.99), (y / size.height).toDouble().coerceIn(0.01, 0.99))
+            Uv((x / size.width).toDouble().coerceIn(0.0, Math.nextDown(1.0)), (y / size.height).toDouble().coerceIn(0.0, Math.nextDown(1.0)))
         }
         if (proactivityMode == ProactivityMode.QUIET) {
             pendingTapPreview = Point(x, y)
@@ -1488,78 +1884,122 @@ internal class CameraSession(
         recommend(tapUv, Point(x, y))
     }
 
+    fun setPoseCoachActive(active: Boolean) {
+        poseCoachOpen = active
+        if (!active && poseFaceId != null) {
+            val tap = observer?.tapMetering
+            tap?.get()?.takeIf { it.id == poseFaceId }?.let { tap.compareAndSet(it, null) }
+            poseFaceId = null
+        }
+        observer?.poseCoachActive = active
+        render()
+    }
+
+    fun pickPoseFace(x: Float, y: Float): Boolean {
+        if (!poseCoachOpen || run != null || zoom.changing) return false
+        val sample = lastFaceSample ?: return false
+        if (SystemClock.elapsedRealtimeNanos() - sample.capturedNs !in 0..RotationGuidance.FRESH_NS) return false
+        val mapping = FrameMapping(sample.geometry, binding?.size ?: return false)
+        val p = mapping.previewToReference(Point(x, y)) ?: return false
+        val u = p.x.toDouble() / sample.geometry.referenceSize.width
+        val v = p.y.toDouble() / sample.geometry.referenceSize.height
+        val face = sample.trackedFaces.singleOrNull { u in it.box.left..it.box.right && v in it.box.top..it.box.bottom } ?: return false
+        poseFaceId = face.id ?: return false
+        observer?.tapMetering?.set(TapMetering(Uv(u, v), SystemClock.elapsedRealtimeNanos(), face.id))
+        focusOnPreviewPoint(x, y)
+        render()
+        return true
+    }
+
+    private fun poseMemberIds(): Set<Int> {
+        val target = run?.target ?: return setOfNotNull(poseFaceId)
+        return target.groupFaceIds.ifEmpty { setOfNotNull(target.backgroundSource.subject?.id?.takeIf { it >= 0 }) }
+    }
+
+    fun latestCameraPose(): Pose? = poses?.latestAt(SystemClock.elapsedRealtimeNanos())
+
+    /**
+     * T2 Scene-Aware AI Pose Director: captures one clean upright JPEG frame without disturbing
+     * active composition guidance and asks the VLM for 3-4 scene-specific pose options.
+     */
+    fun requestAiPoses(
+        request: PoseSceneRequest,
+        avoidCues: List<String>,
+        onResult: (Result<AiPosePlan>) -> Unit,
+    ) {
+        val slot = observer?.poseRequests
+        slot?.cancel("现场摆姿请求已被替换")
+        val config = requests.config
+        if (config.validationError(BuildConfig.DEBUG) != null) {
+            onResult(Result.failure(IllegalStateException("未配置云端模型，当前使用离线摆姿词库")))
+            return
+        }
+        if (slot == null || request.selection != poseSelection || binding?.lensFacing != lensFacing || request.front != (lensFacing == CameraSelector.LENS_FACING_FRONT)) {
+            onResult(Result.failure(IllegalStateException("相机未就绪，请稍后重试")))
+            return
+        }
+        val chat = VisionChat(config, request.deadlineNs)
+        val timeout = Runnable { slot.finish(request, Result.failure(IllegalStateException("现场摆姿请求超时，请重试"))) }
+        val remainingNs = request.deadlineNs - SystemClock.elapsedRealtimeNanos()
+        handler.postDelayed(timeout, (remainingNs.coerceAtLeast(0L) + 999_999L) / 1_000_000L)
+        slot.begin(request, send = { jpeg ->
+            network.execute {
+                if (slot.canContinue(request)) {
+                    val result = runCatching {
+                        chat.suggestPoses(jpeg, request.group, request.front, avoidCues).also {
+                            check(it.group == request.group) { "摆姿建议与所选人群不符，请重试" }
+                        }
+                    }
+                    main.execute { slot.finish(request, result) }
+                }
+            }
+        }, complete = { result ->
+            handler.removeCallbacks(timeout)
+            if (result.isFailure) chat.cancel()
+            if (Looper.myLooper() == Looper.getMainLooper()) onResult(result)
+            else main.execute { onResult(result) }
+        })
+    }
+
+    fun cancelAiPoses() { observer?.poseRequests?.cancel("现场摆姿请求已取消") }
+
     fun selectSubjectCandidate(candidateId: Int) {
         val picked = lastCandidates.firstOrNull { it.id == candidateId } ?: return
         val source = lastCandidateFrame ?: return
         if (binding == null || zoom.changing) return
-        val reordered = lastCandidates.map { c ->
-            c.copy(userPicked = c.id == candidateId)
+        if (activeCandidateId != null && activeCandidateId != candidateId) {
+            LumiTelemetry.recordSubjectReselected()
         }
-        activeCandidateId = candidateId
-        cancelRecommendation()
-        val now = SystemClock.elapsedRealtimeNanos()
-        val sourceLens = source.observation?.lens
-        val currentLens = liveLens(sourceLens)
-        val lensMatches = sourceLens != null && currentLens != null &&
-            abs(sourceLens.fx - currentLens.fx) / sourceLens.fx.coerceAtLeast(1e-3) < 0.12
-        val frameFresh = (now - source.capturedNs) in 0L..4_000_000_000L
-        val ok = if (lensMatches && frameFresh) {
-            try {
-                applyOfflineBaseline(
-                    source = source,
-                    candidates = reordered,
-                    tapUv = picked.seed,
-                    capturedZoom = appliedZoom,
-                )
-            } catch (t: Throwable) {
-                Log.w("LumiCamera", "Subject candidate switch failed", t)
-                false
-            }
-        } else {
-            false
-        }
-        if (ok) {
-            lastCandidates = reordered
-            val size = binding?.size
-            if (size != null) {
-                val ref = source.geometry.referenceSize
-                val centerPreview = FrameMapping(source.geometry, size).referenceToPreview(
-                    Point((picked.seed.x * ref.width).toFloat(), (picked.seed.y * ref.height).toFloat()),
-                )
-                focusOnPreviewPoint(centerPreview.x, centerPreview.y)
-            }
-            val cloudConfigured = requests.config.validationError(BuildConfig.DEBUG) == null
-            if (cloudConfigured) {
-                // Keep the newly switched instant guide active while refining in background if desired.
-                onRecommendationStatus(null)
-                onMessage("已切换主角：${picked.id}·${picked.label}")
-            } else {
-                onRecommendationStatus(null)
-                onMessage("已切换主角：${picked.id}·${picked.label}")
-            }
-            render()
-        } else {
-            // Fallback to a fresh capture centered on the chosen subject.
-            recommend(picked.seed, null, "正在切换至 ${picked.id}·${picked.label}…")
-        }
+        val obs = source.observation ?: return
+        val selection = CandidateSelection(picked, obs, CandidateSelection.memberIds(picked, source), source.geometry)
+        recommend(null, null, "正在重新确认 ${picked.id}·${picked.displayLabel}…", selection)
     }
 
     fun applySuggestedZoom() {
-        val targetZoom = run?.target?.suggestedZoom ?: return
+        val guide = run?.target ?: return
+        val pose = poses?.latestAt(SystemClock.elapsedRealtimeNanos()) ?: return
+        val lens = liveLens(guide.observation.lens) ?: return
+        val targetZoom = guide.liveSuggestedZoom(pose, lens, zoom.ratio, latestShift) ?: return
         if (targetZoom in zoom.min..zoom.max) setZoom(targetZoom)
     }
 
     fun selectCloseupProposal(proposalId: String) {
         val proposal = latestCloseups.firstOrNull { it.id == proposalId } ?: return
         val sourceFrame = latestCloseupFrame ?: latest ?: return
-        val target = RememberedComposition.closeup(sourceFrame, proposal.aimUv, proposal.targetZoom) ?: return
+        val source = sourceFrame.observation ?: return
+        val guide = run?.target ?: return
+        if (SystemClock.elapsedRealtimeNanos() - sourceFrame.capturedNs !in 0..RotationGuidance.FRESH_NS) return
+        val face = guide.meteringFaces(source,sourceFrame.trackedFaces).singleOrNull() ?: return
+        val locked = sourceFrame.trackedFaces.singleOrNull { it.box == face &&
+            (guide.backgroundSource.subject?.id?.takeIf { id -> id >= 0 }?.let { id -> id == it.id } ?: true) } ?: return
+        val target = RememberedComposition.closeup(sourceFrame, proposal.aimUv, proposal.targetZoom, zoom.ratio, locked) ?: return
         cancelRecommendation()
         selection = null
         latestShift = null
         latestStepProgress = null
         trackerLostSinceNs = null
         subjectLostNotified = false
-        observer?.apply { watchPerson = false; tracker = null; stepTracker = null }
+        observer?.replaceSubject(target = target)
         val targetZoom = proposal.targetZoom.coerceIn(zoom.min, zoom.max)
         onRecommendationStatus(null)
         startGuide(target, "${proposal.kind.label} · 对准框中心")
@@ -1571,7 +2011,7 @@ internal class CameraSession(
 
     fun recommend() = recommend(null, null, null)
 
-    private fun recommend(tapUv: Uv?, tapPreview: Point?, statusOverride: String? = null) {
+    private fun recommend(tapUv: Uv?, tapPreview: Point?, statusOverride: String? = null, picked: CandidateSelection? = null) {
         if (proactivityMode == ProactivityMode.QUIET) return
         if (binding == null || zoom.changing) return
         val now = SystemClock.elapsedRealtimeNanos()
@@ -1579,20 +2019,27 @@ internal class CameraSession(
             proactiveTrigger.onManualOrCaptured(now, poses?.latestAt(now) ?: latest?.observation?.pose)
         }
         cancelRecommendation()
-        run = null
-        selection = null
-        latestShift = null
-        latestStepProgress = null
-        stepSatisfiedSinceNs = null
-        trackerLostSinceNs = null
-        subjectLostNotified = false
-        lastReadyState = false
-        pendingTapPreview = tapPreview
-        observer?.apply { watchPerson = false; tracker = null; stepTracker = null }
-        render()
-        val token = requests.begin(now, tapUv)
+        if (picked == null) {
+            run = null
+            selection = null
+            latestShift = null
+            latestStepProgress = null
+            stepSatisfiedSinceNs = null
+            trackerLostSinceNs = null
+            subjectLostNotified = false
+            lastReadyState = false
+            clearSubjectMetering()
+            pendingTapPreview = tapPreview
+            observer?.apply { watchPerson = false; replaceSubject() }
+            render()
+            lastCandidates = emptyList()
+            lastCandidateFrame = null
+            activeCandidateId = null
+        }
+        DebugSampleStore.beginScene()
+        val token = requests.begin(now, tapUv, selection = picked)
         observer?.pendingFrame?.await(token)
-        onRecommendationStatus(statusOverride ?: if (tapUv != null) "已锁定点选区域，正在构图…" else "正在取景…")
+        onRecommendationStatus(statusOverride ?: if (tapUv != null) "正在确认点选主体…" else "正在取景…")
         handler.postDelayed(timeout, (token.deadlineNs - now) / 1_000_000L)
     }
 
@@ -1609,16 +2056,26 @@ internal class CameraSession(
         val obs = source.observation ?: return false
         val pixels = source.pixels ?: return false
         val zoomStops = if (lensFacing == CameraSelector.LENS_FACING_FRONT) emptyList() else zoom.keyRatios
-        val advice = OnDeviceCompositionAdvisor.advise(
+        var advice = OnDeviceCompositionAdvisor.advise(
             frame = source,
             candidates = candidates,
             preset = presetSelection.preset,
             currentZoom = capturedZoom,
             zoomStops = zoomStops,
-            tapUv = tapUv,
+            tapUv = tapUv, preferredThird = presetSelection.thirdChoice, sideMemory = thirdSideMemory,
         ) ?: return false
-        activeCandidateId = advice.candidateId ?: candidates.firstOrNull { it.userPicked }?.id ?: candidates.firstOrNull()?.id
-        val instantOutline = SubjectOutline.instantBox(obs, advice.subject, pixels)
+        val candidateId = advice.candidateId ?: candidates.firstOrNull { it.userPicked }?.id ?: candidates.firstOrNull()?.id
+        val measured = source.probedOutline?.takeIf { it.usedSeed == advice.subject.seed && it.outline?.bounds == advice.subject.bounds }
+        var instantOutline = measured?.outline ?: SubjectOutline.instantBox(obs, advice.subject, pixels)
+        val closeup = advice.closeupFallback(source, missingOutline = instantOutline == null)
+        if (closeup != null) {
+            val faceOutline = SubjectOutline.instantBox(obs, closeup.subject, pixels)
+            if (faceOutline != null) {
+                advice = closeup
+                instantOutline = faceOutline
+            }
+        }
+        if (instantOutline == null) return false
         val baseTarget = when (val decision = RememberedComposition.recommended(source, advice, instantOutline, capturedZoom)) {
             is PlanResult.Accepted -> decision.value
             is PlanResult.Rejected -> return false
@@ -1629,13 +2086,20 @@ internal class CameraSession(
         } else {
             baseTarget.withPreset(presetSelection, obs.pose, obs.lens, null)
         }
-        observer?.tracker = instantOutline?.let { SubjectTracker.from(it, pixels) }
+        val rawCategoryLabel = candidates.firstOrNull { it.id == candidateId }?.label
+        val tracker = SubjectTracker.forGuidance(instantOutline, pixels, advice.subject.person, rawCategoryLabel)
+        activeCandidateId = candidateId
+        lastCandidates = candidates
+        lastCandidateFrame = source
         latestShift = null
-        trackerLostSinceNs = null
+        trackerLostSinceNs = if (tracker?.needsDetection == true) SystemClock.elapsedRealtimeNanos() else null
         subjectLostNotified = false
+        observer?.replaceSubject(tracker, target = effectiveTarget)
+        latestStepProgress = null
+        stepSatisfiedSinceNs = null
         val subjectName = advice.subject.name
         selection = Selection(subjectName, source.geometry, obs, instantOutline)
-        val caption = if (effectiveTarget === baseTarget) {
+        val caption = if (effectiveTarget.choice == advice.choice) {
             advice.caption
         } else {
             effectiveTarget.choice?.let { "$subjectName·${it.label}" } ?: advice.caption
@@ -1647,28 +2111,52 @@ internal class CameraSession(
     private fun sendRecommendation(token: RequestToken, sample: RecommendationFrame) {
         val source = sample.scene
         val now = SystemClock.elapsedRealtimeNanos()
-        if (requests.active != token || now >= token.deadlineNs) {
+        if (!requests.acceptsSnapshot(token, source.capturedNs, now)) {
             sample.close()
             return
         }
-        if (now - source.capturedNs !in 0..RotationGuidance.FRESH_NS) {
+        if ((token.selection != null || token.tapUv != null) && sample.candidates.none { it.userPicked && !it.syntheticTap }) {
             sample.close()
-            observer?.pendingFrame?.await(token)
+            cancelRecommendation()
+            onRecommendationStatus("未能在当前画面确认所选主体，请重新点选")
+            render()
             return
         }
-        lastCandidateFrame = source
-        lastCandidates = sample.candidates
         val capturedZoom = appliedZoom
         val hasBaseline = try {
-            applyOfflineBaseline(source, sample.candidates, sample.tapUv, capturedZoom)
+            val install = { applyOfflineBaseline(source, sample.candidates, sample.tapUv, capturedZoom) }
+            token.selection?.confirm(source, sample.candidates, now, install) ?: install()
         } catch (t: Throwable) {
             Log.w("LumiCamera", "Offline baseline failed; continuing safely", t)
             false
         }
+        if (!hasBaseline && token.selection != null) {
+            sample.close()
+            cancelRecommendation()
+            onRecommendationStatus("未能确认所选主体的构图，请重新点选")
+            return
+        }
+        if (!hasBaseline) {
+            lastCandidateFrame = source
+            lastCandidates = sample.candidates
+        }
         LumiTelemetry.recordAiTriggered(hasBaseline)
+        val firstAdviceMs = if (hasBaseline) {
+            ((SystemClock.elapsedRealtimeNanos() - token.startedNs) / 1_000_000L).also {
+                LumiTelemetry.recordFirstAdviceLatency(it)
+            }
+        } else null
         val cloudConfigured = token.config.validationError(BuildConfig.DEBUG) == null
         if (!cloudConfigured) {
-            sample.close()
+            if (BuildConfig.DEBUG) {
+                DebugSampleStore.saveAutoSample(
+                    context = context,
+                    encode = { sample.use { it.jpeg() } },
+                    candidates = sample.candidates.map(source.axes::candidate),
+                    selected = sample.candidates.firstOrNull { it.id == activeCandidateId }?.toSelectedSubject()?.map(source.axes),
+                    firstAdviceMs = firstAdviceMs,
+                )
+            } else sample.close()
             requests.finish(token, SystemClock.elapsedRealtimeNanos())
             handler.removeCallbacks(timeout)
             call = null
@@ -1678,9 +2166,8 @@ internal class CameraSession(
             pendingTapPreview = null
             if (hasBaseline) {
                 onRecommendationStatus(null)
-                onMessage("端侧离线构图已就绪（配置云端模型可开启高级导演）")
             } else {
-                onRecommendationStatus("当前画面未识别到明确主体，请调整角度后重试。")
+                onRecommendationStatus("没找到明确主体，长按画面选主角")
             }
             render()
             return
@@ -1698,10 +2185,12 @@ internal class CameraSession(
         val userTapped = sample.tapUv != null
         val isPortraitContext = candidates.any { it.person } || source.faces.isNotEmpty()
         val preferencePrior = aestheticPrefs.read().promptPrior(isPortrait = isPortraitContext)
-        val sessionMemoryHint = sessionMemory.promptSummary(System.currentTimeMillis())
-        val telemetrySummary = currentTelemetry(source).promptSummary(exposureController.capabilities)
+        val sessionMemoryHint = sessionMemory.promptSummary()
+        val telemetry = currentTelemetry(source)
+        val telemetrySummary = telemetry.promptSummary(exposureController.capabilities)
         val requestExposureAdvice = exposureController.exposureMode != ExposureControlMode.AUTO
         val requestFilterAdvice = filterController.shouldRequestAiFilterAdvice
+        pendingFilterRequest = if (requestFilterAdvice) filterController.adviceRequest(telemetry) else null
         val capturedFilterPreset = filterController.manualPresetForPrompt
         val capturedRefRecipe = referenceController.currentRecipe
         val capturedRefJpeg = referenceController.compareJpeg
@@ -1737,18 +2226,18 @@ internal class CameraSession(
                     sentNs = SystemClock.elapsedRealtimeNanos()
                     Result.success(
                         task.send(
-                            jpeg, capturedPreset, candidates, capturedZoomStops, capturedZoom,
+                            jpeg, capturedPreset, candidates.map(source.axes::candidate), capturedZoomStops, capturedZoom,
                             preferencePrior, telemetrySummary, requestExposureAdvice,
                             capturedRefRecipe, capturedRefJpeg,
                             requestFilterAdvice, capturedFilterPreset,
-                            sessionMemoryHint,
-                        )
+                            sessionMemoryHint, FramingGeometry.feasibleChoices(source, candidates),
+                        ).toPreview(source.axes, candidates)
                     )
                 } catch (t: Throwable) {
                     Log.w("LumiCamera", "Cloud composition request failed", t)
                     Result.failure(if (t is Exception) t else RuntimeException(t))
                 }
-                val times = RequestTimes(token.config, token.startedNs, sentNs ?: now, SystemClock.elapsedRealtimeNanos())
+                val times = RequestTimes(token.config, token.startedNs, sentNs ?: now, SystemClock.elapsedRealtimeNanos(), firstAdviceMs, source.axes)
                 main.execute select@{
                     if (requests.active != token) return@select
                     call = null
@@ -1759,14 +2248,15 @@ internal class CameraSession(
                     }
                     val analyzer = observer
                     val reply = result.getOrNull()
-                    val subject = reply?.subject
+                    val subject = reply?.subject?.takeIf { reply.decision is PlanResult.Accepted }
                     if (analyzer == null || subject == null) {
                         finishRecommendation(token, source, result, times, null, sentJpeg, capturedFront, capturedZoom, candidates.size, userTapped)
                     } else {
                         val queued = runCatching {
                             worker.execute {
                                 val attempt = try {
-                                    analyzer.selectDiagnosed(source, subject, allowBoxFallback = reply.candidateId != null)
+                                    val group = (reply.decision as? PlanResult.Accepted)?.value?.candidate?.isGroup == true
+                                    analyzer.selectDiagnosed(source, subject, allowBoxFallback = true, group = group)
                                 } catch (t: Throwable) {
                                     Log.w("LumiCamera", "Subject segmentation unavailable", t)
                                     OutlineAttempt(null, "SEGMENTER_ERROR")
@@ -1813,6 +2303,8 @@ internal class CameraSession(
             recordDecision("REQUEST_FAILED", times, decided)
             saveDiagnostic("REQUEST_FAILED", times, decided, sentJpeg, capturedFront, capturedZoom, source.observation, null, it, attempt, candidateCount, userTapped)
             if (hadOfflineBaseline) {
+                if (BuildConfig.DEBUG) DebugSampleStore.saveAutoSample(context, sentJpeg, lastCandidates.map(source.axes::candidate),
+                    lastCandidates.firstOrNull { it.id == activeCandidateId }?.toSelectedSubject()?.map(source.axes), firstAdviceMs = times.firstAdviceMs)
                 onRecommendationStatus(null)
                 val message = when {
                     it is ModelFailure && it.kind != ConnectionResult.UNREACHABLE -> it.notice
@@ -1839,17 +2331,37 @@ internal class CameraSession(
                 observer?.watchPerson = false
                 view.removeCallbacks(drawDirection)
                 if (attempt?.outline != null) view.postOnAnimation(drawDirection)
-                onRecommendationStatus(problem.notice)
+                onRecommendationStatus(if (problem == PlanProblem.UNCONFIRMED_OUTLINE) "没有确认到主体，请点选想拍的对象" else problem.notice)
             }
             render()
         }
         val outline = attempt?.outline
         val plan = when (val decision = reply.decision) {
-            is PlanResult.Accepted -> decision.value
+            is PlanResult.Accepted -> if (outline != null && source.observation != null) {
+                decision.value.withAnchors(source, outline).withMeasuredBounds(outline.bounds,
+                    autoPortrait = presetSelection.preset == CompositionPreset.AUTO &&
+                        (decision.value.candidate?.isGroup == false || source.faces.size <= 1),
+                    currentZoom = capturedZoom, zoomStops = if (capturedFront) emptyList() else zoom.keyRatios,
+                    source = source.observation, preferredChoice = presetSelection.activeThirdSide)
+            } else decision.value
             is PlanResult.Rejected -> return reject(decision.problem)
         }
-        if (plan.candidateId != null) {
-            activeCandidateId = plan.candidateId
+        if (reply.unconfirmedFallback) return reject(PlanProblem.UNCONFIRMED_OUTLINE)
+        // A late refinement must not restart alignment during the current shot.
+        if (hadOfflineBaseline && run?.shutter?.framingCommitted == true) {
+            val now = SystemClock.elapsedRealtimeNanos()
+            recordDecision("SHOT_COMMITTED", times, now)
+            saveDiagnostic("SHOT_COMMITTED", times, now, sentJpeg, capturedFront, capturedZoom,
+                source.observation, reply, null, attempt, candidateCount, userTapped)
+            onRecommendationStatus(null)
+            render()
+            return
+        }
+        // Phase 3.2 honest low-confidence suppression: don't fabricate a drifting green ring when uncertain.
+        if (plan.confidence < 0.40) {
+            onRecommendationStatus("没看清主体，长按画面选主角")
+            render()
+            return
         }
         val baseTarget = when (val decision = RememberedComposition.recommended(source, plan, outline, capturedZoom)) {
             is PlanResult.Accepted -> decision.value
@@ -1857,44 +2369,20 @@ internal class CameraSession(
         }
         // Apply AI filter suggestion before installing tracker/selection/exposure so any needed
         // PreviewFilterEffect bind runs before we populate the new guidance session.
-        plan.filterSuggestion?.let { aiFilter ->
-            filterController.applyAiSuggestion(aiFilter, currentTelemetry(), previewFilterEffect)
+        val filterRequest = pendingFilterRequest
+        if (plan.filterSuggestion != null && filterRequest != null) {
+            filterController.applyAiSuggestion(plan.filterSuggestion, currentTelemetry(), previewFilterEffect, filterRequest)
             syncFilterPreviewBinding()
         }
-        val subjectTracker = if (outline != null && source.pixels != null) SubjectTracker.from(outline, source.pixels) else null
-        latestShift = null
-        trackerLostSinceNs = null
-        subjectLostNotified = false
-        observer?.tracker = subjectTracker
-        selection = Selection(token.config.safeText(reply.name), source.geometry, source.observation, outline)
+        val rawCategoryLabel = plan.candidateId?.let { cid -> lastCandidates.firstOrNull { it.id == cid }?.label }
+        val subjectTracker = if (outline != null && source.pixels != null) {
+            SubjectTracker.forGuidance(outline, source.pixels, plan.subject.person, rawCategoryLabel)
+        } else null
         val stepDir = plan.stepDirection
-        if (stepDir != null && outline != null && source.pixels != null) {
-            observer?.stepTracker = ParallaxStepTracker.from(stepDir, outline, source.pixels)
-            latestStepProgress = StepProgress(stepDir, 0f, satisfied = false)
-        } else {
-            observer?.stepTracker = null
-            latestStepProgress = null
-        }
-        if (exposureController.onAiExposureReceived(plan.exposureSuggestion, proactivityMode)) {
-            applyExposureToHardware()
-        }
-        publishExposureState()
-        // Automatically lock AF/AE focus and metering onto the chosen subject.
-        val size = binding?.size
-        if (outline != null && size != null) {
-            val b = outline.bounds
-            val ref = source.geometry.referenceSize
-            val centerPreview = FrameMapping(source.geometry, size).referenceToPreview(
-                Point(((b.left + b.right) * 0.5 * ref.width).toFloat(), ((b.top + b.bottom) * 0.5 * ref.height).toFloat())
-            )
-            focusOnPreviewPoint(centerPreview.x, centerPreview.y)
-        }
+        val step = if (stepDir != null && outline != null && source.pixels != null) {
+            ParallaxStepTracker.from(stepDir, outline, source.pixels, source.axes)
+        } else null
         val activePreset = presetSelection.preset
-        if (activePreset == CompositionPreset.RULE_OF_THIRDS &&
-            (plan.choice == CompositionChoice.LEFT_THIRD || plan.choice == CompositionChoice.RIGHT_THIRD)) {
-            presetSelection = presetSelection.copy(thirdChoice = plan.choice)
-            onPreset(presetSelection)
-        }
         val effectiveTarget = if (activePreset == CompositionPreset.AUTO) {
             baseTarget
         } else {
@@ -1914,20 +2402,69 @@ internal class CameraSession(
             }
         }
         val decided = SystemClock.elapsedRealtimeNanos()
+        val cloudLatencyMs = (times.replied - times.sent).coerceAtLeast(0L) / 1_000_000L
+        if (!hadOfflineBaseline) {
+            LumiTelemetry.recordFirstAdviceLatency((decided - token.startedNs).coerceAtLeast(0L) / 1_000_000L)
+        }
         LumiTelemetry.recordCloudOutcome(
             succeeded = true,
-            latencyMs = (times.replied - times.sent).coerceAtLeast(0L) / 1_000_000L,
+            latencyMs = cloudLatencyMs,
         )
+        if (BuildConfig.DEBUG) {
+            DebugSampleStore.saveAutoSample(
+                context = context,
+                jpeg = sentJpeg,
+                candidates = lastCandidates.map(source.axes::candidate),
+                selected = plan.subject.map(source.axes),
+                cloudReply = reply.rawContent,
+                cloudLatencyMs = cloudLatencyMs,
+                firstAdviceMs = times.firstAdviceMs,
+            )
+        }
         recordDecision("ACCEPTED", times, decided)
         saveDiagnostic("ACCEPTED", times, decided, sentJpeg, capturedFront, capturedZoom, source.observation, reply, null, attempt, candidateCount, userTapped)
         if (BuildConfig.DEBUG) Log.i("LumiRecommendation", token.config.safeText("aimPoint=(${plan.aimPoint.x},${plan.aimPoint.y}) " +
             "confidence=${plan.confidence} alreadyGood=${plan.alreadyGood} zoom=${plan.suggestedZoom} candidate=${plan.candidateId} reason=" + plan.reason))
         onRecommendationStatus(null)
         val safeName = token.config.safeText(reply.name)
-        val caption = if (effectiveTarget === baseTarget) token.config.safeText(plan.caption)
+        val caption = if (effectiveTarget.choice == plan.choice) token.config.safeText(plan.caption)
             else effectiveTarget.choice?.let { "$safeName·${it.label}" } ?: token.config.safeText(plan.caption)
-        startGuide(effectiveTarget, caption, safeName, refining = hadOfflineBaseline) {
-            recordDecision("ACCEPTED", times, decided, SystemClock.elapsedRealtimeNanos())
+        val analyzer = observer ?: return
+        val shutter = run?.shutter ?: GuideShutter(++guideSerial)
+        fun install(shift: TrackedShift?) {
+            installRefinement = null
+            if (shutter.framingCommitted) {
+                analyzer.refinement = null
+                recordDecision("SHOT_COMMITTED", times, SystemClock.elapsedRealtimeNanos())
+                return
+            }
+            activeCandidateId = plan.candidateId
+            latestShift = shift
+            trackerLostSinceNs = if (shift == null && subjectTracker?.needsDetection == true) decided else null
+            // The baseline can be lost between accepting the reply and matching its replacement.
+            if (subjectLostNotified) onRecommendationStatus(null)
+            subjectLostNotified = false
+            selection = Selection(safeName, source.geometry, source.observation, outline)
+            analyzer.replaceSubject(subjectTracker, step, effectiveTarget)
+            latestStepProgress = stepDir?.let { StepProgress(it, 0f, satisfied = false) }
+            stepSatisfiedSinceNs = null
+            if (exposureController.onAiExposureReceived(plan.exposureSuggestion, proactivityMode)) applyExposureToHardware()
+            publishExposureState()
+            startGuide(effectiveTarget, caption, safeName, shutter) {
+                recordDecision("ACCEPTED", times, decided, SystemClock.elapsedRealtimeNanos())
+            }
+        }
+        val rebased = if (hadOfflineBaseline && trackerLostSinceNs == null && lastCandidateFrame === source) {
+            reanchorShift(activeCandidateId, plan.candidateId, run?.target?.outline, outline,
+                latest?.observation, latestShift, decided)
+        } else null
+        if (rebased != null || !hadOfflineBaseline) {
+            if (rebased != null) subjectTracker?.seed(rebased)
+            install(rebased)
+        } else {
+            // Continue analyzing and displaying the baseline while the new subject earns its own first match.
+            analyzer.refinement = TrackingSubject(analyzer.subject.generation, subjectTracker, step, effectiveTarget)
+            installRefinement = ::install
         }
     }
 
@@ -1941,6 +2478,7 @@ internal class CameraSession(
             outcome = outcome,
             frontCamera = front,
             zoomRatio = zoomRatio,
+            axes = times.axes,
             prepareMs = (times.sent - times.tap) / 1_000_000,
             modelMs = (times.replied - times.sent) / 1_000_000,
             verifyMs = (decided - times.replied) / 1_000_000,
@@ -1954,7 +2492,7 @@ internal class CameraSession(
         network.execute { CompositionDiagnostic.save(context, input) }
     }
 
-    private data class RequestTimes(val config: ModelConfig, val tap: Long, val sent: Long, val replied: Long)
+    private data class RequestTimes(val config: ModelConfig, val tap: Long, val sent: Long, val replied: Long, val firstAdviceMs: Long?, val axes: com.lumi.camera.vision.CaptureAxes)
 
     private fun recordDecision(outcome: String, times: RequestTimes, decided: Long, firstRing: Long? = null) {
         if (!BuildConfig.DEBUG) return
@@ -1983,10 +2521,14 @@ internal class CameraSession(
     }
 
     private fun cancelRecommendation() {
+        installRefinement = null
+        observer?.refinement = null
+        pendingFilterRequest = null
+        invalidateFilterScene()
         requests.cancel()
         observer?.pendingFrame?.await(null)
         handler.removeCallbacks(timeout)
-        call?.cancel(network)
+        call?.cancel()
         call = null
         requestGeometry = null
         pendingCandidates = emptyList()
@@ -2035,68 +2577,143 @@ internal class CameraSession(
             logZoomFrame = true
             zoom = zoom.copy(ratio = appliedZoom, changing = false)
             onZoom(zoom)
+            // If user zoomed drastically (>2x or <0.5x) away from a large anchored box (e.g. 6.2x -> 2x),
+            // clear stale guidance instead of shrinking an old full-screen box into a narrow strip.
+            val activeRun = run
+            val anchorOutline = activeRun?.target?.outline
+            if (activeRun != null && anchorOutline != null) {
+                val anchorFx = anchorOutline.sourceObservation.lens.fx.coerceAtLeast(1e-3)
+                val currentFx = liveLens(anchorOutline.sourceObservation.lens)?.fx ?: anchorFx
+                val ratioShift = (currentFx / anchorFx).toFloat()
+                val ob = anchorOutline.bounds
+                val anchorArea = (ob.right - ob.left) * (ob.bottom - ob.top)
+                if (anchorArea > 0.55 && (ratioShift > 2.0f || ratioShift < 0.5f)) {
+                    run = null
+                    invalidateFilterScene()
+                    selection = null
+                    latestShift = null
+                    trackerLostSinceNs = null
+                    subjectLostNotified = false
+                    observer?.apply { watchPerson = false; replaceSubject() }
+                    onRecommendationStatus(null)
+                    onMessage("焦段变化较大，请重新点击 AI 构图")
+                }
+            }
             render()
         }, main)
     }
 
-    fun automaticShot(portraitGuideId: Long?, feedback: () -> Unit, submitted: () -> Unit): (() -> Unit)? {
-        val guide = run ?: return null
-        if (portraitGuideId != (if (guide.portrait != null) guideSerial else null)) return null
-        fun ready() = !disposed && guide === run && lastReadyState &&
-            (guide.portrait == null || (trackerLostSinceNs == null && guide.portrait.ready(SystemClock.elapsedRealtimeNanos())))
-        if (!ready()) return null
-        return {
-            render()
-            if (ready()) save(feedback, submitted)
-        }
+    fun confirmBackground(guideId: Long) {
+        val active = run?.takeIf { it.shutter.id == guideId } ?: return
+        active.backgroundConfirmed = true
+        render()
     }
 
-    fun save() = save(null)
+    fun setAutoCountdown(guideId: Long, countingDown: Boolean) {
+        run?.shutter?.takeIf { it.id == guideId }?.countingDown = countingDown
+    }
 
-    private fun save(autoFeedback: (() -> Unit)?, submitted: (() -> Unit)? = null) {
-        if (zoom.changing) return
-        val photo = capture ?: return
+    fun autoShutterAction(guideId: Long): PermittedShot? {
+        render()
+        val currentGuide = run?.takeIf { it.shutter.id == guideId } ?: return null
+        fun ready() = lastReadyState && (currentGuide.portrait == null ||
+            (trackerLostSinceNs == null && currentGuide.portrait.ready(SystemClock.elapsedRealtimeNanos())))
+        return currentGuide.shutter.reserve(ready(), stillReady = {
+            render()
+            run === currentGuide && ready()
+        }, start = { result ->
+            save(automatic = true) { started ->
+                result(started)
+                render()
+            }
+        })
+    }
+
+    fun save(onAdmission: (Boolean) -> Unit) = save(automatic = false, onAdmission)
+
+    private fun save(automatic: Boolean, onAdmission: (Boolean) -> Unit) {
+        val admission = CaptureAdmission(onAdmission)
+        val submitted = try {
+            submitCapture(automatic) { started -> main.execute { admission.finish(started) } }
+        } catch (error: RuntimeException) {
+            Log.w("LumiCamera", "Unable to start capture", error)
+            onMessage("快门未能启动，请重试。")
+            false
+        }
+        if (!submitted) admission.finish(false)
+    }
+
+    private fun submitCapture(automatic: Boolean, report: (Boolean) -> Unit): Boolean {
+        if (zoom.changing) return false
+        val photo = capture ?: return false
         val now = SystemClock.elapsedRealtimeNanos()
         val capturePose = poses?.latestAt(now) ?: latest?.observation?.pose
         val captureLens = liveLens(run?.target?.observation?.lens ?: latest?.observation?.lens)
-        val captureBounds = (if (run != null && capturePose != null && captureLens != null) {
-            run?.target?.liveSubjectBounds(capturePose, captureLens, latestShift)
-        } else null)
-            ?: selection?.outline?.bounds
-            ?: latest?.box
-        val captureRoll = capturePose?.horizonRollDeg()
+        val captureRotation = deviceSurfaceRotation
+        val captureRoll = poses?.effectiveRollDeg(capturePose, captureRotation)
         val captureReady = lastReadyState
         val captureReason = run?.reason ?: selection?.name
-        val captureCue = run?.target?.directorCue
         val captureChoice = run?.target?.choice
+        val capturePreset = presetSelection.preset
+        val captureKind = run?.target?.let { target ->
+            when {
+                target.outline?.person == true -> PhotoSceneKind.PORTRAIT
+                target.framing.anchors?.scale == ShotScale.SCENERY -> PhotoSceneKind.LANDSCAPE
+                target.outline != null -> PhotoSceneKind.STILL_LIFE
+                else -> null
+            }
+        }
         val captureSubjectName = run?.subjectName ?: selection?.name
         val captureZoom = zoom.ratio
         val captureLuma = latest?.meanLuma
-        val captureClutter = latest?.backgroundClutter
-        val captureFaceBox = latest?.faces?.maxByOrNull { (it.right - it.left) * (it.bottom - it.top) }
+        val meteringTap = observer?.tapMetering?.get()
+        val measuredFrame = latest?.takeIf { now - it.capturedNs in 0..RotationGuidance.FRESH_NS &&
+            it.subjectGeneration == observer?.subject?.generation && (meteringTap == null || meteringTap.started == it.meteringTapNs) }
+        val captureCue = measuredFrame?.lumaStats?.headLine?.takeIf { run != null }
+            ?.let { DirectorCue(DirectorCategory.FRAMING, it.tip) }
+            ?: run?.target?.directorCue?.takeUnless { it == DirectorCue.HEAD_HORIZON }
+        val captureClutter = measuredFrame?.backgroundClutter
+        val captureFaceBox = measuredFrame?.meteredFaces?.let { it.singleOrNull() ?: SubjectCandidates.unionOf(it) }
+        val lockedTarget = run?.target
+        val allowReviewDetection = lockedTarget == null && meteringTap == null
+        val needsFace = lockedTarget?.backgroundSource?.subject?.let {
+            lockedTarget.outline?.person != false && it.id != RememberedComposition.BODY_OUTLINE_ID
+        } == true
+        val captureBounds = when {
+            needsFace && captureFaceBox == null -> null
+            lockedTarget != null && capturePose != null && captureLens != null ->
+                lockedTarget.liveSubjectBounds(capturePose, captureLens, latestShift) ?: captureFaceBox
+            else -> captureFaceBox ?: selection?.outline?.bounds
+        }
         val captureLightTag = latest?.lumaStats?.lightGuidance?.position?.name
-        val captureSubjectVsBgDiff = latest?.lumaStats?.subjectVsBgDiff
+        val captureSubjectVsBgDiff = measuredFrame?.lumaStats?.subjectVsBgDiff
         val captureHighlightClip = latest?.lumaStats?.highlightClipPct
         val captureShadowClip = latest?.lumaStats?.shadowClipPct
         val captureIsPortrait = captureFaceBox != null || run?.target?.outline?.person == true
         val captureFilterId = filterController.state.resolvedPreset.id
         val capturePoseCue = run?.target?.referenceGuidance?.poseCue
         val captureUnresolvedStep = run?.target?.stepDirection != null && latestStepProgress?.satisfied != true
-        val activeGrade = filterController.activeGrade
+        val previewUnavailable = previewFilterEffect == null && !filterController.activeGrade.isIdentity
+        val presented = previewFilterEffect?.shutterFrame() ?: PresentedFilterFrame()
+        val activeGrade = presented.grade
         val activeAspect = aspectRatio
         val frontMirror = lensFacing == CameraSelector.LENS_FACING_FRONT
-        val captureRotation = deviceSurfaceRotation
+        photo.targetRotation = captureRotation
+        photo.flashMode = if (hasFlashUnit) confirmedFlash.toImageCaptureFlashMode() else ImageCapture.FLASH_MODE_OFF
+
+        val viewSize = binding?.size ?: return false
+        val captureInfo = photo.resolutionInfo
+        val relativeRotation = (captureRotation - (binding?.rotation ?: 0) + 4) % 4
         val captureGuide = run
-        val portrait = captureGuide?.portrait?.takeIf { autoFeedback != null }?.let {
-            val relativeRotation = (captureRotation - (binding?.rotation ?: 0) + 4) % 4
+        val portrait = captureGuide?.portrait?.takeIf { automatic }?.let {
             val group = captureGuide.target.backgroundSource.subject?.id == RememberedComposition.GROUP_FACE_ID
-            it.reference(now, latest?.pixels, relativeRotation, group) ?: return
+            it.reference(now, latest?.pixels, relativeRotation, group) ?: return false
         }
-        val autoCheck = if (autoFeedback != null) {
+        val autoCheck = if (automatic) {
             val objectReference = if (portrait == null && captureGuide?.target?.outline?.person == false &&
                 captureBounds != null) {
                 latest?.takeIf { now - it.capturedNs in 0..RotationGuidance.FRESH_NS }?.pixels?.let {
-                    PortraitReference.sample(captureBounds, it, (captureRotation - (binding?.rotation ?: 0) + 4) % 4)
+                    PortraitReference.sample(captureBounds, it, relativeRotation)
                 }
             } else null
             AutoCaptureCheck(portrait, objectReference)
@@ -2109,30 +2726,36 @@ internal class CameraSession(
             captureGuide.explainedRejection = true
             onMessage("画面变化较大，这次自动拍摄未保存")
         }
-        photo.targetRotation = captureRotation
-        photo.flashMode = if (hasFlashUnit) flashOption.toImageCaptureFlashMode() else ImageCapture.FLASH_MODE_OFF
-
+        val shotViewport = if (captureInfo != null) {
+            val rect = captureInfo.cropRect
+            ShotViewport.fromOutput(relativeRotation, rect.width(), rect.height(), captureInfo.rotationDegrees, activeAspect)
+        } else ShotViewport.fromOutput(relativeRotation, viewSize.width, viewSize.height, relativeRotation * 90, activeAspect)
+        val captureWallTimeMs = System.currentTimeMillis()
         val shutterStartedMs = SystemClock.elapsedRealtime()
-        fun finishSaved(uri: Uri?, filterSaveMs: Long? = null) {
-            if (disposed) return
-            autoFeedback?.invoke()
+        val shot = shotOrder.shutter()
+        fun finishSaved(uri: Uri?, filterSaveMs: Long? = null, filterApplied: Boolean = false) {
+            if (uri != null) app.galleryChange.value = uri
             val shutterElapsedMs = (SystemClock.elapsedRealtime() - shutterStartedMs).coerceAtLeast(0L)
             LumiTelemetry.recordCapture(
                 wasReady = captureReady,
                 shutterLatencyMs = shutterElapsedMs,
                 filterSaveMs = filterSaveMs,
             )
-            proactiveTrigger.onManualOrCaptured(SystemClock.elapsedRealtimeNanos(), capturePose)
             aestheticPrefs.recordComposition(
                 choice = captureChoice,
                 zoomRatio = captureZoom,
                 isPortrait = captureIsPortrait,
-                filterId = captureFilterId,
+                filterId = if (filterApplied) activeGrade.lutPresetId ?: captureFilterId else FilterPreset.ORIGINAL.id,
                 photoKey = uri?.toString(),
             )
+            if (disposed) return
+            if (previewUnavailable) onMessage("此设备当前无法预览滤镜，已按取景保存原色照片。")
             if (uri != null) {
+                if (!shotOrder.accept(shot)) return
+                proactiveTrigger.onManualOrCaptured(SystemClock.elapsedRealtimeNanos(), capturePose)
                 val review = PostShotRecrop.buildReview(
                     photoUri = uri,
+                    capturedAtMs = captureWallTimeMs,
                     subjectBounds = captureBounds,
                     rollDeg = captureRoll,
                     wasReady = captureReady,
@@ -2143,15 +2766,15 @@ internal class CameraSession(
                     backgroundClutter = captureClutter,
                     unresolvedStep = captureUnresolvedStep,
                     faceBox = captureFaceBox,
-                    surfaceRotation = captureRotation,
-                    aspectRatio = activeAspect,
+                    output = shotViewport, selectedKind = captureKind, choice = captureChoice, preset = capturePreset,
+                    allowReviewDetection = allowReviewDetection,
                     subjectVsBgDiff = captureSubjectVsBgDiff,
                     highlightClipPct = captureHighlightClip,
                     shadowClipPct = captureShadowClip,
                 )
                 sessionMemory.record(
                     SessionShotRecord(
-                        capturedAtMs = System.currentTimeMillis(),
+                        capturedAtMs = shutterStartedMs,
                         subjectName = captureSubjectName,
                         choice = captureChoice,
                         zoomRatio = captureZoom,
@@ -2169,33 +2792,47 @@ internal class CameraSession(
         }
 
         if (!activeGrade.isIdentity || activeAspect == CaptureAspectRatio.RATIO_1_1) {
-            if (inFlightFilteredCaptures + capturePipeline.pendingCount >= 4) {
+            val slot = app.capturePipeline.reserve()
+            if (slot == null) {
                 onMessage("正在处理前几张照片，请稍候…")
-                return
+                return false
             }
-            inFlightFilteredCaptures++
-            submitted?.invoke()
-            photo.takePicture(main, object : ImageCapture.OnImageCapturedCallback() {
+            val callback = object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureStarted() {
+                    if (autoCheck == null) report(true)
+                }
                 override fun onCaptureSuccess(image: ImageProxy) {
-                    inFlightFilteredCaptures = (inFlightFilteredCaptures - 1).coerceAtLeast(0)
-                    val rotationDeg = image.imageInfo.rotationDegrees
+                    if (autoCheck == null) report(true)
+                    val geometry: FrameGeometry
                     val bytes = try {
+                        val rect = image.cropRect
+                        geometry = FrameGeometry(
+                            Extent(image.width, image.height), Crop(rect.left, rect.top, rect.right, rect.bottom),
+                            image.imageInfo.rotationDegrees, frontMirror,
+                        )
                         val buffer = image.planes[0].buffer
                         ByteArray(buffer.remaining()).also { buffer.get(it) }
+                    } catch (error: Throwable) {
+                        slot.cancel()
+                        report(false)
+                        Log.w("LumiCamera", "Unable to copy captured JPEG", error)
+                        main.execute { if (!disposed) onMessage("未能读取拍摄数据，请重试。") }
+                        return
                     } finally {
                         image.close()
                     }
                     var rejected = false
-                    val accepted = capturePipeline.submit(
+                    val accepted = slot.save(
                         work = {
                             val filterStartMs = SystemClock.elapsedRealtime()
                             val saved = PhotoFilterRenderer.saveFilteredJpeg(
-                                context = context,
+                                context = app,
                                 jpegBytes = bytes,
                                 grade = activeGrade,
-                                mirrorHorizontal = frontMirror,
-                                fallbackRotationDegrees = rotationDeg,
+                                frame = geometry,
                                 aspectRatio = activeAspect,
+                                capturedAtMs = captureWallTimeMs,
+                                grainSeed = presented.grainSeed,
                                 acceptFrame = autoCheck?.let { check ->
                                     { bitmap -> check.accepts(bitmap).also { rejected = !it } }
                                 },
@@ -2203,10 +2840,16 @@ internal class CameraSession(
                             saved to (SystemClock.elapsedRealtime() - filterStartMs).coerceAtLeast(0L)
                         },
                         onComplete = { outcome ->
-                            val savedUri = outcome?.first
+                            val saved = outcome?.first
                             val filterMs = outcome?.second
-                            if (savedUri != null) {
-                                finishSaved(savedUri, filterSaveMs = filterMs)
+                            if (autoCheck != null) report(saved != null)
+                            if (saved != null) {
+                                if (!disposed && !activeGrade.isIdentity && !saved.filterApplied) {
+                                    onMessage("滤镜渲染失败，已保存原色照片（${saved.width}×${saved.height}）。")
+                                } else if (!disposed && saved.sampled) {
+                                    onMessage("照片已保存（${saved.width}×${saved.height}）")
+                                }
+                                finishSaved(saved.uri, filterMs, saved.filterApplied)
                             } else if (rejected) {
                                 explainRejection()
                             } else if (!disposed) {
@@ -2214,22 +2857,33 @@ internal class CameraSession(
                             }
                         },
                     )
-                    if (!accepted && !disposed) {
-                        onMessage("正在处理前几张照片，请稍候…")
+                    if (!accepted) {
+                        report(false)
+                        main.execute { if (!disposed) onMessage("照片保存失败。") }
                     }
                 }
 
                 override fun onError(exception: ImageCaptureException) {
-                    inFlightFilteredCaptures = (inFlightFilteredCaptures - 1).coerceAtLeast(0)
+                    report(false)
+                    slot.cancel()
                     Log.w("LumiCamera", "Filtered capture failed", exception)
-                    if (!disposed) onMessage("保存失败，请检查相册权限和存储空间。")
+                    main.execute { if (!disposed) onMessage("保存失败，请检查相册权限和存储空间。") }
                 }
-            })
-            return
+            }
+            try {
+                photo.takePicture(app.jpegCopyExecutor, callback)
+            } catch (error: RuntimeException) {
+                slot.cancel()
+                Log.w("LumiCamera", "Unable to start filtered capture", error)
+                onMessage("快门未能启动，请重试。")
+                return false
+            }
+            return true
         }
 
-        val displayName = "Lumi_${System.currentTimeMillis()}.jpg"
+        val displayName = "Lumi_${captureWallTimeMs}.jpg"
         val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DATE_TAKEN, captureWallTimeMs)
             put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             if (Build.VERSION.SDK_INT >= 29) {
@@ -2245,10 +2899,10 @@ internal class CameraSession(
         val metadata = ImageCapture.Metadata().apply {
             isReversedHorizontal = frontMirror
         }
-        submitted?.invoke()
         if (autoCheck != null) {
-            autoCheck.captureJpeg(context.applicationContext, photo, metadata, values, main, capturePipeline) { outcome ->
+            autoCheck.captureJpeg(app, photo, metadata, values, main, app.capturePipeline) { outcome ->
                 val uri = outcome.getOrNull()
+                report(uri != null)
                 if (uri != null) finishSaved(uri)
                 else if (outcome.isSuccess) explainRejection()
                 outcome.exceptionOrNull()?.let {
@@ -2256,36 +2910,49 @@ internal class CameraSession(
                     if (!disposed) onMessage("保存失败，请检查相册权限和存储空间。")
                 }
             }
-            return
+            return true
         }
         val output = ImageCapture.OutputFileOptions.Builder(context.contentResolver,
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             .setMetadata(metadata)
             .build()
         photo.takePicture(output, main, object : ImageCapture.OnImageSavedCallback {
+            override fun onCaptureStarted() = report(true)
             override fun onImageSaved(result: ImageCapture.OutputFileResults) {
+                report(true)
                 finishSaved(result.savedUri)
             }
             override fun onError(exception: ImageCaptureException) {
+                report(false)
                 Log.w("LumiCamera", "Save failed", exception)
                 if (!disposed) onMessage("保存失败，请检查相册权限和存储空间。")
             }
         })
+        return true
     }
 
-    private fun releaseBinding() {
+    private fun releaseBinding(preserveExposure: Boolean = false) {
+        lastFaceSample = null
+        faceContrast.clear()
+        lastPortraitEvidenceNs = -1L
+        lastMeterRegions = emptyList()
+        poseFaceId = null
+        poseSelection = PoseSelection(poseSelection.generation + 1)
+        observer?.poseRequests?.close()
         zoomObserver?.let { camera?.cameraInfo?.zoomState?.removeObserver(it) }
         zoomObserver = null
-        if (torchEnabled) {
-            runCatching { camera?.cameraControl?.enableTorch(false) }
-            torchEnabled = false
-        }
+        torchObserver?.let { camera?.cameraInfo?.torchState?.removeObserver(it) }
+        torchObserver = null
+        // Unbinding all use cases releases the torch. Discard callbacks from this binding.
+        torchRequests.invalidate()
+        torchPending = false
+        confirmedFlash = FlashOption.OFF
         zoomGeneration++
         zoomSinceNs = 0L
         logZoomFrame = true
         camera = null
         hasFlashUnit = false
-        exposureController.clearTransientAiState()
+        exposureController.releaseHardware(preserveExposure)
         zoom = ViewfinderZoom()
         onZoom(zoom)
         view.removeCallbacks(drawDirection)
@@ -2318,7 +2985,7 @@ internal class CameraSession(
         receivedFrameSinceBind = false
         uses.filterIsInstance<ImageAnalysis>().forEach { it.clearAnalyzer() }
         if (uses.isNotEmpty()) provider?.unbind(*uses)
-        readings.reset()
+        readings = FocalReadings()
         previewFilterEffect?.release()
         previewFilterEffect = null
         observer?.let { activeObserver ->
@@ -2330,7 +2997,7 @@ internal class CameraSession(
         binding = null
         capture = null
         onBound(false)
-        onFrame(Viewfinder())
+        publishViewfinder(Viewfinder())
     }
 
     fun dispose() {
@@ -2340,13 +3007,12 @@ internal class CameraSession(
         view.removeOnLayoutChangeListener(layout)
         displays.unregisterDisplayListener(this)
         releaseBinding()
-        capturePipeline.close()
+        app.saveQueueState.removeObserver(queueObserver)
         worker.shutdown()
         network.shutdown()
     }
 
     companion object {
-        private const val SUBJECT_LOST_NS = 450_000_000L
         private const val ZOOM_SETTLE_NS = 260_000_000L
         private const val STEP_SATISFIED_DISPLAY_NS = 1_200_000_000L
         private const val PREVIEW_WATCHDOG_MS = 2_500L

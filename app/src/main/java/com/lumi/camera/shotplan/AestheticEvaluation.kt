@@ -19,6 +19,7 @@ internal enum class PhotoSceneKind(val label: String) {
 internal data class ScoreDeduction(
     val label: String,
     val penalty: Int,
+    val tip: String? = null,
 ) {
     val displayText: String get() = "$label(-$penalty)"
 }
@@ -90,10 +91,11 @@ internal object PhotoQualityEvaluator {
     fun inferSceneKind(
         hasFace: Boolean,
         subjectBounds: FaceBox?,
-        zoomRatio: Float,
+        selectedKind: PhotoSceneKind? = null,
     ): PhotoSceneKind = when {
+        selectedKind != null -> selectedKind
         hasFace -> PhotoSceneKind.PORTRAIT
-        subjectBounds == null || zoomRatio <= 1.15f -> PhotoSceneKind.LANDSCAPE
+        subjectBounds == null -> PhotoSceneKind.LANDSCAPE
         else -> PhotoSceneKind.STILL_LIFE
     }
 
@@ -111,14 +113,17 @@ internal object PhotoQualityEvaluator {
         highlightClipPct: Int? = null,
         shadowClipPct: Int? = null,
         isStaticEstimate: Boolean = false,
+        selectedKind: PhotoSceneKind? = null,
+        choice: CompositionChoice? = null,
+        preset: CompositionPreset = CompositionPreset.AUTO,
     ): PhotoQualityScore {
-        val sceneKind = inferSceneKind(hasFace, subjectBounds, zoomRatio)
+        val sceneKind = inferSceneKind(hasFace, subjectBounds, selectedKind)
+        val scenic = choice == CompositionChoice.SCENIC_PORTRAIT || preset == CompositionPreset.SCENIC_SPACE
         val deductions = mutableListOf<ScoreDeduction>()
-        val tips = mutableListOf<String>()
 
-        val subjectScore = scoreSubject(subjectBounds, wasReady, sceneKind, deductions, tips)
-        val balanceScore = scoreBalance(subjectBounds, rollDeg, wasReady, deductions, tips)
-        val bgScore = scoreBackground(backgroundClutter, unresolvedStep, directorCue, sceneKind, deductions, tips)
+        val subjectScore = scoreSubject(subjectBounds, wasReady, sceneKind, scenic, deductions)
+        val balanceScore = scoreBalance(subjectBounds, rollDeg, wasReady, deductions)
+        val bgScore = scoreBackground(backgroundClutter, unresolvedStep, directorCue, sceneKind, deductions)
         val naturalScore = scoreNaturalness(
             box = subjectBounds,
             meanLuma = meanLuma,
@@ -128,11 +133,10 @@ internal object PhotoQualityEvaluator {
             highlightClipPct = highlightClipPct,
             shadowClipPct = shadowClipPct,
             deductions = deductions,
-            tips = tips,
         )
 
         val sortedDeductions = deductions.sortedByDescending { it.penalty }.take(3)
-        val nextShotTip = tips.firstOrNull()
+        val nextShotTip = deductions.sortedByDescending { it.penalty }.firstNotNullOfOrNull { it.tip }
             ?: if (sortedDeductions.isEmpty()) "这张成片完成度很高，可直接保留或微调画幅" else null
 
         return PhotoQualityScore(
@@ -210,7 +214,11 @@ internal object PhotoQualityEvaluator {
             val y = row / 12.0
             for (col in 1 until 11) {
                 val x = col / 12.0
-                if (x in box.left..box.right && y in box.top..box.bottom) continue
+                // Exclude every gradient endpoint, with one source pixel for quantization.
+                val padX = 1.0 / pixels.width
+                val padY = 1.0 / pixels.height
+                if (x + .04 >= box.left-padX && x <= box.right+padX &&
+                    y + .04 >= box.top-padY && y <= box.bottom+padY) continue
                 val c = pixels.at(x, y) ?: continue
                 val r = pixels.at((x + 0.04).coerceAtMost(0.99), y) ?: continue
                 val d = pixels.at(x, (y + 0.04).coerceAtMost(0.99)) ?: continue
@@ -230,8 +238,8 @@ internal object PhotoQualityEvaluator {
         box: FaceBox?,
         wasReady: Boolean,
         sceneKind: PhotoSceneKind,
+        scenic: Boolean,
         deductions: MutableList<ScoreDeduction>,
-        tips: MutableList<String>,
     ): Int {
         if (box == null) {
             return if (sceneKind == PhotoSceneKind.LANDSCAPE) {
@@ -242,16 +250,15 @@ internal object PhotoQualityEvaluator {
         }
         val area = ((box.right - box.left) * (box.bottom - box.top)).coerceIn(0.0, 1.0)
         var score = when {
+            scenic && area < 0.12 -> 92
             area in 0.12..0.54 -> 92
             area in 0.06..0.70 -> 82
             else -> {
                 val penalty = 16
                 if (area < 0.06) {
-                    deductions += ScoreDeduction("主体偏小", penalty)
-                    tips += "下一张切 2× 或走近两步让主体更突出"
+                    deductions += ScoreDeduction("主体偏小", penalty, "下一张切 2× 或走近两步让主体更突出")
                 } else {
-                    deductions += ScoreDeduction("主体略满", penalty)
-                    tips += "下一张退半步留出边缘呼吸空间"
+                    deductions += ScoreDeduction("主体略满", penalty, "下一张退半步留出边缘呼吸空间")
                 }
                 66
             }
@@ -265,8 +272,7 @@ internal object PhotoQualityEvaluator {
         if (clippedEdges > 0) {
             val pen = clippedEdges * 10
             score -= pen
-            deductions += ScoreDeduction(if (box.top < 0.025) "顶部贴边" else "主体贴边", pen)
-            tips += "下一张把主体往画框内侧收一点，避免切边"
+            deductions += ScoreDeduction(if (box.top < 0.025) "顶部贴边" else "主体贴边", pen, "下一张把主体往画框内侧收一点，避免切边")
         }
         if (wasReady) score += 6
         return score.coerceIn(35, 98)
@@ -277,24 +283,20 @@ internal object PhotoQualityEvaluator {
         rollDeg: Double?,
         wasReady: Boolean,
         deductions: MutableList<ScoreDeduction>,
-        tips: MutableList<String>,
     ): Int {
         val tilt = rollDeg?.let { abs(it) } ?: 1.0
         var score = when {
             tilt <= 2.5 -> 94
             tilt <= 5.0 -> {
-                deductions += ScoreDeduction("画面偏斜 ${String.format(Locale.ROOT, "%.1f°", tilt)}", 10)
-                tips += "可先点下方「自动拉平」，下一张留意中心水平仪变绿"
+                deductions += ScoreDeduction("画面偏斜 ${String.format(Locale.ROOT, "%.1f°", tilt)}", 10, "可先点下方「自动拉平」，下一张留意中心水平仪变绿")
                 80
             }
             tilt <= 9.0 -> {
-                deductions += ScoreDeduction("画面明显倾斜 ${String.format(Locale.ROOT, "%.1f°", tilt)}", 18)
-                tips += "先用一键拉平校正地平线，下一张对准绿色水平仪再拍"
+                deductions += ScoreDeduction("画面明显倾斜 ${String.format(Locale.ROOT, "%.1f°", tilt)}", 18, "先用一键拉平校正地平线，下一张对准绿色水平仪再拍")
                 64
             }
             else -> {
-                deductions += ScoreDeduction("地平线倾斜较大", 26)
-                tips += "下一张先调平水平线再按快门"
+                deductions += ScoreDeduction("地平线倾斜较大", 26, "下一张先调平水平线再按快门")
                 48
             }
         }
@@ -318,7 +320,6 @@ internal object PhotoQualityEvaluator {
         cue: DirectorCue?,
         sceneKind: PhotoSceneKind,
         deductions: MutableList<ScoreDeduction>,
-        tips: MutableList<String>,
     ): Int {
         // Landscape / architecture scenes have natural rich textures (waves, leaves, facades):
         // do NOT falsely penalize global gradient clutter as "messy background".
@@ -327,8 +328,7 @@ internal object PhotoQualityEvaluator {
         } else if (clutter != null) {
             val raw = (94.0 - clutter * 34.0).roundToInt()
             if (clutter > 0.68) {
-                deductions += ScoreDeduction(if (sceneKind == PhotoSceneKind.PORTRAIT) "人物背景略杂" else "背景略杂", 10)
-                tips += "下一张切 2× 虚化或侧移半步避开杂乱背景"
+                deductions += ScoreDeduction(if (sceneKind == PhotoSceneKind.PORTRAIT) "人物背景略杂" else "背景略杂", 10, "下一张侧移半步避开杂乱背景")
             }
             raw
         } else {
@@ -336,8 +336,7 @@ internal object PhotoQualityEvaluator {
         }
         if (unresolvedStep) {
             score -= 12
-            deductions += ScoreDeduction("机位遮挡未避开", 12)
-            tips += "下一张按提示侧移半步避开背景穿帮"
+            deductions += ScoreDeduction("机位遮挡未避开", 12, "下一张按提示侧移半步避开背景穿帮")
         }
         if (cue?.category == DirectorCategory.BACKGROUND) {
             score -= 6
@@ -354,7 +353,6 @@ internal object PhotoQualityEvaluator {
         highlightClipPct: Int?,
         shadowClipPct: Int?,
         deductions: MutableList<ScoreDeduction>,
-        tips: MutableList<String>,
     ): Int {
         var score = 90
         if (meanLuma != null) {
@@ -362,13 +360,11 @@ internal object PhotoQualityEvaluator {
                 meanLuma in 68..206 -> Unit
                 meanLuma < 45 -> {
                     score -= 16
-                    deductions += ScoreDeduction("画面偏暗", 16)
-                    tips += "下一张靠近光源或点按主体后上滑微提曝光"
+                    deductions += ScoreDeduction("画面偏暗", 16, "下一张靠近光源或点按主体后上滑微提曝光")
                 }
                 meanLuma > 226 -> {
                     score -= 16
-                    deductions += ScoreDeduction("高光偏曝", 16)
-                    tips += "下一张点按亮部并下滑压低一点曝光"
+                    deductions += ScoreDeduction("高光偏曝", 16, "下一张点按亮部并下滑压低一点曝光")
                 }
                 else -> {
                     score -= 7
@@ -378,14 +374,12 @@ internal object PhotoQualityEvaluator {
         }
         if (sceneKind == PhotoSceneKind.PORTRAIT && subjectVsBgDiff != null && subjectVsBgDiff <= -24) {
             score -= 10
-            deductions += ScoreDeduction("逆光人脸偏暗", 10)
-            tips += "下一张让人物侧身 30° 迎光或点人脸提亮曝光"
+            deductions += ScoreDeduction("逆光人脸偏暗", 10, "下一张让人物侧身 30° 迎光或点人脸提亮曝光")
         }
         if (sceneKind == PhotoSceneKind.LANDSCAPE) {
             if ((highlightClipPct ?: 0) >= 12) {
                 score -= 8
-                deductions += ScoreDeduction("天空高光溢出", 8)
-                tips += "下一张点天空略降 EV 保留云层层次"
+                deductions += ScoreDeduction("天空高光溢出", 8, "下一张点天空略降 EV 保留云层层次")
             }
             if ((shadowClipPct ?: 0) >= 18) {
                 score -= 6
@@ -397,8 +391,7 @@ internal object PhotoQualityEvaluator {
         }
         if (sceneKind == PhotoSceneKind.PORTRAIT && box != null && box.top < 0.06) {
             score -= 8
-            deductions += ScoreDeduction("头顶略紧", 8)
-            tips += "下一张略微抬高镜头或退半步，给头顶留出空间"
+            deductions += ScoreDeduction("头顶略紧", 8, "下一张略微抬高镜头或退半步，给头顶留出空间")
         }
         return score.coerceIn(40, 96)
     }
@@ -630,12 +623,32 @@ internal data class RecentCaptureFeedbackMeta(
     val zoomRatio: Float,
     val isPortrait: Boolean,
     val filterId: String?,
+    val shareRecorded: Boolean = false,
 )
+
+internal class RecentCaptureFeedback {
+    private val entries = LinkedHashMap<String, RecentCaptureFeedbackMeta>()
+
+    @Synchronized fun remember(key: String, meta: RecentCaptureFeedbackMeta) {
+        val previous = entries.remove(key)
+        entries[key] = meta.copy(shareRecorded = previous?.shareRecorded == true)
+        if (entries.size > 32) entries.remove(entries.keys.first())
+    }
+
+    @Synchronized fun selectedForSharing(key: String): RecentCaptureFeedbackMeta? {
+        val meta = entries[key] ?: return null
+        if (meta.shareRecorded) return null
+        entries[key] = meta.copy(shareRecorded = true)
+        return meta
+    }
+
+    @Synchronized fun remove(key: String) = entries.remove(key)
+    @Synchronized fun clear() = entries.clear()
+}
 
 internal class AestheticPreferenceStore(context: Context) {
     private val prefs = context.getSharedPreferences("lumi_aesthetic_prefs", Context.MODE_PRIVATE)
-    private val recentCaptures = LinkedHashMap<String, RecentCaptureFeedbackMeta>()
-    private val sharedUris = HashSet<String>()
+    private val recentCaptures = RecentCaptureFeedback()
 
     fun read(): AestheticPreferenceProfile {
         val hasV2 = prefs.getBoolean("v2_migrated", false)
@@ -678,13 +691,7 @@ internal class AestheticPreferenceStore(context: Context) {
     ): AestheticPreferenceProfile {
         val now = System.currentTimeMillis()
         if (!photoKey.isNullOrBlank()) {
-            synchronized(recentCaptures) {
-                recentCaptures[photoKey] = RecentCaptureFeedbackMeta(now, choice, zoomRatio, isPortrait, filterId)
-                while (recentCaptures.size > 32) {
-                    val firstKey = recentCaptures.keys.firstOrNull() ?: break
-                    recentCaptures.remove(firstKey)
-                }
-            }
+            recentCaptures.remember(photoKey, RecentCaptureFeedbackMeta(now, choice, zoomRatio, isPortrait, filterId))
         }
         val updated = read().recordComposition(choice, zoomRatio, weight = weight, isPortrait = isPortrait, filterId = filterId)
         save(updated)
@@ -698,10 +705,7 @@ internal class AestheticPreferenceStore(context: Context) {
     }
 
     fun recordPhotoShared(photoKey: String): AestheticPreferenceProfile? {
-        val meta = synchronized(recentCaptures) {
-            if (!sharedUris.add(photoKey)) return null
-            recentCaptures[photoKey]
-        } ?: return null
+        val meta = recentCaptures.selectedForSharing(photoKey) ?: return null
         val updated = read().recordComposition(
             choice = meta.choice,
             zoomRatio = meta.zoomRatio,
@@ -718,9 +722,7 @@ internal class AestheticPreferenceStore(context: Context) {
      * quickly phasing out framing/zoom/filter combinations the user disliked.
      */
     fun recordPhotoDeleted(photoKey: String, nowMs: Long = System.currentTimeMillis()): AestheticPreferenceProfile? {
-        val meta = synchronized(recentCaptures) {
-            recentCaptures.remove(photoKey)
-        } ?: return null
+        val meta = recentCaptures.remove(photoKey) ?: return null
         if (nowMs - meta.capturedAtMs > DELETE_NEGATIVE_WINDOW_MS) return null
         val updated = read().recordNegativeFeedback(
             choice = meta.choice,
@@ -734,10 +736,7 @@ internal class AestheticPreferenceStore(context: Context) {
     }
 
     fun clear(): AestheticPreferenceProfile {
-        synchronized(recentCaptures) {
-            recentCaptures.clear()
-            sharedUris.clear()
-        }
+        recentCaptures.clear()
         prefs.edit().clear().apply()
         return AestheticPreferenceProfile()
     }

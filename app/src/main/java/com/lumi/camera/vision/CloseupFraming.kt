@@ -1,6 +1,11 @@
 package com.lumi.camera.vision
 
+import com.lumi.camera.guidance.Lens
+import com.lumi.camera.guidance.Observation
+import com.lumi.camera.guidance.Pose
+import com.lumi.camera.guidance.RotationProjection
 import com.lumi.camera.guidance.Uv
+import com.lumi.camera.shotplan.FramingGeometry
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
@@ -40,7 +45,7 @@ internal object CloseupFraming {
         val safeMax = max(maxZoom, currentZoom)
         val safeMin = min(max(currentZoom + 0.4f, 1.5f), safeMax)
         val clamped = desiredZoom.coerceIn(safeMin, safeMax)
-        val higherStops = zoomStops.filter { it > currentZoom + 0.35f && it <= safeMax + 0.05f }
+        val higherStops = zoomStops.filter { it > currentZoom + 0.35f && it <= safeMax }
         val nearestOptical = higherStops.minByOrNull { abs(it - clamped) }
         if (nearestOptical != null && abs(nearestOptical - clamped) / clamped <= 0.34f) {
             return nearestOptical
@@ -56,20 +61,25 @@ internal object CloseupFraming {
         currentZoom: Float,
         zoomStops: List<Float>,
         maxZoom: Float,
+        lockedFace: FaceBox? = null,
+        lens: Lens = Lens(1.0, 1.0, .5, .5),
+        axes: CaptureAxes = CaptureAxes(),
     ): List<CloseupProposal> {
         if (selectedPersonBounds == null) return emptyList()
         if (currentZoom > MAX_WIDE_ZOOM || maxZoom < currentZoom + 0.5f) return emptyList()
         if (faces.isEmpty()) return emptyList()
 
         // Match a detected face belonging to (or overlapping) the AI-selected person.
-        val matchingFace = faces.filter { face ->
+        val selectedFace = lockedFace ?: faces.filter { face ->
             val fcx = (face.left + face.right) / 2.0
             val fcy = (face.top + face.bottom) / 2.0
             val padX = (selectedPersonBounds.right - selectedPersonBounds.left) * 0.15
             val padY = (selectedPersonBounds.bottom - selectedPersonBounds.top) * 0.15
             fcx in (selectedPersonBounds.left - padX)..(selectedPersonBounds.right + padX) &&
                 fcy in (selectedPersonBounds.top - padY)..(selectedPersonBounds.bottom + padY)
-        }.maxByOrNull { (it.right - it.left) * (it.bottom - it.top) } ?: return emptyList()
+        }.singleOrNull() ?: return emptyList()
+        if (selectedFace !in faces) return emptyList()
+        val matchingFace = axes.box(selectedFace)
 
         val fw = (matchingFace.right - matchingFace.left).coerceIn(0.03, 0.95)
         val fh = (matchingFace.bottom - matchingFace.top).coerceIn(0.03, 0.95)
@@ -79,57 +89,26 @@ internal object CloseupFraming {
         val fcy = (matchingFace.top + matchingFace.bottom) / 2.0
         val proposals = mutableListOf<CloseupProposal>()
 
-        // 1. Half-body portrait close-up
-        val halfSize = max(fw * 3.1, fh * 2.7).coerceIn(0.42, 0.62)
-        val halfCenterY = (fcy + fh * 0.72).coerceIn(halfSize / 2.0, 1.0 - halfSize / 2.0)
-        val halfBox = clampedSquareBox(fcx, halfCenterY, halfSize)
-        val halfZoom = snapZoomToOpticalStop(
-            desiredZoom = (currentZoom / halfSize.toFloat()).coerceIn(1.6f, 4.0f),
-            currentZoom = currentZoom,
-            zoomStops = zoomStops,
-            maxZoom = maxZoom,
-        )
-        proposals += CloseupProposal(
-            id = "closeup_half_body",
-            kind = CloseupKind.HALF_BODY,
-            box = halfBox,
-            targetZoom = halfZoom,
-        )
-
-        // 2. Face / head-and-shoulders close-up when face is far enough to punch in cleanly
-        if (fw <= 0.20 && fh <= 0.22) {
-            val faceCropSize = max(fw * 2.1, fh * 1.9).coerceIn(0.26, 0.40)
-            val faceCenterY = (fcy + fh * 0.12).coerceIn(faceCropSize / 2.0, 1.0 - faceCropSize / 2.0)
-            val faceBox = clampedSquareBox(fcx, faceCenterY, faceCropSize)
-            val faceZoom = snapZoomToOpticalStop(
-                desiredZoom = (currentZoom / faceCropSize.toFloat()).coerceIn(2.0f, 5.0f),
-                currentZoom = currentZoom,
-                zoomStops = zoomStops,
-                maxZoom = maxZoom,
-            )
-            if (abs(faceZoom - halfZoom) >= 0.4f) {
-                proposals += CloseupProposal(
-                    id = "closeup_face",
-                    kind = CloseupKind.FACE,
-                    box = faceBox,
-                    targetZoom = faceZoom,
-                )
+        val source = Observation(0, Pose(1.0,0.0,0.0,0.0), lens, null)
+        val geometry = FramingGeometry(axes)
+        val whole = FaceBox(0.0,0.0,1.0,1.0)
+        fun propose(kind: CloseupKind, size: Double, offset: Double) {
+            val zoom = snapZoomToOpticalStop(currentZoom / size.toFloat(), currentZoom, zoomStops, maxZoom)
+            if (proposals.any { abs(it.targetZoom - zoom) < .4f }) return
+            val factor = (zoom/currentZoom).toDouble()
+            // Move the aim toward the face if the snapped lens would cut the hairline or chin.
+            for (n in 10 downTo 0) {
+                val aim = axes.inverse.point(Uv(fcx, (fcy + offset * fh * n / 10).coerceIn(0.0,1.0)))
+                val target = geometry.target(source, selectedFace, null, factor, aim)
+                if (!geometry.permitted(source, target, selectedFace, true)) continue
+                val inverse = RotationProjection(target, source)
+                val footprint = whole.corners.map { inverse.project(it) ?: return }.bounds()
+                proposals += CloseupProposal("closeup_${kind.id}", kind, footprint, zoom, aim)
+                return
             }
         }
-
-        return proposals.take(2)
-    }
-
-    private fun clampedSquareBox(cx: Double, cy: Double, size: Double): FaceBox {
-        val s = size.coerceIn(0.24, 0.70)
-        val half = s / 2.0
-        val left = (cx - half).coerceIn(0.03, 0.97 - s)
-        val top = (cy - half).coerceIn(0.03, 0.97 - s)
-        return FaceBox(
-            left = left,
-            top = top,
-            right = min(0.97, left + s),
-            bottom = min(0.97, top + s),
-        )
+        propose(CloseupKind.HALF_BODY, max(fw * 3.1, fh * 2.7).coerceIn(.42,.62), .72)
+        if (fw <= .20 && fh <= .22) propose(CloseupKind.FACE, max(fw*2.1,fh*1.9).coerceIn(.26,.40), .12)
+        return proposals
     }
 }

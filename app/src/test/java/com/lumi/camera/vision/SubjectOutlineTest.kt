@@ -471,6 +471,7 @@ class SubjectOutlineTest {
         // Frame 2: sudden 1-frame far jump glitch (+0.32 away) must NOT teleport immediately while locked.
         val glitchImg = image(dx = 0.32, dy = -0.18, pose = source)
         val afterGlitch = tracker.track(source.copy(timeNs = 80_000_000L), glitchImg)
+        assertEquals(steady.timeNs, afterGlitch.timeNs)
         assertTrue(afterGlitch.matched)
         assertTrue("1-frame glitch should stay anchored near 0, got dx=${afterGlitch.dx}", kotlin.math.abs(afterGlitch.dx) < 0.05)
 
@@ -479,6 +480,18 @@ class SubjectOutlineTest {
         assertTrue(recovered.matched)
         assertEquals(0.0, recovered.dx, 0.02)
         assertEquals(0.0, recovered.dy, 0.02)
+    }
+
+    @Test fun sustainedFastTranslationReleasesTheHeldPositionOnTheSecondFrame() {
+        val first = image()
+        val tracker = SubjectTracker.from(SubjectOutline.from(source, toy, first, segment)!!, first)!!
+        val steady = tracker.track(source.copy(timeNs = 30_000_000L), first)
+        val moved = image(dx = 0.32, dy = -0.18)
+        val held = tracker.track(source.copy(timeNs = 80_000_000L), moved)
+        val confirmed = tracker.track(source.copy(timeNs = 130_000_000L), moved)
+        assertEquals(steady.timeNs, held.timeNs)
+        assertEquals(130_000_000L, confirmed.timeNs)
+        assertTrue(confirmed.matched && confirmed.dx > 0.15)
     }
 
     @Test fun faceConfirmedTrackingFollowsPersonThroughVehicleTurnAndZoomGuardRejectsOversizedZoom() {

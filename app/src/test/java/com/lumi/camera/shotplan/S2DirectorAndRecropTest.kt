@@ -53,13 +53,15 @@ class S2DirectorAndRecropTest {
     @Test fun proactiveTriggerFiresOnSteadyHoldUrgentIssuesAndRespectsCooldown() {
         val trigger = ProactiveTrigger()
         val p0 = yaw(0.0)
-        // Initial frame starts steady timer, does not fire immediately.
-        assertNull(trigger.evaluate(0L, p0, 0.5, emptyList(), 120, hasActiveGuidance = false, isRequestBusy = false))
-        assertNull(trigger.evaluate(500_000_000L, p0, 0.5, emptyList(), 120, hasActiveGuidance = false, isRequestBusy = false))
-        // After >= 900ms steady hold, fires STEADY_HOLD.
+        // Initial frame starts steady timer, does not fire immediately or on empty background.
+        val face = listOf(FaceBox(0.35, 0.25, 0.60, 0.55))
+        assertNull(trigger.evaluate(0L, p0, 0.5, face, 120, hasActiveGuidance = false, isRequestBusy = false))
+        assertNull(trigger.evaluate(500_000_000L, p0, 0.5, face, 120, hasActiveGuidance = false, isRequestBusy = false))
+        assertNull(trigger.evaluate(1_200_000_000L, p0, 0.5, emptyList(), 120, hasActiveGuidance = false, isRequestBusy = false))
+        // After >= 1.1s steady hold with a detected subject, fires STEADY_HOLD.
         assertEquals(
             ProactiveReason.STEADY_HOLD,
-            trigger.evaluate(950_000_000L, p0, 0.5, emptyList(), 120, hasActiveGuidance = false, isRequestBusy = false),
+            trigger.evaluate(1_200_000_000L, p0, 0.5, face, 120, hasActiveGuidance = false, isRequestBusy = false),
         )
         // During cooldown / same scene, does not re-fire.
         assertNull(trigger.evaluate(3_000_000_000L, p0, 0.5, emptyList(), 120, hasActiveGuidance = false, isRequestBusy = false))

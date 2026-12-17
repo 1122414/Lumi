@@ -1,7 +1,9 @@
 package com.lumi.camera.vision
 
 import com.lumi.camera.guidance.Lens
+import com.lumi.camera.guidance.Pose
 import com.lumi.camera.guidance.Observation
+import com.lumi.camera.guidance.RotationGuidance
 import com.lumi.camera.guidance.RotationProjection
 import com.lumi.camera.guidance.Uv
 import kotlin.math.abs
@@ -17,16 +19,35 @@ internal data class TrackedShift(
     val faceConfirmed: Boolean = false,
     val directSubjectCenter: Uv? = null,
     val templateConsistent: Boolean = true,
+    val closeupTargetPose: Pose? = null,
 )
+
+// Candidate IDs identify an instance only within the same captured candidate list.
+internal fun reanchorShift(previousId: Int?, nextId: Int?, previous: SubjectOutline?, next: SubjectOutline?,
+    live: Observation?, shift: TrackedShift?, nowNs: Long): TrackedShift? {
+    if (previousId == null || previousId != nextId || previous == null || next == null || live == null ||
+        previous.sourceObservation != next.sourceObservation || shift?.matched != true ||
+        nowNs - shift.timeNs !in 0..RotationGuidance.FRESH_NS) return null
+    val projection = RotationProjection(previous.sourceObservation, live)
+    val oldAnchor = projection.project(previous.bounds.center) ?: return null
+    val newAnchor = projection.project(next.bounds.center) ?: return null
+    val center = shift.directSubjectCenter ?: Uv(oldAnchor.x + shift.dx * live.lens.fx / shift.lens.fx,
+        oldAnchor.y + shift.dy * live.lens.fy / shift.lens.fy)
+    return shift.copy(dx = center.x - newAnchor.x, dy = center.y - newAnchor.y, lens = live.lens)
+}
+
+private fun FaceBox.center() = Uv(left + (right - left) * 0.5, top + (bottom - top) * 0.5)
 
 // Lightweight IMU-assisted 2D translation + apparent-scale tracker (~1-2ms/frame, zero TFLite).
 // Compensates close-up parallax, distance change (e.g. stepping back after 2x zoom), and AE shifts.
 internal class SubjectTracker private constructor(
-    private val source: Observation,
-    private val portrait: Boolean,
+    val outline: SubjectOutline,
     private val samples: List<Sample>,
     private val center: Uv,
+    private val targetIsPerson: Boolean = false,
+    private val targetCategoryZh: String? = null,
 ) {
+    private val source = outline.sourceObservation
     private data class Sample(val p: Uv, val color: Int, val weight: Double, val interior: Boolean)
     private data class ProjectedSample(val ox: Double, val oy: Double, val color: Int, val weight: Double, val interior: Boolean)
     private data class EvalResult(val cost: Double, val interiorError: Double, val totalError: Double)
@@ -37,12 +58,46 @@ internal class SubjectTracker private constructor(
     private var lastLensFx = source.lens.fx
     private var lastLensFy = source.lens.fy
     private var lastTimeNs = source.timeNs
-    private var wasMatched = true
+    val needsDetection get() = samples.isEmpty()
+    private var wasMatched = !needsDetection
     private var pendingJumpDx: Double? = null
     private var pendingJumpDy: Double? = null
-    private var pendingJumpScale: Double = 1.0
+
+    private data class Snapshot(val observation: Observation, val center: Uv, val scale: Double)
+    private val history = ArrayDeque<Snapshot>().apply { add(Snapshot(source, center, 1.0)) }
 
     fun track(current: Observation, image: SubjectPixels): TrackedShift {
+        val shift = if (needsDetection) {
+            TrackedShift(lastDx * current.lens.fx / lastLensFx, lastDy * current.lens.fy / lastLensFy,
+                current.lens, lastTimeNs, matched = wasMatched && current.timeNs - lastTimeNs in
+                    0..RotationGuidance.FRESH_NS, scale = lastScale)
+        } else trackTemplate(current, image)
+        snapshot(current, shift)?.let {
+            while (history.isNotEmpty() && current.timeNs - history.first().observation.timeNs > RECHECK_WINDOW_NS) {
+                history.removeFirst()
+            }
+            history.addLast(it)
+        }
+        return shift
+    }
+
+    fun seed(shift: TrackedShift) {
+        lastDx = shift.dx
+        lastDy = shift.dy
+        lastScale = shift.scale
+        lastLensFx = shift.lens.fx
+        lastLensFy = shift.lens.fy
+        lastTimeNs = shift.timeNs
+        wasMatched = true
+    }
+
+    private fun snapshot(current: Observation, shift: TrackedShift): Snapshot? {
+        val anchor = if (current.pose == source.pose && current.lens == source.lens) center
+            else RotationProjection(source, current).project(center) ?: return null
+        return Snapshot(current, Uv(anchor.x + shift.dx, anchor.y + shift.dy), shift.scale)
+    }
+
+    private fun trackTemplate(current: Observation, image: SubjectPixels): TrackedShift {
         val projection = RotationProjection(source, current)
         val projectedCenter = projection.project(center)
         val initDx = lastDx * (current.lens.fx / lastLensFx)
@@ -88,7 +143,7 @@ internal class SubjectTracker private constructor(
             var yDiffSum = 0.0
             for (s in projected) {
                 if (!s.interior) continue
-                val color = image.at(cx + s.ox * relScale, cy + s.oy * relScale) ?: continue
+                val color = image.atSmooth(cx + s.ox * relScale, cy + s.oy * relScale) ?: continue
                 interiorVisible++
                 yDiffSum += ((color shr 16) - (s.color shr 16)).toDouble()
             }
@@ -96,7 +151,7 @@ internal class SubjectTracker private constructor(
             val deltaY = if (withMotionPenalty) {
                 (yDiffSum / interiorVisible).coerceIn(-MAX_EXPOSURE_SHIFT, MAX_EXPOSURE_SHIFT)
             } else {
-                (yDiffSum / interiorVisible).coerceIn(-12.0, 12.0)
+                (yDiffSum / interiorVisible).coerceIn(-14.0, 14.0)
             }
 
             // Pass 2: compute exposure-compensated color & chroma match across interior + boundary ring.
@@ -104,7 +159,7 @@ internal class SubjectTracker private constructor(
             var error = 0.0
             var interiorError = 0.0
             for (s in projected) {
-                val color = image.at(cx + s.ox * relScale, cy + s.oy * relScale) ?: continue
+                val color = image.atSmooth(cx + s.ox * relScale, cy + s.oy * relScale) ?: continue
                 val diff = colorError(color, s.color, deltaY).coerceAtMost(90.0)
                 visibleWeight += s.weight
                 error += s.weight * diff
@@ -179,13 +234,19 @@ internal class SubjectTracker private constructor(
             if (abs(1.0 - initScale) > 0.08) add(1.0)
         }
 
-        // Local coarse pass around previous shift & scale, plus a quick anchor check around zero.
-        search(initDx, initDy, coarseScales, reach = 5, step = 0.025)
-        if (hypot(initDx, initDy) > 0.045) search(0.0, 0.0, listOf(1.0, initScale), reach = 3, step = 0.025)
+        // Local coarse pass around previous shift & scale (+/- ~20% frame width), plus a quick anchor check around zero.
+        search(initDx, initDy, coarseScales, reach = 7, step = 0.028)
+        if (hypot(initDx, initDy) > 0.045) search(0.0, 0.0, listOf(1.0, initScale), reach = 4, step = 0.028)
 
         var reacquired = false
-        if (!bestCost.isFinite() || bestInteriorError > MAX_INTERIOR_ERROR) {
-            // Full-frame coarse re-acquisition scan for fast subject moves or subject re-entry.
+        if (!bestCost.isFinite() || bestInteriorError > EARLY_REACQUIRE_ERROR) {
+            // Fast full-frame coarse re-acquisition scan whenever local error climbs (prevents sticking to dark/text background).
+            val localCost = bestCost
+            val localInterior = bestInteriorError
+            val localTotal = bestTotalError
+            val localDx = bestDx
+            val localDy = bestDy
+            val localScale = bestScale
             bestCost = Double.POSITIVE_INFINITY
             bestInteriorError = Double.POSITIVE_INFINITY
             bestTotalError = Double.POSITIVE_INFINITY
@@ -195,13 +256,26 @@ internal class SubjectTracker private constructor(
                 while (cy <= 0.94) {
                     var cx = 0.06
                     while (cx <= 0.94) {
-                        evaluate(cx - projectedCenter.x, cy - projectedCenter.y, relScale, withMotionPenalty = false, minVisRatio = 0.55)
-                        cx += 0.06
+                        evaluate(cx - projectedCenter.x, cy - projectedCenter.y, relScale, withMotionPenalty = false, minVisRatio = 0.50)
+                        cx += 0.055
                     }
-                    cy += 0.06
+                    cy += 0.055
                 }
             }
-            reacquired = true
+            if (bestCost.isFinite() && bestInteriorError <= REACQUIRE_INTERIOR_ERROR &&
+                (!localCost.isFinite() || bestInteriorError < localInterior - 3.0)
+            ) {
+                reacquired = true
+            } else if (localCost.isFinite() && localInterior <= MAX_INTERIOR_ERROR) {
+                bestCost = localCost
+                bestInteriorError = localInterior
+                bestTotalError = localTotal
+                bestDx = localDx
+                bestDy = localDy
+                bestScale = localScale
+            } else {
+                reacquired = true
+            }
         }
         val acceptInterior = if (reacquired) REACQUIRE_INTERIOR_ERROR else MAX_INTERIOR_ERROR
         val acceptTotal = if (reacquired) REACQUIRE_TOTAL_ERROR else MAX_TOTAL_ERROR
@@ -237,7 +311,7 @@ internal class SubjectTracker private constructor(
         // Hysteresis guard against ping-pong on repetitive/screen textures:
         // 1) Small moves within deadband stay anchored when improvement is marginal.
         // 2) Large sudden jumps (> 0.09) while currently locked require either a decisive cost win
-        //    over baseline OR 2 consecutive consistent frames before committing (eliminates 1-frame teleports).
+        //    over baseline or confirmation below before moving the displayed location.
         if (!reacquired && baseline != null && baseline.interiorError <= MAX_INTERIOR_ERROR) {
             val improvement = baseline.cost - bestCost
             if (moveDist < 0.032 && scaleDist < 0.05 && improvement < 2.2) {
@@ -251,7 +325,7 @@ internal class SubjectTracker private constructor(
             }
         }
 
-        if (!portrait && lostObjectContrast(projected, image, projectedCenter.x + bestDx,
+        if (!outline.person && lostObjectContrast(projected, image, projectedCenter.x + bestDx,
                 projectedCenter.y + bestDy, bestScale)) {
             wasMatched = false
             pendingJumpDx = null
@@ -263,16 +337,12 @@ internal class SubjectTracker private constructor(
         if (wasMatched && postGuardDist > jumpGuardThreshold) {
             val prevPendingX = pendingJumpDx
             val prevPendingY = pendingJumpDy
-            val confirmed = prevPendingX != null && prevPendingY != null &&
-                hypot(bestDx - prevPendingX, bestDy - prevPendingY) <= 0.06 * scaleRatio.coerceAtLeast(1.0)
-            if (!confirmed) {
+            val nearPending = prevPendingX != null && prevPendingY != null &&
+                hypot(bestDx - prevPendingX, bestDy - prevPendingY) <= 0.09 * scaleRatio.coerceAtLeast(1.0)
+            if (!nearPending) {
                 pendingJumpDx = bestDx
                 pendingJumpDy = bestDy
-                pendingJumpScale = bestScale
-                lastLensFx = current.lens.fx
-                lastLensFy = current.lens.fy
-                lastTimeNs = current.timeNs
-                return TrackedShift(initDx, initDy, current.lens, current.timeNs, matched = true, scale = initScale)
+                return TrackedShift(initDx, initDy, current.lens, lastTimeNs, matched = true, scale = initScale)
             }
         }
         pendingJumpDx = null
@@ -302,17 +372,14 @@ internal class SubjectTracker private constructor(
             var low = 255
             var high = 0
             for (s in samples) {
-                val live = image.at(x + s.ox * scale, y + s.oy * scale) ?: continue
+                val live = image.atSmooth(x + s.ox * scale, y + s.oy * scale) ?: continue
                 val value = (live shr channel) and 255
                 low = minOf(low, value)
                 high = maxOf(high, value)
                 if (high - low >= 4) return false
             }
         }
-        // Legacy templates can be uniform even at capture.
-        return (16 downTo 0 step 8).any { channel ->
-            samples.maxOf { (it.color shr channel) and 255 } - samples.minOf { (it.color shr channel) and 255 } >= 8
-        }
+        return true
     }
 
     // A wall can match the average colour of clothing. Check spatial contrast once at the
@@ -343,14 +410,103 @@ internal class SubjectTracker private constructor(
         return energy > 0 && 2 * covariance >= 0.70 * energy
     }
 
+    /**
+     * Phase 2.1 detection + tracking fusion:
+     * Periodically re-anchors the color template tracker against MediaPipe object/person detections
+     * of the same semantic category, correcting drift and recovering after occlusion/turns.
+     */
+    fun reconfirmWithDetections(
+        current: Observation,
+        detections: List<DetectedObject>,
+        baseShift: TrackedShift,
+        detectedNs: Long = current.timeNs,
+    ): TrackedShift {
+        fun unconfirmed(): TrackedShift {
+            if (!needsDetection) return baseShift
+            wasMatched = false
+            return baseShift.copy(matched = false)
+        }
+        if (detections.isEmpty() || targetCategoryZh == "合照" || current.timeNs - detectedNs !in 0..RECHECK_WINDOW_NS) return unconfirmed()
+        val now = snapshot(current, baseShift) ?: return baseShift
+        val past = if (detectedNs == current.timeNs) now else history.lastOrNull { it.observation.timeNs == detectedNs }
+            // Before the first template measurement a stationary source is the only available estimate.
+            ?: history.singleOrNull()?.takeIf { it.observation == source && !baseShift.matched &&
+                detectedNs - source.timeNs in 0..100_000_000L && current.pose == source.pose && current.lens == source.lens }
+            ?: return baseShift
+        if (past.observation.lens != current.lens || past.observation.pose.degreesTo(current.pose) > 4.0) return baseShift
+        val matching = detections.filter { det ->
+            val area = (det.box.right - det.box.left) * (det.box.bottom - det.box.top)
+            if (targetIsPerson) {
+                det.isPerson
+            } else if (!targetCategoryZh.isNullOrBlank() && targetCategoryZh !in GENERIC_OR_BG_LABELS) {
+                !det.isPerson && det.labelZh == targetCategoryZh && area <= 0.78
+            } else {
+                // Foreground generic/custom subject: never let a full-screen monitor/table hijack it.
+                !det.isPerson && det.labelZh !in BACKGROUND_LABELS && area <= 0.65
+            }
+        }
+        if (matching.isEmpty()) return unconfirmed()
+
+        val width = (outline.bounds.right - outline.bounds.left) * past.scale * past.observation.lens.fx / source.lens.fx
+        val height = (outline.bounds.bottom - outline.bounds.top) * past.scale * past.observation.lens.fy / source.lens.fy
+        val maxDist = width.coerceIn(0.10, 0.24)
+        val ranked = matching.mapNotNull { det ->
+            val distance = det.box.center().distance(past.center)
+            val wr = (det.box.right - det.box.left) / width
+            val hr = (det.box.bottom - det.box.top) / height
+            if (distance > maxDist || wr !in 0.45..2.2 || hr !in 0.45..2.2 || det.score !in 0.50f..1f) null
+            else {
+                val sizeError = abs(kotlin.math.ln(wr)) + abs(kotlin.math.ln(hr))
+                det to (0.55 * det.score + 0.32 * (1 - distance / maxDist) - 0.13 * sizeError)
+            }
+        }.sortedByDescending { it.second }
+        val best = ranked.firstOrNull() ?: return unconfirmed()
+        if (best.second - (ranked.getOrNull(1)?.second ?: -1.0) < 0.08) {
+            if (needsDetection) wasMatched = false
+            return if (baseShift.matched) baseShift.copy(matched = false) else baseShift
+        }
+
+        val detected = best.first.box.center()
+        val stationaryAnchor = detectedNs == current.timeNs && source.pose == current.pose &&
+            source.lens == current.lens && detected.distance(center) < 1e-12
+        if (!needsDetection && baseShift.matched && detected.distance(past.center) < 0.035 && !stationaryAnchor) return baseShift
+        val projection = RotationProjection(past.observation, current)
+        val measured = projection.project(detected) ?: return baseShift
+        val expected = projection.project(past.center) ?: return baseShift
+        val blend = if (baseShift.matched && !needsDetection) 0.65 else 1.0
+        lastDx = if (stationaryAnchor) 0.0 else baseShift.dx + blend * (measured.x - expected.x)
+        lastDy = if (stationaryAnchor) 0.0 else baseShift.dy + blend * (measured.y - expected.y)
+        lastLensFx = current.lens.fx
+        lastLensFy = current.lens.fy
+        if (needsDetection) {
+            lastScale = ((best.first.box.right - best.first.box.left) / width * past.scale).coerceIn(MIN_SCALE, MAX_SCALE)
+        }
+        lastTimeNs = detectedNs
+        wasMatched = true
+        pendingJumpDx = null
+        pendingJumpDy = null
+        return TrackedShift(
+            dx = lastDx,
+            dy = lastDy,
+            lens = current.lens,
+            timeNs = detectedNs,
+            matched = true,
+            scale = lastScale,
+        )
+    }
+
     companion object {
-        private const val MIN_SCALE = 0.62
-        private const val MAX_SCALE = 1.45
-        private const val MAX_EXPOSURE_SHIFT = 28.0
-        private const val MAX_INTERIOR_ERROR = 36.0
-        private const val MAX_TOTAL_ERROR = 44.0
+        const val RECHECK_WINDOW_NS = 350_000_000L
+        private const val MIN_SCALE = 0.50
+        private const val MAX_SCALE = 2.0
+        private const val MAX_EXPOSURE_SHIFT = 22.0
+        private const val EARLY_REACQUIRE_ERROR = 25.0
+        private const val MAX_INTERIOR_ERROR = 34.0
+        private const val MAX_TOTAL_ERROR = 42.0
         private const val REACQUIRE_INTERIOR_ERROR = 28.0
-        private const val REACQUIRE_TOTAL_ERROR = 34.0
+        private const val REACQUIRE_TOTAL_ERROR = 36.0
+        private val BACKGROUND_LABELS = setOf("屏幕", "电脑", "餐桌", "床", "沙发")
+        private val GENERIC_OR_BG_LABELS = setOf("物体", "所选主体", "前景主体", "主体", "屏幕", "电脑", "餐桌", "床", "沙发")
 
         private fun colorError(live: Int, template: Int, deltaY: Double): Double {
             val yDiff = abs(((live shr 16) - (template shr 16)) - deltaY)
@@ -359,7 +515,16 @@ internal class SubjectTracker private constructor(
             return 0.55 * yDiff + uDiff + vDiff
         }
 
-        fun from(outline: SubjectOutline, image: SubjectPixels): SubjectTracker? {
+        // Keep template rejection strict. A detection-only track starts without visual evidence.
+        fun forGuidance(outline: SubjectOutline, image: SubjectPixels, person: Boolean, category: String?): SubjectTracker =
+            from(outline, image, person, category) ?: SubjectTracker(outline, emptyList(), outline.bounds.center(), person, category)
+
+        fun from(
+            outline: SubjectOutline,
+            image: SubjectPixels,
+            targetIsPerson: Boolean = false,
+            targetCategoryZh: String? = null,
+        ): SubjectTracker? {
             val b = outline.bounds
             val padX = ((b.right - b.left) * 0.14).coerceIn(0.02, 0.06)
             val padY = ((b.bottom - b.top) * 0.14).coerceIn(0.02, 0.06)
@@ -376,7 +541,7 @@ internal class SubjectTracker private constructor(
                         top + (row + 0.5) * (bottom - top) / 7.0,
                     )
                     val inside = outline.containsAtCapture(p)
-                    val color = image.at(p.x, p.y) ?: continue
+                    val color = image.atSmooth(p.x, p.y) ?: continue
                     if (inside) {
                         interiorCount++
                         samples.add(Sample(p, color, 1.0, interior = true))
@@ -386,8 +551,22 @@ internal class SubjectTracker private constructor(
                 }
             }
             if (interiorCount < 5 || samples.size < 8) return null
-            val center = Uv((b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0)
-            return SubjectTracker(outline.sourceObservation, outline.person, samples, center)
+            val interior = samples.filter { it.interior }
+            val hasTexture = listOf(16, 8, 0).any { shift ->
+                val values = interior.map { (it.color ushr shift) and 255 }
+                val mean = values.average()
+                values.sumOf { abs(it - mean) } / values.size >= 4.0
+            }
+            if (!hasTexture) return null
+            // On a synthetic rectangle, parallel stripes do not localize motion along the stripe.
+            if (!outline.hasFullCaptureContour) {
+                fun axisContrast(dx: Double, dy: Double) = interior.mapNotNull { sample ->
+                    image.atSmooth(sample.p.x + dx, sample.p.y + dy)?.let { colorError(it, sample.color, 0.0) }
+                }.average()
+                if (axisContrast((b.right - b.left) * 0.13, 0.0) < 2.0 ||
+                    axisContrast(0.0, (b.bottom - b.top) * 0.13) < 2.0) return null
+            }
+            return SubjectTracker(outline, samples, b.center(), targetIsPerson, targetCategoryZh)
         }
     }
 }

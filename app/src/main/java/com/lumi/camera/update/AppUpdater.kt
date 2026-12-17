@@ -2,11 +2,14 @@ package com.lumi.camera.update
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
 import com.lumi.camera.BuildConfig
+import com.lumi.camera.network.HttpCancellation
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -14,11 +17,15 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.security.MessageDigest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 internal data class ReleaseAsset(
     val name: String,
     val downloadUrl: String,
     val sizeBytes: Long,
+    val sha256: Set<String> = emptySet(),
 )
 
 internal data class ReleaseInfo(
@@ -27,6 +34,7 @@ internal data class ReleaseInfo(
     val releaseNotes: String,
     val htmlUrl: String,
     val apkAsset: ReleaseAsset?,
+    val checksumAssets: List<ReleaseAsset> = emptyList(),
 )
 
 internal sealed class UpdateCheckResult {
@@ -53,7 +61,11 @@ internal object AppUpdater {
     private const val API_READ_TIMEOUT_MS = 15_000
     private const val DOWNLOAD_READ_TIMEOUT_MS = 30_000
     private val KNOWN_ABIS = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
-    private val SEMVER_REGEX = Regex("""^[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?""")
+    private val ABI_TOKEN = Regex("""(?<![a-z0-9])(${KNOWN_ABIS.joinToString("|")})(?![a-z0-9])""")
+    private val SEMVER_REGEX = Regex(
+        """[vV]?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?""",
+    )
+    private val HASH = Regex("""(?i)(?<![a-z0-9])[0-9a-f]{64}(?![a-z0-9])""")
 
     fun checkLatestRelease(
         currentVersion: String = BuildConfig.VERSION_NAME,
@@ -100,10 +112,12 @@ internal object AppUpdater {
             val release = parseReleaseJson(body, supportedAbis)
                 ?: return UpdateCheckResult.Failed("未能解析 GitHub Release 信息。")
             if (isNewerVersion(release.tagName, currentVersion)) {
-                UpdateCheckResult.UpdateAvailable(release)
+                UpdateCheckResult.UpdateAvailable(resolveChecksums(release))
             } else {
                 UpdateCheckResult.UpToDate(currentVersion, release.tagName)
             }
+        } catch (e: ApkVerificationException) {
+            UpdateCheckResult.Failed(e.message.orEmpty())
         } catch (_: java.net.SocketTimeoutException) {
             UpdateCheckResult.Failed("连接 GitHub 超时，请检查网络后重试。")
         } catch (_: IOException) {
@@ -133,7 +147,9 @@ internal object AppUpdater {
                     val name = optCleanString(obj, "name") ?: continue
                     val downloadUrl = optCleanString(obj, "browser_download_url") ?: continue
                     val size = obj.optLong("size", -1L)
-                    add(ReleaseAsset(name = name, downloadUrl = downloadUrl, sizeBytes = size))
+                    val digest = optCleanString(obj, "digest")?.takeIf { it.startsWith("sha256:", ignoreCase = true) }
+                        ?.substringAfter(':')
+                    add(ReleaseAsset(name, downloadUrl, size, listOfNotNull(digest, optCleanString(obj, "sha256")).toSet()))
                 }
             }
         }
@@ -143,8 +159,59 @@ internal object AppUpdater {
             title = title,
             releaseNotes = notes,
             htmlUrl = htmlUrl,
-            apkAsset = selectedApk,
+            apkAsset = selectedApk?.copy(sha256 = selectedApk.sha256 + declaredHashes(notes, selectedApk.name,
+                allowUnnamed = assets.count { it.name.endsWith(".apk", true) } == 1)),
+            checksumAssets = assets.filter { asset ->
+                selectedApk != null && (asset.name.equals("${selectedApk.name}.sha256", true) ||
+                    asset.name.equals("${selectedApk.name}.sha256.txt", true) ||
+                    asset.name.lowercase(Locale.ROOT) in setOf("sha256sums", "sha256sums.txt", "checksums.txt"))
+            },
         )
+    }
+
+    internal fun declaredHashes(text: String, apkName: String, allowUnnamed: Boolean): Set<String> {
+        val name = Regex("""(?<![\w.-])${Regex.escape(apkName)}(?![\w.-])""", RegexOption.IGNORE_CASE)
+        // Accept sha256sum/BSD manifests and release notes with the digest below an APK heading.
+        var appliesToApk = allowUnnamed
+        var previousDigestLabel = false
+        return buildSet {
+            for (line in text.lineSequence()) {
+                val namesApk = line.contains(".apk", ignoreCase = true)
+                val selected = name.containsMatchIn(line)
+                if (namesApk) appliesToApk = selected
+                val digestLabel = line.contains("sha256", true) || line.contains("sha-256", true)
+                val hashes = HASH.findAll(line).map { it.value.lowercase(Locale.ROOT) }.toList()
+                if (appliesToApk && (selected || digestLabel || previousDigestLabel ||
+                        HASH.matches(line.trim().trim('`')))) {
+                    addAll(hashes)
+                }
+                previousDigestLabel = digestLabel && hashes.isEmpty()
+            }
+        }
+    }
+
+    private fun resolveChecksums(release: ReleaseInfo): ReleaseInfo {
+        val apk = release.apkAsset ?: return release
+        val hashes = apk.sha256.toMutableSet()
+        for (sidecar in release.checksumAssets) {
+            withDownloadConnection(sidecar.downloadUrl, HttpCancellation()) { conn, _ ->
+                val bytes = ByteArrayOutputStream()
+                conn.inputStream.use { input ->
+                    val buffer = ByteArray(4096)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        if (bytes.size() + count > MAX_API_BYTES) throw ApkVerificationException("发布校验清单过大")
+                        bytes.write(buffer, 0, count)
+                    }
+                }
+                val declared = declaredHashes(bytes.toString("UTF-8"), apk.name,
+                    allowUnnamed = sidecar.name.startsWith(apk.name + ".", true))
+                if (declared.isEmpty()) throw ApkVerificationException("发布校验清单缺少所选 APK 的 SHA-256")
+                hashes += declared
+            }
+        }
+        return release.copy(apkAsset = apk.copy(sha256 = hashes))
     }
 
     private fun optCleanString(obj: JSONObject, key: String): String? {
@@ -162,6 +229,7 @@ internal object AppUpdater {
     ): ReleaseAsset? {
         val apks = assets.filter { asset ->
             asset.name.lowercase(Locale.ROOT).endsWith(".apk") &&
+                !asset.name.contains("unsigned", ignoreCase = true) &&
                 asset.downloadUrl.startsWith("https://", ignoreCase = true)
         }
         if (apks.isEmpty()) return null
@@ -172,14 +240,16 @@ internal object AppUpdater {
         for (abi in supportedAbis) {
             val abiLower = abi.trim().lowercase(Locale.ROOT)
             if (abiLower.isEmpty()) continue
-            val match = sortedCandidates.firstOrNull { abiLower in it.name.lowercase(Locale.ROOT) }
+            val match = sortedCandidates.firstOrNull { asset ->
+                ABI_TOKEN.findAll(asset.name.lowercase(Locale.ROOT)).any { it.value == abiLower }
+            }
             if (match != null) return match
         }
 
         // Fallback: universal APK (contains none of the specific ABI identifiers).
         val universal = sortedCandidates.firstOrNull { asset ->
             val lower = asset.name.lowercase(Locale.ROOT)
-            KNOWN_ABIS.none { abi -> abi in lower }
+            !ABI_TOKEN.containsMatchIn(lower)
         }
         if (universal != null) return universal
 
@@ -201,17 +271,32 @@ internal object AppUpdater {
                 preRelease == null && other.preRelease == null -> 0
                 preRelease == null -> 1 // stable > pre-release
                 other.preRelease == null -> -1
-                else -> preRelease.compareTo(other.preRelease, ignoreCase = true)
+                else -> compareIdentifiers(preRelease.split('.'), other.preRelease.split('.'))
             }
         }
     }
 
+    private fun compareIdentifiers(left: List<String>, right: List<String>): Int {
+        for ((a, b) in left.zip(right)) {
+            val aNumeric = a.all(Char::isDigit)
+            val bNumeric = b.all(Char::isDigit)
+            val cmp = when {
+                aNumeric && bNumeric && a.length != b.length -> a.length.compareTo(b.length)
+                aNumeric != bNumeric -> if (aNumeric) -1 else 1
+                else -> a.compareTo(b)
+            }
+            if (cmp != 0) return cmp
+        }
+        return left.size.compareTo(right.size)
+    }
+
     internal fun parseSemVer(raw: String): ParsedSemVer? {
-        val m = SEMVER_REGEX.find(raw.trim()) ?: return null
+        val m = SEMVER_REGEX.matchEntire(raw.trim()) ?: return null
         val major = m.groupValues[1].toIntOrNull() ?: return null
-        val minor = m.groupValues[2].toIntOrNull() ?: 0
-        val patch = m.groupValues[3].toIntOrNull() ?: 0
+        val minor = m.groupValues[2].toIntOrNull() ?: return null
+        val patch = m.groupValues[3].toIntOrNull() ?: return null
         val pre = m.groupValues[4].takeIf { it.isNotBlank() }
+        if (pre?.split('.')?.any { it.length > 1 && it.startsWith('0') && it.all(Char::isDigit) } == true) return null
         return ParsedSemVer(major, minor, patch, pre)
     }
 
@@ -235,133 +320,198 @@ internal object AppUpdater {
         val dir = updatesDir(context)
         val file = File(dir, safeFileName(release.tagName, asset.name))
         if (!file.isFile) return null
-        if (asset.sizeBytes > 0L && file.length() != asset.sizeBytes) return null
-        if (!hasZipMagicHeader(file)) return null
+        verifyApk(context, file, asset)
         return file
     }
 
-    fun cleanupOldApks(context: Context, keepFileName: String? = null) {
-        val dir = updatesDir(context)
-        dir.listFiles()?.forEach { f ->
-            if (f.name != keepFileName) {
-                runCatching { f.delete() }
-            }
-        }
+    private val activeDownloads = mutableSetOf<File>()
+
+    fun cleanupOldApks(context: Context) = synchronized(activeDownloads) {
+        updatesDir(context).listFiles()?.filter {
+            it.name.endsWith(".apk") && !it.name.endsWith(".part.apk") && it !in activeDownloads
+        }?.forEach { it.delete() }
+        Unit
     }
 
-    /**
-     * Streams the APK into `cacheDir/updates/` over HTTPS (validating redirects never downgrade to HTTP),
-     * reports progress `(downloadedBytes, totalBytes)`, verifies ZIP/APK magic header, and commits atomically.
-     */
     fun downloadApk(
         context: Context,
         release: ReleaseInfo,
-        isCancelled: () -> Boolean,
+        cancellation: HttpCancellation,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
     ): File {
         val asset = release.apkAsset ?: throw IOException("当前 Release 中没有适配本机架构的安装包")
-        val dir = updatesDir(context).apply { if (!exists()) mkdirs() }
-        val targetName = safeFileName(release.tagName, asset.name)
-        val targetFile = File(dir, targetName)
+        val dir = updatesDir(context).apply { mkdirs() }
+        val target = File(dir, safeFileName(release.tagName, asset.name))
+        return downloadAsset(target, asset, cancellation, onProgress, verify = { verifyApk(context, it, asset) })
+    }
 
-        // Reuse valid already-downloaded APK if exact match exists.
-        cachedApkFile(context, release)?.let { cached ->
-            onProgress(cached.length(), cached.length())
-            return cached
+    internal fun downloadAsset(
+        target: File,
+        asset: ReleaseAsset,
+        cancellation: HttpCancellation,
+        onProgress: (Long, Long) -> Unit,
+        verify: (File) -> Unit,
+        open: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
+    ): File {
+        synchronized(activeDownloads) {
+            if (!activeDownloads.add(target)) throw IOException("此安装包正在下载，请稍后重试")
         }
-
-        cleanupOldApks(context, keepFileName = targetName)
-        val partFile = File(dir, "$targetName.part")
-        runCatching { partFile.delete() }
-
-        val conn = openHttpsWithSafeRedirects(asset.downloadUrl)
+        var temporary: File? = null
         try {
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                throw IOException("下载失败（HTTP $code）")
+            cancellation.checkActive()
+            if (target.isFile) {
+                verify(target)
+                cancellation.checkActive()
+                onProgress(target.length(), target.length())
+                return target
             }
-            val contentLength = conn.contentLengthLong.takeIf { it > 0L } ?: asset.sizeBytes
-            if (contentLength > MAX_APK_BYTES) {
-                throw IOException("安装包体积异常，已中止下载")
-            }
+            val partFile = File.createTempFile("download-", ".part.apk", target.parentFile)
+            temporary = partFile
+            withDownloadConnection(asset.downloadUrl, cancellation, open) { conn, code ->
+                if (code !in 200..299) {
+                    throw IOException("下载失败（HTTP $code）")
+                }
+                val contentLength = conn.contentLengthLong.takeIf { it > 0L } ?: asset.sizeBytes
+                if (contentLength > MAX_APK_BYTES) {
+                    throw IOException("安装包体积异常，已中止下载")
+                }
 
-            var downloaded = 0L
-            var lastReported = 0L
-            conn.inputStream.use { input ->
-                partFile.outputStream().use { output ->
-                    val buf = ByteArray(16 * 1024)
-                    while (true) {
-                        if (isCancelled()) throw IOException("CANCELLED")
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        if (n == 0) continue
-                        downloaded += n
-                        if (downloaded > MAX_APK_BYTES) {
-                            throw IOException("安装包体积超出上限")
+                var downloaded = 0L
+                var lastReported = 0L
+                conn.inputStream.use { input ->
+                    partFile.outputStream().use { output ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            cancellation.checkActive()
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            if (n == 0) continue
+                            downloaded += n
+                            if (downloaded > MAX_APK_BYTES) {
+                                throw IOException("安装包体积超出上限")
+                            }
+                            output.write(buf, 0, n)
+                            if (downloaded - lastReported >= 64 * 1024 || downloaded == contentLength) {
+                                lastReported = downloaded
+                                onProgress(downloaded, contentLength)
+                            }
                         }
-                        output.write(buf, 0, n)
-                        if (downloaded - lastReported >= 64 * 1024 || downloaded == contentLength) {
-                            lastReported = downloaded
-                            onProgress(downloaded, contentLength)
-                        }
+                        output.flush()
                     }
-                    output.flush()
                 }
             }
-
-            if (isCancelled()) throw IOException("CANCELLED")
-            if (downloaded <= 0L || !hasZipMagicHeader(partFile)) {
-                throw IOException("下载的文件不是有效的 APK 安装包，请重试")
-            }
-            if (targetFile.exists()) targetFile.delete()
-            if (!partFile.renameTo(targetFile)) {
-                partFile.copyTo(targetFile, overwrite = true)
-                partFile.delete()
-            }
-            onProgress(downloaded, if (contentLength > 0L) contentLength else downloaded)
-            return targetFile
-        } catch (t: Throwable) {
-            runCatching { partFile.delete() }
-            throw t
+            cancellation.checkActive()
+            verify(partFile)
+            cancellation.checkActive()
+            if (!partFile.renameTo(target)) throw IOException("无法保存已校验的安装包，请重试")
+            onProgress(target.length(), target.length())
+            return target
         } finally {
-            conn.disconnect()
+            try {
+                temporary?.delete()
+            } finally {
+                synchronized(activeDownloads) { activeDownloads.remove(target) }
+            }
         }
     }
 
-    private fun openHttpsWithSafeRedirects(initialUrl: String): HttpURLConnection {
-        var currentUrl = initialUrl
+    private fun <T> withDownloadConnection(
+        initialUrl: String,
+        cancellation: HttpCancellation,
+        open: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
+        consume: (HttpURLConnection, Int) -> T,
+    ): T {
+        var currentUrl = URL(initialUrl)
         repeat(MAX_REDIRECTS + 1) { hop ->
-            val parsed = URL(currentUrl)
-            if (!parsed.protocol.equals("https", ignoreCase = true)) {
-                throw IOException("仅允许通过 HTTPS 下载更新包")
-            }
-            val conn = (parsed.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = DOWNLOAD_READ_TIMEOUT_MS
-                instanceFollowRedirects = false
-                useCaches = false
-                setRequestProperty("User-Agent", "Lumi-Android/${BuildConfig.VERSION_NAME}")
-                setRequestProperty("Accept", "application/octet-stream")
-            }
-            val code = conn.responseCode
-            if (code in setOf(301, 302, 303, 307, 308)) {
+            cancellation.checkActive()
+            if (!currentUrl.protocol.equals("https", ignoreCase = true)) throw IOException("仅允许通过 HTTPS 下载更新包")
+            val conn = open(currentUrl)
+            try {
+                cancellation.attach(conn)
+                conn.requestMethod = "GET"
+                conn.connectTimeout = CONNECT_TIMEOUT_MS
+                conn.readTimeout = DOWNLOAD_READ_TIMEOUT_MS
+                conn.instanceFollowRedirects = false
+                conn.useCaches = false
+                conn.setRequestProperty("User-Agent", "Lumi-Android/${BuildConfig.VERSION_NAME}")
+                conn.setRequestProperty("Accept", "application/octet-stream")
+                val code = conn.responseCode
+                if (code !in setOf(301, 302, 303, 307, 308)) return consume(conn, code)
                 val location = conn.getHeaderField("Location")
+                if (location.isNullOrBlank() || hop >= MAX_REDIRECTS) throw IOException("下载跳转失败（HTTP $code）")
+                currentUrl = URL(currentUrl, location)
+            } finally {
+                cancellation.detach(conn)
                 conn.disconnect()
-                if (location.isNullOrBlank() || hop >= MAX_REDIRECTS) {
-                    throw IOException("下载跳转失败（HTTP $code）")
-                }
-                currentUrl = URL(parsed, location).toString()
-            } else {
-                return conn
             }
         }
         throw IOException("下载跳转次数过多")
     }
 
-    fun launchApkInstaller(context: Context, apkFile: File): InstallLaunchResult {
-        if (!apkFile.isFile || !hasZipMagicHeader(apkFile)) {
-            return InstallLaunchResult.Failed("安装包不存在或已损坏，请重新下载。")
+    internal data class ApkIdentity(val packageName: String, val versionCode: Long, val signers: Set<String>)
+    private class ApkVerificationException(message: String) : IOException(message)
+
+    @Suppress("DEPRECATION")
+    private fun PackageInfo.identity(): ApkIdentity {
+        val certificates = if (Build.VERSION.SDK_INT >= 28) signingInfo?.apkContentsSigners else signatures
+        val code = if (Build.VERSION.SDK_INT >= 28) longVersionCode else versionCode.toLong()
+        val signers = certificates.orEmpty().map { signature ->
+            MessageDigest.getInstance("SHA-256").digest(signature.toByteArray()).hex()
+        }.toSet()
+        return ApkIdentity(packageName, code, signers)
+    }
+
+    private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
+
+    @Suppress("DEPRECATION")
+    private fun verifyApk(context: Context, file: File, asset: ReleaseAsset) {
+        verifyOrDelete(file, asset) {
+            val pm = context.packageManager
+            val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+            val installed = pm.getPackageInfo(context.packageName, flags)
+            val archive = pm.getPackageArchiveInfo(file.absolutePath, flags)
+                ?: throw ApkVerificationException("无法读取 APK 包信息或签名")
+            installed.identity() to archive.identity()
+        }
+    }
+
+    internal fun verifyOrDelete(file: File, asset: ReleaseAsset, identities: () -> Pair<ApkIdentity, ApkIdentity>) {
+        try {
+            val length = file.length()
+            if (!file.isFile || length !in 1..MAX_APK_BYTES || (asset.sizeBytes > 0 && asset.sizeBytes != length))
+                throw ApkVerificationException("安装包长度与发布记录不符或文件已损坏")
+            if (asset.sha256.isNotEmpty()) {
+                val digest = MessageDigest.getInstance("SHA-256")
+                file.inputStream().use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        digest.update(buffer, 0, n)
+                    }
+                }
+                val actual = digest.digest().hex()
+                if (asset.sha256.any { !it.equals(actual, ignoreCase = true) })
+                    throw ApkVerificationException("安装包 SHA-256 与发布记录不符")
+            }
+            val (installed, archive) = identities()
+            if (archive.packageName != installed.packageName) throw ApkVerificationException("安装包包名与当前应用不符")
+            if (archive.versionCode <= installed.versionCode) throw ApkVerificationException("安装包版本码未高于当前版本")
+            if (archive.signers.isEmpty() || archive.signers != installed.signers)
+                throw ApkVerificationException("安装包签名与已安装应用不一致")
+        } catch (e: Exception) {
+            if (file.exists() && !file.delete()) throw IOException("校验失败且无法删除安装包缓存", e)
+            if (e is ApkVerificationException) throw e
+            throw IOException("无法完成安装包校验，请重新下载", e)
+        }
+    }
+
+    suspend fun launchApkInstaller(context: Context, release: ReleaseInfo, apkFile: File): InstallLaunchResult {
+        val asset = release.apkAsset ?: return InstallLaunchResult.Failed("本次发布缺少适用的安装包")
+        try {
+            withContext(Dispatchers.IO) { verifyApk(context, apkFile, asset) }
+        } catch (e: IOException) {
+            return InstallLaunchResult.Failed(e.message.orEmpty())
         }
         if (!context.packageManager.canRequestPackageInstalls()) {
             return InstallLaunchResult.NeedsUnknownSourcesPermission
@@ -409,19 +559,5 @@ internal object AppUpdater {
         val cleanTag = tag.replace(Regex("[^0-9A-Za-z._-]"), "_").take(24)
         val cleanAsset = assetName.replace(Regex("[^0-9A-Za-z._-]"), "_").take(64)
         return "lumi_${cleanTag}_$cleanAsset".let { if (it.endsWith(".apk", ignoreCase = true)) it else "$it.apk" }
-    }
-
-    private fun hasZipMagicHeader(file: File): Boolean {
-        if (file.length() < 4L) return false
-        return runCatching {
-            file.inputStream().use { input ->
-                val header = ByteArray(4)
-                input.read(header) == 4 &&
-                    header[0] == 0x50.toByte() &&
-                    header[1] == 0x4B.toByte() &&
-                    header[2] == 0x03.toByte() &&
-                    header[3] == 0x04.toByte()
-            }
-        }.getOrDefault(false)
     }
 }

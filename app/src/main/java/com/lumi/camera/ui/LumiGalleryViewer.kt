@@ -1,7 +1,17 @@
 package com.lumi.camera.ui
 
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.ComponentName
+import android.content.Context
+import android.content.IntentFilter
 import android.content.Intent
-import android.graphics.Bitmap
+import android.os.Build
+import android.service.chooser.ChooserResult
+import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
+import androidx.compose.runtime.DisposableEffect
+import java.util.UUID
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -54,7 +64,6 @@ import androidx.compose.ui.window.DialogProperties
 import com.lumi.camera.gallery.GalleryPhotoItem
 import com.lumi.camera.gallery.LumiGalleryStore
 import com.lumi.camera.gallery.PhotoExifInfo
-import com.lumi.camera.vision.PostShotRecrop
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -72,6 +81,7 @@ internal fun LumiGalleryViewerDialog(
         return
     }
     val context = LocalContext.current
+    val sharePhoto = rememberPhotoChooser(onSharePhoto)
     val safeInitial = initialIndex.coerceIn(0, photos.lastIndex)
     val pagerState = rememberPagerState(initialPage = safeInitial, pageCount = { photos.size })
     var showExif by remember { mutableStateOf(true) }
@@ -152,6 +162,9 @@ internal fun LumiGalleryViewerDialog(
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Medium,
                     )
+                    if (photos.size == LumiGalleryStore.MAX_ITEMS) {
+                        Text("仅显示最近 ${LumiGalleryStore.MAX_ITEMS} 张", color = LumiColors.TextSecondary, fontSize = 11.sp)
+                    }
                     val dateText = currentItem.formattedDate()
                     if (dateText.isNotBlank()) {
                         Text(
@@ -208,15 +221,7 @@ internal fun LumiGalleryViewerDialog(
                     )
                     GalleryActionChip(
                         label = "分享",
-                        onClick = {
-                            onSharePhoto(currentItem)
-                            val share = Intent(Intent.ACTION_SEND).apply {
-                                type = "image/jpeg"
-                                putExtra(Intent.EXTRA_STREAM, currentItem.uri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            context.startActivity(Intent.createChooser(share, "分享照片"))
-                        },
+                        onClick = { sharePhoto(currentItem) },
                     )
                     GalleryActionChip(
                         label = "删除",
@@ -261,16 +266,53 @@ internal fun LumiGalleryViewerDialog(
 }
 
 @Composable
+private fun rememberPhotoChooser(onChosen: (GalleryPhotoItem) -> Unit): (GalleryPhotoItem) -> Unit {
+    val context = LocalContext.current
+    val callback by rememberUpdatedState(onChosen)
+    val action = remember { "${context.packageName}.SHARE_CHOSEN.${UUID.randomUUID()}" }
+    var pendingPhoto by remember { mutableStateOf<GalleryPhotoItem?>(null) }
+    var sender by remember { mutableStateOf<PendingIntent?>(null) }
+    DisposableEffect(context, action) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                val photo = pendingPhoto ?: return
+                if (intent.getLongExtra("photo_id", -1) != photo.id) return
+                val selected = if (Build.VERSION.SDK_INT >= 35) {
+                    intent.getParcelableExtra(Intent.EXTRA_CHOOSER_RESULT, ChooserResult::class.java)?.selectedComponent
+                } else null
+                if (selected != null || IntentCompat.getParcelableExtra(intent,
+                        Intent.EXTRA_CHOSEN_COMPONENT, ComponentName::class.java) != null) callback(photo)
+                pendingPhoto = null
+            }
+        }
+        ContextCompat.registerReceiver(context, receiver, IntentFilter(action), ContextCompat.RECEIVER_NOT_EXPORTED)
+        onDispose {
+            sender?.cancel()
+            context.unregisterReceiver(receiver)
+        }
+    }
+    return { photo ->
+        pendingPhoto = photo
+        val flags = PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_ONE_SHOT or
+            (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+        val result = PendingIntent.getBroadcast(context, 0,
+            Intent(action).setPackage(context.packageName).putExtra("photo_id", photo.id), flags)
+        sender = result
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "image/jpeg"
+            putExtra(Intent.EXTRA_STREAM, photo.uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(share, "分享照片", result.intentSender))
+    }
+}
+
+@Composable
 private fun ZoomableGalleryPage(
     item: GalleryPhotoItem,
     onZoomedChange: (Boolean) -> Unit,
 ) {
-    val context = LocalContext.current
-    val bitmap by produceState<Bitmap?>(null, item.uri) {
-        value = withContext(Dispatchers.IO) {
-            PostShotRecrop.loadPreviewBitmap(context, item.uri, maxEdge = 1600)
-        }
-    }
+    val preview = galleryPreview(item.uri, 1600)
     var scale by remember(item.uri) { mutableFloatStateOf(1f) }
     var offset by remember(item.uri) { mutableStateOf(Offset.Zero) }
     val latestOnZoomedChange by rememberUpdatedState(onZoomedChange)
@@ -324,7 +366,7 @@ private fun ZoomableGalleryPage(
             },
         contentAlignment = Alignment.Center,
     ) {
-        val bmp = bitmap
+        val bmp = (preview as? GalleryPreview.Loaded)?.bitmap
         if (bmp != null) {
             Image(
                 bitmap = bmp.asImageBitmap(),
@@ -341,7 +383,7 @@ private fun ZoomableGalleryPage(
             )
         } else {
             Spacer(Modifier.height(1.dp))
-            Text("加载照片中…", color = LumiColors.TextMuted, fontSize = 12.sp)
+            Text(if (preview == GalleryPreview.Failed) "照片无法读取，可能已删除或损坏" else "加载照片中…", color = LumiColors.TextMuted, fontSize = 12.sp)
         }
     }
 }

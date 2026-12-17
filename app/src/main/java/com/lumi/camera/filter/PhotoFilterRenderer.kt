@@ -1,6 +1,6 @@
 package com.lumi.camera.filter
 
-import android.content.ContentValues
+import com.lumi.camera.gallery.GalleryJpeg
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -14,10 +14,9 @@ import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
 import android.opengl.GLES20
 import android.opengl.GLUtils
-import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
 import android.util.Log
+import com.lumi.camera.camera.Extent
+import com.lumi.camera.camera.FrameGeometry
 import com.lumi.camera.camera.CaptureAspectRatio
 import java.io.ByteArrayInputStream
 import java.nio.ByteBuffer
@@ -32,54 +31,32 @@ internal object PhotoFilterRenderer {
         0f, 0f, 0f, 1f,
     )
 
-    private val PRESERVED_EXIF_TAGS = listOf(
-        ExifInterface.TAG_DATETIME,
-        ExifInterface.TAG_DATETIME_ORIGINAL,
-        ExifInterface.TAG_DATETIME_DIGITIZED,
-        ExifInterface.TAG_MAKE,
-        ExifInterface.TAG_MODEL,
-        ExifInterface.TAG_EXPOSURE_TIME,
-        ExifInterface.TAG_F_NUMBER,
-        ExifInterface.TAG_ISO_SPEED_RATINGS,
-        ExifInterface.TAG_FOCAL_LENGTH,
-        ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
-        ExifInterface.TAG_WHITE_BALANCE,
-        ExifInterface.TAG_FLASH,
-    )
+    data class SavedPhoto(val uri: Uri, val filterApplied: Boolean, val width: Int, val height: Int, val sampled: Boolean)
 
     fun saveFilteredJpeg(
         context: Context,
         jpegBytes: ByteArray,
         grade: FilterGrade,
-        mirrorHorizontal: Boolean,
-        fallbackRotationDegrees: Int = 0,
+        frame: FrameGeometry,
         aspectRatio: CaptureAspectRatio = CaptureAspectRatio.RATIO_3_4,
+        capturedAtMs: Long,
+        grainSeed: Float,
         filePrefix: String = "Lumi",
         acceptFrame: ((Bitmap) -> Boolean)? = null,
-    ): Uri? {
-        val exifMap = readExifTags(jpegBytes)
+    ): SavedPhoto? {
+        val exifMap = runCatching { GalleryJpeg.read(ByteArrayInputStream(jpegBytes)) }.getOrDefault(emptyMap())
         val rawOrientation = exifMap[ExifInterface.TAG_ORIENTATION]?.toIntOrNull()
             ?: ExifInterface.ORIENTATION_UNDEFINED
-        val orientation = if (rawOrientation == ExifInterface.ORIENTATION_UNDEFINED ||
-            (rawOrientation == ExifInterface.ORIENTATION_NORMAL && fallbackRotationDegrees != 0)) {
-            when ((fallbackRotationDegrees % 360 + 360) % 360) {
-                90 -> ExifInterface.ORIENTATION_ROTATE_90
-                180 -> ExifInterface.ORIENTATION_ROTATE_180
-                270 -> ExifInterface.ORIENTATION_ROTATE_270
-                else -> ExifInterface.ORIENTATION_NORMAL
-            }
-        } else {
-            rawOrientation
-        }
-
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
-        var sample = 1
-        while (max(bounds.outWidth, bounds.outHeight) / sample > MAX_RENDER_EDGE) {
-            sample *= 2
-        }
+        val encoded = Extent(bounds.outWidth, bounds.outHeight)
+        val output = decodedPhotoGeometry(frame, encoded, encoded, rawOrientation, aspectRatio).crop
+        // Free heap already accounts for JPEGs queued behind this shot. Leave room for new callbacks.
+        val runtime = Runtime.getRuntime()
+        val headroom = runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory())
+        val sample = renderSample(encoded, output.width, output.height, !grade.isIdentity, headroom / 2)
         val decoded = runCatching {
             BitmapFactory.decodeByteArray(
                 jpegBytes,
@@ -92,57 +69,38 @@ internal object PhotoFilterRenderer {
             )
         }.getOrNull() ?: return null
 
-        var upright: Bitmap? = null
-        var cropped: Bitmap? = null
+        var base = decoded
         var outputBitmap: Bitmap? = null
         return try {
-            upright = applyOrientationAndMirror(decoded, orientation, mirrorHorizontal)
-            if (upright !== decoded) decoded.recycle()
-
-            cropped = if (aspectRatio == CaptureAspectRatio.RATIO_1_1) {
-                val rect = aspectRatio.cropRectFor(upright.width, upright.height)
-                if (rect.width < upright.width || rect.height < upright.height) {
-                    Bitmap.createBitmap(upright, rect.left, rect.top, rect.width, rect.height).also {
-                        upright.recycle()
-                        upright = null
-                    }
-                } else {
-                    upright
-                }
-            } else {
-                upright
+            val geometry = decodedPhotoGeometry(frame, Extent(bounds.outWidth, bounds.outHeight),
+                Extent(decoded.width, decoded.height), rawOrientation, aspectRatio)
+            val crop = geometry.crop
+            val matrix = Matrix().apply {
+                postRotate(geometry.rotation.toFloat())
+                if (geometry.mirrored) postScale(-1f, 1f)
             }
-
-            val base = cropped!!
+            base = Bitmap.createBitmap(decoded, crop.left, crop.top, crop.width, crop.height, matrix, true)
+            if (base !== decoded) decoded.recycle()
             if (acceptFrame?.invoke(base) == false) return null
             outputBitmap = try {
-                if (grade.isIdentity) base else renderWithOffscreenGl(base, grade) ?: base
+                if (grade.isIdentity) base else renderWithOffscreenGl(base, grade, grainSeed) ?: base
             } catch (t: Throwable) {
                 Log.w("LumiFilter", "Offscreen GL photo filter failed, saving ungraded photo", t)
                 base
             }
 
-            writeToGallery(context, outputBitmap!!, exifMap, filePrefix)
+            SavedPhoto(GalleryJpeg.save(context, outputBitmap, exifMap, filePrefix, capturedAtMs),
+                filterApplied = outputBitmap !== base, outputBitmap.width, outputBitmap.height, sampled = sample > 1)
         } catch (t: Throwable) {
             Log.e("LumiFilter", "Photo filter/save failed", t)
             null
         } finally {
-            if (outputBitmap != null && outputBitmap !== cropped && outputBitmap !== upright && outputBitmap !== decoded && !outputBitmap.isRecycled) {
-                outputBitmap.recycle()
-            }
-            if (cropped != null && cropped !== upright && cropped !== decoded && !cropped.isRecycled) {
-                cropped.recycle()
-            }
-            if (upright != null && upright !== decoded && !upright.isRecycled) {
-                upright.recycle()
-            }
-            if (!decoded.isRecycled) {
-                decoded.recycle()
-            }
+            if (outputBitmap !== base) outputBitmap?.recycle()
+            base.recycle()
         }
     }
 
-    private fun renderWithOffscreenGl(source: Bitmap, grade: FilterGrade): Bitmap? {
+    private fun renderWithOffscreenGl(source: Bitmap, grade: FilterGrade, grainSeed: Float): Bitmap? {
         val width = source.width
         val height = source.height
         if (width <= 0 || height <= 0) return null
@@ -230,11 +188,11 @@ internal object PhotoFilterRenderer {
             GLES20.glViewport(0, 0, width, height)
             program.draw(
                 textureId = texId,
-                texMatrix = IDENTITY_MATRIX,
+                sampleMatrix = IDENTITY_MATRIX,
                 grade = grade,
                 width = width,
                 height = height,
-                seed = 7f,
+                seed = grainSeed,
             )
             GLES20.glFinish()
             if (GLES20.glGetError() != GLES20.GL_NO_ERROR) return null
@@ -258,107 +216,14 @@ internal object PhotoFilterRenderer {
         }
     }
 
-    private fun readExifTags(jpegBytes: ByteArray): Map<String, String> {
-        val result = LinkedHashMap<String, String>()
-        runCatching {
-            ExifInterface(ByteArrayInputStream(jpegBytes)).let { exif ->
-                result[ExifInterface.TAG_ORIENTATION] = exif.getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL,
-                ).toString()
-                for (tag in PRESERVED_EXIF_TAGS) {
-                    exif.getAttribute(tag)?.let { value -> result[tag] = value }
-                }
-            }
-        }
-        return result
+    internal fun renderSample(encoded: Extent, width: Int, height: Int, filtered: Boolean, budget: Long): Int {
+        val cropPixels = width.toLong() * height
+        val decodeBytes = (encoded.width.toLong() * encoded.height + cropPixels) * 4
+        // Base bitmap, texture, pbuffer, readback and output bitmap for the cropped frame.
+        val peakBytes = max(decodeBytes, cropPixels * if (filtered) 20L else 4L)
+        var sample = 1
+        while (max(width, height) > 4096L * sample ||
+            peakBytes / sample / sample > budget.coerceAtLeast(1024L * 1024)) sample *= 2
+        return sample
     }
-
-    private fun applyOrientationAndMirror(source: Bitmap, orientation: Int, mirrorHorizontal: Boolean): Bitmap {
-        val matrix = Matrix()
-        when (orientation) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
-            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
-            ExifInterface.ORIENTATION_TRANSPOSE -> { matrix.postRotate(90f); matrix.postScale(-1f, 1f) }
-            ExifInterface.ORIENTATION_TRANSVERSE -> { matrix.postRotate(270f); matrix.postScale(-1f, 1f) }
-        }
-        if (mirrorHorizontal) {
-            matrix.postScale(-1f, 1f)
-        }
-        if (matrix.isIdentity) return source
-        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
-    }
-
-    private fun writeToGallery(
-        context: Context,
-        bitmap: Bitmap,
-        exifMap: Map<String, String>,
-        filePrefix: String,
-    ): Uri? {
-        val tempFile = runCatching {
-            java.io.File.createTempFile("lumi_out_", ".jpg", context.cacheDir)
-        }.getOrNull() ?: return null
-        var insertedUri: Uri? = null
-        return try {
-            val compressed = tempFile.outputStream().use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 94, out)
-            }
-            if (!compressed) return null
-
-            // Write EXIF into the local staging JPEG so it works identically on API 26–36
-            // without reopening MediaStore URIs in "rw" mode across FUSE/OEM providers.
-            runCatching {
-                val exif = ExifInterface(tempFile.absolutePath)
-                exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
-                for (tag in PRESERVED_EXIF_TAGS) {
-                    exifMap[tag]?.let { value -> exif.setAttribute(tag, value) }
-                }
-                exif.saveAttributes()
-            }
-
-            val resolver = context.contentResolver
-            val displayName = "${filePrefix}_${System.currentTimeMillis()}.jpg"
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                if (Build.VERSION.SDK_INT >= 29) {
-                    put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Lumi")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                } else {
-                    @Suppress("DEPRECATION")
-                    val dir = java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Lumi")
-                    runCatching { dir.mkdirs() }
-                    @Suppress("DEPRECATION")
-                    put(MediaStore.Images.Media.DATA, java.io.File(dir, displayName).absolutePath)
-                }
-            }
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-            insertedUri = uri
-            val copied = resolver.openOutputStream(uri)?.use { out ->
-                tempFile.inputStream().use { input -> input.copyTo(out) }
-                true
-            } == true
-            if (!copied) {
-                runCatching { resolver.delete(uri, null, null) }
-                return null
-            }
-            if (Build.VERSION.SDK_INT >= 29) {
-                val publish = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
-                resolver.update(uri, publish, null, null)
-            }
-            insertedUri = null
-            uri
-        } catch (t: Throwable) {
-            insertedUri?.let { orphan -> runCatching { context.contentResolver.delete(orphan, null, null) } }
-            Log.w("LumiFilter", "Failed writing filtered JPEG to gallery", t)
-            null
-        } finally {
-            runCatching { tempFile.delete() }
-        }
-    }
-
-    private const val MAX_RENDER_EDGE = 4096
 }

@@ -7,11 +7,14 @@ import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import android.os.CancellationSignal
 import android.os.Build
 import android.util.Base64
 import android.util.JsonReader
 import android.util.JsonToken
 import android.util.Log
+import com.lumi.camera.camera.Crop
+import com.lumi.camera.vision.CaptureAxes
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -199,18 +202,30 @@ internal object ReferenceRecipeProtocol {
 }
 
 internal data class LoadedReferenceImage(
+    val sourceBitmap: Bitmap,
     val displayBitmap: Bitmap,
     val analysisJpeg: ByteArray,
     val compactCompareJpeg: ByteArray,
 )
 
 internal object ReferenceImageLoader {
+    fun captureCrop(width: Int, height: Int, ratio: Float): Crop {
+        val (w, h) = cropDimensions(width, height, ratio)
+        val left = (width - w) / 2
+        val top = (height - h) / 2
+        return Crop(left, top, left + w, top + h)
+    }
+
+    fun captureRatio(previewRatio: Float, axes: CaptureAxes) =
+        if (axes.sideways) 1f / previewRatio else previewRatio
+
     private const val MAX_DISPLAY_SIDE = 960
     private const val MAX_COPY_BYTES = 32L * 1024L * 1024L
 
-    fun load(context: Context, uri: Uri): LoadedReferenceImage? {
-        val display = decodeDisplayBitmap(context, uri) ?: return null
-        val safeDisplay = if (display.config == Bitmap.Config.ARGB_8888) {
+    fun load(context: Context, uri: Uri, viewportRatio: Float, cancel: CancellationSignal,
+        cached: Bitmap?): LoadedReferenceImage? {
+        val display = cached ?: decodeDisplayBitmap(context, uri, cancel) ?: return null
+        val upright = if (display.config == Bitmap.Config.ARGB_8888) {
             display
         } else {
             val copied = runCatching { display.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
@@ -218,6 +233,9 @@ internal object ReferenceImageLoader {
             copied ?: return null
         }
 
+        cancel.throwIfCanceled()
+        val crop = captureCrop(upright.width, upright.height, viewportRatio)
+        val safeDisplay = Bitmap.createBitmap(upright, crop.left, crop.top, crop.width, crop.height)
         val analysisBmp = scaleDown(safeDisplay, maxSide = 512)
         val analysisJpeg = compressJpeg(analysisBmp, quality = 76)
         if (analysisBmp !== safeDisplay) analysisBmp.recycle()
@@ -227,48 +245,64 @@ internal object ReferenceImageLoader {
         if (compareBmp !== safeDisplay) compareBmp.recycle()
 
         return LoadedReferenceImage(
+            sourceBitmap = upright,
             displayBitmap = safeDisplay,
             analysisJpeg = analysisJpeg,
             compactCompareJpeg = compareJpeg,
         )
     }
 
-    private fun decodeDisplayBitmap(context: Context, uri: Uri): Bitmap? {
-        // Primary path (API 28+): single-pass ImageDecoder natively handles HEIC/HEIF/HDR/AVIF
-        // and EXIF rotation without reopening single-use content streams multiple times.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val decoded = runCatching {
-                val source = ImageDecoder.createSource(context.contentResolver, uri)
-                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                    decoder.isMutableRequired = false
-                    val w = info.size.width
-                    val h = info.size.height
-                    val longest = max(w, h)
-                    if (longest > MAX_DISPLAY_SIDE) {
-                        val ratio = MAX_DISPLAY_SIDE.toFloat() / longest.toFloat()
-                        decoder.setTargetSize(
-                            (w * ratio).roundToInt().coerceAtLeast(1),
-                            (h * ratio).roundToInt().coerceAtLeast(1),
-                        )
-                    }
-                }
-            }.onFailure {
-                Log.w("LumiRef", "ImageDecoder failed (${uri.scheme}), falling back to temp-file decode", it)
-            }.getOrNull()
-            if (decoded != null) return decoded
-        }
+    internal fun cropDimensions(width: Int, height: Int, ratio: Float): Pair<Int, Int> =
+        (height * ratio).roundToInt().coerceIn(1, width) to (width / ratio).roundToInt().coerceIn(1, height)
 
-        // Universal single-read fallback: copy stream once into cache so OEM/WeChat/PhotoPicker
-        // single-use URIs never fail on a second openInputStream() call.
+    private fun decodeDisplayBitmap(context: Context, uri: Uri, cancel: CancellationSignal): Bitmap? {
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                val source = ImageDecoder.createSource(java.util.concurrent.Callable {
+                    checkNotNull(context.contentResolver.openTypedAssetFileDescriptor(uri, "image/*", null, cancel)).also { fd ->
+                        cancel.setOnCancelListener { runCatching { fd.close() } }
+                    }
+                })
+                return decodeSoftware(source)
+            } catch (_: Exception) {
+                cancel.throwIfCanceled()
+            } finally {
+                cancel.setOnCancelListener(null)
+            }
+        }
         val tempFile = runCatching {
             File.createTempFile("lumi_ref_", ".img", context.cacheDir)
         }.getOrNull() ?: return null
         return try {
-            val copied = copyUriToFile(context, uri, tempFile)
-            if (!copied) {
-                Log.w("LumiRef", "Unable to open/copy reference URI stream (${uri.scheme})")
-                return null
+            val afd = context.contentResolver.openAssetFileDescriptor(uri, "r", cancel) ?: return null
+            afd.use {
+                val input = it.createInputStream()
+                cancel.setOnCancelListener { runCatching { input.close() } }
+                try {
+                    input.use { stream ->
+                        tempFile.outputStream().use { output ->
+                            val buffer = ByteArray(16 * 1024)
+                            var size = 0L
+                            while (true) {
+                                cancel.throwIfCanceled()
+                                val n = stream.read(buffer)
+                                if (n < 0) break
+                                size += n
+                                if (size > MAX_COPY_BYTES) return null
+                                output.write(buffer, 0, n)
+                            }
+                        }
+                    }
+                } finally {
+                    cancel.setOnCancelListener(null)
+                }
+            }
+            cancel.throwIfCanceled()
+            if (Build.VERSION.SDK_INT >= 28) {
+                val bitmap = runCatching {
+                    decodeSoftware(ImageDecoder.createSource(tempFile))
+                }.getOrNull()
+                if (bitmap != null) return bitmap
             }
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(tempFile.absolutePath, bounds)
@@ -301,48 +335,15 @@ internal object ReferenceImageLoader {
         }
     }
 
-    private fun copyUriToFile(context: Context, uri: Uri, dest: File): Boolean {
-        val resolver = context.contentResolver
-        val copiedFromStream = runCatching {
-            resolver.openInputStream(uri)?.use { input ->
-                dest.outputStream().use { output ->
-                    val buf = ByteArray(16 * 1024)
-                    var total = 0L
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        if (n == 0) continue
-                        total += n
-                        if (total > MAX_COPY_BYTES) return false
-                        output.write(buf, 0, n)
-                    }
-                    total > 0L
-                }
-            } ?: false
-        }.getOrDefault(false)
-        if (copiedFromStream) return true
-
-        // Some OEM providers expose openAssetFileDescriptor even when openInputStream fails.
-        return runCatching {
-            resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
-                afd.createInputStream().use { input ->
-                    dest.outputStream().use { output ->
-                        val buf = ByteArray(16 * 1024)
-                        var total = 0L
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            if (n == 0) continue
-                            total += n
-                            if (total > MAX_COPY_BYTES) return false
-                            output.write(buf, 0, n)
-                        }
-                        total > 0L
-                    }
-                }
-            } ?: false
-        }.getOrDefault(false)
-    }
+    @androidx.annotation.RequiresApi(28)
+    private fun decodeSoftware(source: ImageDecoder.Source): Bitmap =
+        ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val size = info.size
+            val scale = minOf(1f, MAX_DISPLAY_SIDE.toFloat() / max(size.width, size.height))
+            decoder.setTargetSize((size.width * scale).roundToInt().coerceAtLeast(1),
+                (size.height * scale).roundToInt().coerceAtLeast(1))
+        }
 
     private fun applyExifOrientation(src: Bitmap, orientation: Int): Bitmap {
         val matrix = Matrix()
@@ -372,7 +373,7 @@ internal object ReferenceImageLoader {
 
     private fun compressJpeg(bmp: Bitmap, quality: Int): ByteArray {
         val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        check(bmp.compress(Bitmap.CompressFormat.JPEG, quality, out))
         return out.toByteArray()
     }
 }
