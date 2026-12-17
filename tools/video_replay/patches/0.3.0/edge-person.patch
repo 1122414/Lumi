@@ -1,0 +1,195 @@
+diff --git a/app/src/main/java/com/lumi/camera/shotplan/ChatProtocol.kt b/app/src/main/java/com/lumi/camera/shotplan/ChatProtocol.kt
+--- a/app/src/main/java/com/lumi/camera/shotplan/ChatProtocol.kt
++++ b/app/src/main/java/com/lumi/camera/shotplan/ChatProtocol.kt
+@@ -52,7 +52,7 @@
+             append(candidates.joinToString("，") { "${it.id}号(${it.displayLabel}${if (it.userPicked) "·用户已点选★" else ""})" })
+             append("。类型仅供参考，按实景命名")
+             if (target != null) {
+-                if (!target.userPicked) append("。前景主角已确定，远处路人不加入构图")
++                if (!target.userPicked) append("。前景主角已确定，忽略未选中的路人")
+                 append("。请务必选 candidate=${target.id}，返回\"candidate\":${target.id}。")
+             } else {
+                 append("。优先选已有编号并填简称name。只有主角确实漏检才填candidate=0及$free")
+diff --git a/app/src/main/java/com/lumi/camera/shotplan/SubjectCandidates.kt b/app/src/main/java/com/lumi/camera/shotplan/SubjectCandidates.kt
+--- a/app/src/main/java/com/lumi/camera/shotplan/SubjectCandidates.kt
++++ b/app/src/main/java/com/lumi/camera/shotplan/SubjectCandidates.kt
+@@ -129,6 +129,49 @@
+     }
+ }
+
++// Keep just the preceding detection on this analyzer. No images or IDs leave the session.
++internal class PortraitContinuity {
++    private data class Sample(val geometry: FrameGeometry, val timeNs: Long, val sinceNs: Long,
++        val faces: Map<Int, FaceBox>)
++    private var last: Sample? = null
++
++    // The detector already supplies upright photo coordinates. Only infer an entrant when
++    // every previous member is still matched and has stayed in place across multiple reads.
++    fun observe(geometry: FrameGeometry, timeNs: Long, faces: List<TrackedFace>): Set<Int> {
++        val before = last
++        last = null
++        if (faces.isEmpty()) return emptySet()
++        val current = faces.associate { (it.id ?: return emptySet()) to it.box }
++        if (current.size != faces.size) return emptySet()
++        last = Sample(geometry, timeNs, timeNs, current)
++        if (before == null || before.geometry != geometry ||
++            timeNs - before.timeNs !in 1..600_000_000L) return emptySet()
++        for ((id, old) in before.faces) {
++            val now = current[id] ?: return emptySet()
++            if (now.center.distance(old.center) > .06 ||
++                (now.right - now.left) / (old.right - old.left) !in .78..1.28) return emptySet()
++        }
++        if (before.faces.size == current.size) {
++            last = Sample(geometry, timeNs, before.sinceNs, current)
++            return emptySet()
++        }
++        if (before.timeNs - before.sinceNs < 180_000_000L) return emptySet()
++        val newcomer = current.filterKeys { it !in before.faces }.values.singleOrNull() ?: return emptySet()
++        val left = newcomer.left <= .025 && newcomer.center.x <= .12
++        val right = newcomer.right >= .975 && newcomer.center.x >= .88
++        if (!left && !right) return emptySet()
++        val originals = before.faces.keys.map { current.getValue(it) }
++        val entrantWidth = newcomer.right - newcomer.left
++        if (originals.none { entrantWidth / (it.right - it.left) in 0.65..1.55 }) return emptySet()
++        val group = SubjectCandidates.unionOf(originals) ?: return emptySet()
++        val gap = if (left) group.left - newcomer.right else newcomer.left - group.right
++        if (group.center.x !in 0.28..0.72 || gap < .055) return emptySet()
++        // Keep the last clean sample as the deadline. Repeated reads cannot extend it.
++        last = before
++        return before.faces.keys
++    }
++}
++
+ internal object SubjectCandidates {
+     const val MIN_BODY_CONFIDENCE = 0.65f
+     const val MAX_CANDIDATES = 4
+@@ -204,6 +247,7 @@
+         legs: LowerBodyEvidence? = null,
+         trackedFaces: List<TrackedFace> = emptyList(),
+         forReconfirmation: Boolean = false,
++        establishedIds: Set<Int> = emptySet(),
+         probe: ((Uv) -> ForegroundMask?)? = null,
+     ): List<SubjectCandidate> {
+         val byBox = trackedFaces.groupBy { it.box }
+@@ -245,7 +289,13 @@
+         }
+
+         val supported = people.filter { it.associatedFace != null || it.trustedBody }
+-        val near = foregroundPeople(supported)
++        val byScale = foregroundPeople(supported)
++        val near = if (byScale.size == supported.size && tapUv == null && !forReconfirmation &&
++            establishedIds.isNotEmpty() && supported.size == establishedIds.size + 1 &&
++            supported.all { it.associatedTrackingId != null }) {
++            supported.filter { it.associatedTrackingId in establishedIds }
++                .takeIf { members -> members.mapNotNull { it.associatedTrackingId }.toSet() == establishedIds } ?: byScale
++        } else byScale
+         val separated = near.size < supported.size
+         val raw = people.map { person ->
+             if (separated && person == near.singleOrNull()) person.copy(foregroundPortrait = true) else person
+diff --git a/app/src/main/java/com/lumi/camera/vision/CompositionAnalyzer.kt b/app/src/main/java/com/lumi/camera/vision/CompositionAnalyzer.kt
+--- a/app/src/main/java/com/lumi/camera/vision/CompositionAnalyzer.kt
++++ b/app/src/main/java/com/lumi/camera/vision/CompositionAnalyzer.kt
+@@ -42,6 +42,7 @@
+ import com.lumi.camera.shotplan.SelectedSubject
+ import com.lumi.camera.shotplan.SubjectCandidate
+ import com.lumi.camera.shotplan.SubjectCandidates
++import com.lumi.camera.shotplan.PortraitContinuity
+
+ import java.util.concurrent.Executors
+ import java.util.concurrent.TimeUnit
+@@ -246,6 +247,7 @@
+     @Volatile var expectedZoom = 1f
+     val poseRequests = PoseRequestSlot(SystemClock::elapsedRealtimeNanos)
+     private var lastProactiveFaceCheckNs = 0L
++    private val portraitContinuity = PortraitContinuity()
+     private var lastFilterPreviewNs = 0L
+     private var lastDetectorReconfirmNs = 0L
+
+@@ -335,6 +337,8 @@
+                     val captureFaces = rawFaces.mapNotNull { f ->
+                         captureFrame.visibleBox(f.boundingBox, detectorRotation, requireCenter = true)?.let { b -> TrackedFace(f.trackingId, b, f.headEulerAngleY, f.headEulerAngleX) }
+                     }
++                    val established = if (sampleFaces) portraitContinuity.observe(captureFrame, captured, captureFaces)
++                        else emptySet()
+                     val trackedFaces = captureFaces.map { it.copy(box = axes.inverse.box(it.box)) }
+                     val faceBoxes = trackedFaces.map { it.box }
+                     val primaryBox = when {
+@@ -415,7 +419,8 @@
+                         } else null
+                         var measured: ForegroundMask? = null
+                         candidates = SubjectCandidates.build(captureFaces.map { it.box }, objectBoxes, tapPoint, mpObjects,
+-                            poseBounds?.box, poseBounds?.legs, captureFaces, forReconfirmation = token.selection != null) { point ->
++                            poseBounds?.box, poseBounds?.legs, captureFaces, forReconfirmation = token.selection != null,
++                            establishedIds = established) { point ->
+                             if (SystemClock.elapsedRealtimeNanos() >= token.deadlineNs) null
+                             else budget.run(pixels, axes.inverse.point(point), segmenter::segment).also { measured = it }?.rotated(axes, point)
+                         }
+diff --git a/app/src/test/java/com/lumi/camera/shotplan/RecognitionAccuracyTest.kt b/app/src/test/java/com/lumi/camera/shotplan/RecognitionAccuracyTest.kt
+--- a/app/src/test/java/com/lumi/camera/shotplan/RecognitionAccuracyTest.kt
++++ b/app/src/test/java/com/lumi/camera/shotplan/RecognitionAccuracyTest.kt
+@@ -73,6 +73,65 @@
+             assertEquals(expected.box, chosen.box)
+             assertEquals(1, count)
+         }
++    }
++
++    @Test fun aNewFaceAtTheEdgeDoesNotRedefineAnEstablishedPortraitOrGroup() {
++        val outsider = TrackedFace(9, FaceBox(.865,.25,.995,.40))
++        val one = listOf(TrackedFace(7, FaceBox(.43,.24,.57,.40)))
++        val pair = listOf(TrackedFace(7, FaceBox(.26,.24,.40,.40)),
++            TrackedFace(8, FaceBox(.55,.24,.69,.40)))
++        for (original in listOf(one, pair)) {
++            val history = PortraitContinuity()
++            val all = listOf(outsider) + original.reversed()
++            fun seen(ms: Long, people: List<TrackedFace>) =
++                history.observe(frame.geometry, ms * 1_000_000, people)
++            assertTrue(seen(0,original).isEmpty())
++            assertTrue(seen(240,original).isEmpty())
++            val ids = original.mapNotNull { it.id }.toSet()
++            assertEquals(ids,seen(320,all))
++            val prior = seen(540,all)
++            assertEquals(ids,prior)
++            val scene = frame.copy(faces=all.map { it.box },trackedFaces=all)
++            fun picks(tap: Uv? = null, known: Set<Int> = prior) = SubjectCandidates.build(scene.faces,
++                emptyList(),tap,trackedFaces=all,establishedIds=known)
++            val choices = picks()
++            val selected = advice(choices,scene)!!.candidate!!
++            assertEquals(ids,CandidateSelection.memberIds(selected,scene))
++            assertEquals(selected,SubjectCandidates.framingSubject(choices))
++            assertFalse(selected.userPicked)
++            val full = choices.single { it.members.size == all.size }
++            val response = mapOf("candidate" to full.id,"choice" to "group_balance","reason" to "合影")
++            assertTrue(Recommendation.evaluateCandidate(response,choices) is PlanResult.Rejected)
++            assertTrue(Recommendation.evaluateCandidate(response,choices.map { it.copy(userPicked=it==full) })
++                is PlanResult.Accepted)
++            assertEquals(9,picks(outsider.box.center).first().associatedTrackingId)
++            val expired = seen(841,all)
++            assertTrue(expired.isEmpty())
++            assertEquals(all.size,picks(known=expired).first().members.size)
++        }
++    }
++
++    @Test fun doNotInferAStrangerFromOneFrameOrWhenTheOriginalPersonMoves() {
++        val original = TrackedFace(1,FaceBox(.43,.21,.57,.37))
++        val entering = TrackedFace(2,FaceBox(.01,.22,.15,.38))
++        fun observe(first: TrackedFace = original, other: TrackedFace = entering,
++            prior: Boolean = true, rotated: Boolean = false, dropped: Boolean = false): Set<Int> {
++            val tracker = PortraitContinuity()
++            if (prior) tracker.observe(frame.geometry,0,listOf(original))
++            tracker.observe(frame.geometry,300_000_000,listOf(original))
++            if (dropped) tracker.observe(frame.geometry,350_000_000,emptyList())
++            return tracker.observe(if (rotated) frame.geometry.copy(rotation=90) else frame.geometry,
++                400_000_000,listOf(first,other))
++        }
++        assertEquals(setOf(1),observe())
++        assertTrue(observe(prior=false).isEmpty())
++        assertTrue(observe(rotated=true).isEmpty())
++        assertTrue(observe(dropped=true).isEmpty())
++        assertTrue(observe(first=original.copy(id=3)).isEmpty())
++        assertTrue(observe(first=original.copy(box=FaceBox(.60,.21,.74,.37))).isEmpty())
++        assertTrue(observe(other=entering.copy(id=null)).isEmpty())
++        assertTrue(observe(other=entering.copy(id=1)).isEmpty())
++        assertTrue(observe(other=entering.copy(box=FaceBox(.23,.22,.37,.38))).isEmpty())
+     }
+
+     @Test fun distantBystanderDoesNotChangeThePortraitOrTakeOverOnRefinement() {

@@ -16,6 +16,14 @@
 
 G 版的一次调试回放中，双人场景的请求和响应都标为 `workbuddy/deepseek-v4.1-flash`，1108 毫秒返回 `group_balance`，有接收记录却缺少首次显示时间。另一段 1713 毫秒返回 `keep`，应用侧已超时。户外全身片在检测阶段就超时，没有模型请求。这三段都没有自动成片。检测日志有超时且当时也在构建，不能由这次回放推断正常手机上的延迟或模型收益。复核时分开看 `trace1.json` 的请求与返回、应用接收、首次显示、就绪和相册 JPEG。
 
+### 区分边缘路人、可裁干扰和横线穿头
+
+同距离的两张脸不能仅凭大小判定是否合影。H 版沿用已有检测的短时跟踪号和位置。只有原成员稳定、均在场且唯一新脸紧贴画边时，才在重新推荐中保留原成员的优先级。窗口从最后一次没有新脸的读数开始，不能被连续出现的新脸续期。相机刚打开、此前未采样、跟踪号变化时，回到通常的选人逻辑。保留全员选项和手动重选。它不改变正在执行的拍摄计划或身份要求。见 [H 版第三步](../../../tools/video_replay/patches/0.3.0/README.md#h-版第三步--同距离的人刚从边缘入镜) 与 `RecognitionAccuracyTest`。
+
+建议转镜头前，用 `FramingGeometry` 和 `RotationProjection` 检查主角安全范围和干扰在预测成片中的位置。仅用背景纹理会把树林或整组人像误当成需要侧移的场景。横屏测试同时旋转取景像素、人脸和手机姿态，姿态漏转会让调平提示遮住预期结果。横线与人头重叠时需要改变机位高度，方向取决于远处的线与选中脸的位置。冲突或方向不清时只提醒检查，不能用上一次的方向指挥当前画面。
+
+验证边界见 `PhaseBCompositionTest`、`ViewportAndMeteringTest`、`CompatibilityAndGuidanceTest` 和 `CaptureReadinessTest`。这些对照覆盖受控像素、跟踪时间序列和界面状态，不能预测转动后才进入画面的背景，也不能把模拟器静态机位视为真实的侧移或升降。
+
 ### 保持已有构图
 
 用 [KeepPortraitTest](../../../app/src/test/java/com/lumi/camera/shotplan/KeepPortraitTest.kt) 中的 `slightScaleChangesDoNotMoveAStationaryPortraitOutOfAlignment` 固定相机、主体中心和四边，令尺度在 1.000、0.999、0.993、1.001 之间变化。旧逻辑仅在原尺度接受当前取景，轻微缩小时重新套用统一留白，脚边较紧的样本从 0° 跳到约 4.1°。这足以反复打断就绪计时。

@@ -94,3 +94,17 @@ git apply --reverse --check "$patches/height.patch"
 ```
 
 保留原有的强水平边界检测、身份和快门复核。只对本次选中的人脸检查，横线穿头时区分抬高和放低手机。横线经过中间、各成员结论冲突时不猜方向。横线移开后撤下旧提示。相机已经显示离线构图按钮，因此移除了成功时遮挡快门的离线配置提示，失败和断网消息仍保留。验证见 `ViewportAndMeteringTest`、`CaptureReadinessTest` 和 `CompatibilityAndGuidanceTest`。
+
+## H 版第三步 · 同距离的人刚从边缘入镜
+
+在第二步的副本应用 `edge-person.patch`，增量涉及 4 个文件。应用后 182 个文件汇总为 `8fc5dff708c422d76040836e83f866d01e194c9031519294f020d009bea0307a`。从 G 副本单独应用合并增量或从原浮动 0.3.0 副本开始按序应用，均已逐文件核对一致。
+
+```sh
+git apply --check --whitespace=error "$patches/edge-person.patch" &&
+git apply --whitespace=error "$patches/edge-person.patch" &&
+git apply --reverse --check "$patches/edge-person.patch"
+```
+
+仅在有既往检测时使用。原来的一个人或一组人至少两次被稳定识别，记录跨度达到 180 毫秒。新入镜者必须只有一位，脸与先前人物大小相近、贴着画面一侧且与原主角分开。最后一次只看到原成员后的 600 毫秒内，重新请求构图仍优先原成员。新人的连续出现不续期，原成员缺失、跟踪号不可靠、换取景方向或主动点选会放弃该判断。既定构图的跟踪与自动快门复核保持原规则。见 `RecognitionAccuracyTest` 中 `aNewFaceAtTheEdgeDoesNotRedefineAnEstablishedPortraitOrGroup` 和 `doNotInferAStrangerFromOneFrameOrWhenTheOriginalPersonMoves`。
+
+三个阶段最后一次检查均通过。H 版执行 `:app:testDebugUnitTest :app:assembleDebug :app:lintDebug`，473 项单测，0 项跳过，lint 0 错误、47 条警告。G 到 H 的合并补丁 SHA-256 为 `220792b4f4337c6ed6eb7a7a1efb6704c7e77e36392f1e849e8c14bacf18f068`，从原 0.3.0 开始的完整补丁为 `ef48bbac00172f60ca0ed0667a2f6f1760c50f505eedc799948b2fafbd7f0c39`。两份均经过应用和反向检查。
