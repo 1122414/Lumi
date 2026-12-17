@@ -16,7 +16,7 @@ from xml.etree import ElementTree
 
 import cv2
 
-from scenes import QUICK_EXIT, SCENES, compare_photo, failures, measure, prepare, reference_at, sha256
+from scenes import QUICK_EXIT, SCENES, STANDING_REFERENCE, compare_photo, failures, measure, prepare, reference_at, sha256
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -173,6 +173,19 @@ def gallery_photos(adb):
     return {p for p in names if re.fullmatch(r"Lumi_\d+\.jpg", p)}
 
 
+def capture_failed(logs):
+    return any(msg in logs for msg in ("Portrait capture failed", "Automatic capture failed", "Save failed",
+                                       "Filtered capture failed", "Unable to start capture",
+                                       "Unable to start filtered capture"))
+
+
+def photo_timeline(saved, clock, scans):
+    # CameraSession puts the request's wall clock in the filename. Neither time measures exposure.
+    return [dict(file=name, submitted=round(int(name[5:-4]) / 1000 - clock, 3),
+                 firstSeenBy=next(scan["done"] for scan in scans if name in scan["files"]))
+            for name in sorted(saved)]
+
+
 def run_scene(adb, name, video, folder, *, viewfinder_only=False):
     scene = SCENES[name]
     folder.mkdir()
@@ -182,7 +195,7 @@ def run_scene(adb, name, video, folder, *, viewfinder_only=False):
     prepare(scene, BUILD / "sources", prepared)
     prepared.replace(video)
     reference = reference_at(video, min(scene.duration, 17)) if scene.leaves else None
-    standing = reference_at(video, scene.trigger) if name in (*QUICK_EXIT, "back", "jacket") else None
+    standing = reference_at(video, scene.trigger) if name in STANDING_REFERENCE else None
 
     def samples():
         names = adb("shell", *RUN_AS, "ls", "-1", SAMPLES).decode().splitlines()
@@ -191,6 +204,17 @@ def run_scene(adb, name, video, folder, *, viewfinder_only=False):
     initial = gallery_photos(adb)
     previous = None if viewfinder_only else samples()
     start = start_camera(adb)
+    clock_start = time.monotonic()
+    wall_time = int(adb("shell", "date", "+%s%3N").strip()) / 1000
+    clock_end = time.monotonic()
+    clock = wall_time - ((clock_start + clock_end) / 2 - start)
+    scans = []
+
+    def scan_gallery():
+        begin = time.monotonic() - start
+        names = gallery_photos(adb)
+        scans.append(dict(at=round(begin, 3), done=round(time.monotonic() - start, 3), files=sorted(names - initial)))
+        return names
 
     def at(t):
         time.sleep(max(0, start + t - time.monotonic()))
@@ -213,6 +237,8 @@ def run_scene(adb, name, video, folder, *, viewfinder_only=False):
         elapsed = round(time.monotonic() - start, 3)
         path.write_bytes(adb("exec-out", "screencap", "-p"))
         frames.append(dict(at=t, elapsed=elapsed, **measure(cv2.imread(str(path)), reference)))
+        if scene.leaves and 12 <= t <= 16:
+            scan_gallery()
 
     if name in QUICK_EXIT:
         screenshot(5.9)
@@ -227,7 +253,7 @@ def run_scene(adb, name, video, folder, *, viewfinder_only=False):
         for t in (scene.trigger + 1, 9, 10.5):
             screenshot(t)
     at(11.2)
-    early = gallery_photos(adb)
+    early = scan_gallery()
     if scene.manual and name not in QUICK_EXIT:
         if early != initial:
             raise ValueError("脚本按快门前已有新增照片")
@@ -251,7 +277,7 @@ def run_scene(adb, name, video, folder, *, viewfinder_only=False):
     if name == "replace":
         screenshot(25)
         screenshot(28)
-    late = gallery_photos(adb) - early if scene.leaves else set()
+    late = scan_gallery() - early if scene.leaves else set()
     if name == "replace":
         tap(29, 585, 1260)
         screenshot(31)
@@ -259,7 +285,7 @@ def run_scene(adb, name, video, folder, *, viewfinder_only=False):
         if current is not None:
             new = collect_sample(adb, folder, samples() - current, "reselected")
             reselected = (new.get("selected") or {}).get("person", False)
-    saved = gallery_photos(adb) - initial
+    saved = scan_gallery() - initial
     published = adb("shell", "content", "query", "--uri", "content://media/external/images/media",
                     "--projection", "_display_name:is_pending:relative_path").decode().splitlines()
     photo_checks = []
@@ -280,8 +306,8 @@ def run_scene(adb, name, video, folder, *, viewfinder_only=False):
     result = dict(videoSha256=sha256(video), viewfinderOnly=viewfinder_only,
                   photoChecks=photo_checks, portraitChecks=checks,
                   stagedPhotos=sum(f.startswith("lumi_auto_") for f in staged),
-                  captureFailure=any(msg in logs for msg in ("Portrait capture failed", "Save failed",
-                                                            "Filtered capture failed", "Unable to start capture")),
+                  captureFailure=capture_failed(logs), clockSampleSeconds=round(clock_end - clock_start, 3),
+                  galleryScans=scans, photoTimeline=photo_timeline(saved, clock, scans),
                   frames=frames, photos=sorted(saved), latePhotos=sorted(late), endText=end_text, reselected=reselected)
     if sample is not None:
         result.update(subject=(sample.get("selected") or {}).get("name"),

@@ -39,6 +39,7 @@ TABLE_CROP = "crop=324:432:288:0,scale=540:720"
 MARGIN_CROP = "crop=324:432:236:0,scale=540:720"
 WALK_CROP = "crop=324:432:326:0,scale=540:720"
 QUICK_EXIT = ("walk-out", "back-out", "manual-out")
+STANDING_REFERENCE = (*QUICK_EXIT, "back", "jacket", "dark")
 SCENES = {
     "exit": Scene(HALL, 7, 17, leaves=True),
     "side": Scene(HALL, 7, 17, "crop=324:432:262:0,scale=540:720", trigger=4.5, leaves=True),
@@ -139,10 +140,10 @@ def center_pose_strokes(preview) -> int:
     return int(np.count_nonzero(sample(0) - np.maximum(sample(-5), sample(5)) > 16))
 
 
-def measure(image, reference=None) -> dict:
+def measure(image, reference=None, *, preview_rows=slice(144, 1104)) -> dict:
     if image is None or image.shape[:2] != (1440, 720):
         raise ValueError("回放需要 720 × 1440 的模拟器截图")
-    preview = image[144:1104]
+    preview = image[preview_rows]
     # MainActivity draws the outline with 0xFF46A9FF. Screenshots are lossless BGR.
     blue = cv2.inRange(preview, (252, 166, 67), (255, 172, 73))
     green = cv2.inRange(image[60:127, 530:600], (100, 134, 0), (194, 255, 75))
@@ -200,7 +201,7 @@ def failures(name: str, result: dict) -> list[str]:
     shots = len(result["photos"])
     if shots > 1 or ((scene.manual or name == "back") and shots != 1) or (name == "empty" and shots):
         errors.append(f"快门次数异常，实际 {shots} 张")
-    if name in QUICK_EXIT and shots and not scene.manual and not result.get("photoChecks"):
+    if name in STANDING_REFERENCE and shots and not scene.manual and not result.get("photoChecks"):
         errors.append("缺少自动成片对照")
     if not scene.manual and any(check["standingError"] >= check["emptyError"]
                                 for check in result.get("photoChecks", [])):

@@ -1,6 +1,7 @@
 """Replay local, calibrated portrait clips through Lumi and keep each full camera session."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime
 import json
@@ -56,6 +57,14 @@ def timeline(end):
     ]
 
 
+def manual_previews(times, snapshot, press):
+    # A slow first PNG must not postpone the second request or the shutter.
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pending = [workers.submit(snapshot, at) for at in times]
+        press()
+        return [shot.result() for shot in pending]
+
+
 @contextmanager
 def recording(port, adb, end, folder):
     remote = "/sdcard/lumi-shoot.mp4"
@@ -81,7 +90,7 @@ def recording(port, adb, end, folder):
                 proc.kill()
 
 
-def published_photos(adb, names, clock, folder):
+def published_photos(adb, names, clock, folder, viewport=release_replay.DEFAULT):
     if not names:
         return []
     rows = adb("shell", "content", "query", "--uri", "content://media/external/images/media",
@@ -91,8 +100,8 @@ def published_photos(adb, names, clock, folder):
         path = folder / name
         path.write_bytes(adb("exec-out", "cat", replay.GALLERY + "/" + name))
         image = cv2.imread(str(path))
-        if image is None or image.shape[1] * 4 != image.shape[0] * 3:
-            raise ValueError(f"无效的 3:4 成片 {name}")
+        if image is None or image.shape[1] * viewport.height != image.shape[0] * 720:
+            raise ValueError(f"无效的 {viewport.label} 成片 {name}")
         if not any(name in row and "is_pending=0" in row and "Pictures/Lumi" in row for row in rows):
             raise ValueError(f"相册没有已发布的成片 {name}")
         # Filename time is submission, not the exposure time of the saved image.
@@ -105,11 +114,23 @@ def published_photos(adb, names, clock, folder):
 def capture_checks(logs):
     return {
         "checks": [v == "true" for v in re.findall(r"portrait accepted=(true|false)\b", logs)],
-        "colorChecks": [v == "true" for v in re.findall(r"color variation=(true|false)\b", logs)],
+        "colorChecks": [v == "true" for v in re.findall(r"(?:color variation|object accepted)=(true|false)\b", logs)],
     }
 
 
-def play(adb, port, movie, folder, case, entry, *, release=False):
+def log_failures(logs, vision_warnings=()):
+    cloud = other = False
+    for line in logs.splitlines():
+        if "failed" not in line.lower():
+            continue
+        if re.search(r"\bLumiCamera\s*:\s*Cloud composition request failed\s*$", line):
+            cloud = True
+        elif not any(w in line for w in vision_warnings):
+            other = True
+    return dict(cloudRequestFailed=cloud, fail=other)
+
+
+def play(adb, port, movie, folder, case, entry, *, release=False, viewport=release_replay.DEFAULT):
     path, key, mode, end = case
     folder.mkdir()
     adb("shell", "am", "force-stop", replay.PACKAGE)
@@ -144,42 +165,53 @@ def play(adb, port, movie, folder, case, entry, *, release=False):
             adb("shell", "input", "swipe", x, y, x, y, "680")
         else:
             adb("shell", "input", "tap", x, y)
-        actions.append(dict(event=event, at=begin, done=stamp(), x=int(x), y=int(y)))
+        actions.append(dict(event=event, scheduled=at, at=begin, done=stamp(), x=int(x), y=int(y)))
+
+    def snapshot(at):
+        wait(at)
+        begin = stamp()
+        png = adb("exec-out", "screencap", "-p")
+        image = cv2.imdecode(np.frombuffer(png, dtype=np.uint8), cv2.IMREAD_COLOR)
+        file = f"{at:05.2f}.png"
+        (folder / file).write_bytes(png)
+        rows = slice(viewport.top, viewport.top + viewport.height)
+        return dict(file=file, scheduled=at, at=begin, done=stamp(), **measure(image, preview_rows=rows))
+
+    def manual_shutter():
+        wait(6.5)
+        if replay.gallery_photos(adb) != gallery:
+            raise ValueError("手动点按前已有新照片")
+        action(7, "manual", 360, 1260)
 
     with recording(port, adb, end + (2 if release else 0), folder):
         if release:
-            start, similarity = release_replay.start_camera(adb, movie, folder)
+            start, similarity = release_replay.start_camera(adb, movie, folder, viewport)
         else:
             start = replay.start_camera(adb)
         pid = adb("shell", "pidof", replay.PACKAGE).decode().strip()
         clock = int(adb("shell", "date", "+%s%3N").strip()) / 1000 - stamp()
         if not manual:
             action(2, "menu", 565, 94)
-            action(2.5, "auto", 205, 484)
+            # Leave time for the menu to open without delaying subject selection.
+            action(3.35, "auto", 205, 484)
         if mode.endswith("select"):
             x, y = entry["point"]
-            action(4.35, "select", 720 * x, 144 + 960 * y, True)
+            action(4.35, "select", 720 * x, viewport.y(y), True)
         else:
             action(4.85, "compose", 585, 1260)
         second = entry["again"] if mode in ("retarget", "refocus") else None
         initial = None
-        for at in timeline(end):
+        times = timeline(end)
+        if manual:
+            screens.extend(manual_previews(times[:2], snapshot, manual_shutter))
+            times = times[2:]
+        for at in times:
             if second and second[0] <= at:
                 initial = samples()
                 when, x, y = second
-                action(when, mode, 720 * x, 144 + 960 * y, mode == "retarget")
+                action(when, mode, 720 * x, viewport.y(y), mode == "retarget")
                 second = None
-            wait(at)
-            begin = stamp()
-            png = adb("exec-out", "screencap", "-p")
-            image = cv2.imdecode(np.frombuffer(png, dtype=np.uint8), cv2.IMREAD_COLOR)
-            file = f"{at:05.2f}.png"
-            (folder / file).write_bytes(png)
-            screens.append(dict(file=file, scheduled=at, at=begin, done=stamp(), **measure(image)))
-            if manual and at == 6.6:
-                if replay.gallery_photos(adb) != gallery:
-                    raise ValueError("手动点按前已有新照片")
-                action(7, "manual", 360, 1260)
+            screens.append(snapshot(at))
         after = samples()
         first = initial if initial is not None else after
         sample = None
@@ -194,32 +226,29 @@ def play(adb, port, movie, folder, case, entry, *, release=False):
         (folder / "events.log").write_text("\n".join(events))
         adb("shell", "uiautomator", "dump", "/sdcard/shoot-end.xml")
         tree = ElementTree.fromstring(adb("exec-out", "cat", "/sdcard/shoot-end.xml"))
-        if release and not any(n.get("package") == replay.PACKAGE and "3:4" in
-                               (n.get("text"), n.get("content-desc")) for n in tree.iter("node")):
-            raise ValueError("回放结束时未确认 3:4 取景器")
+        if release and not release_replay.selected_viewport(tree, viewport):
+            raise ValueError(f"回放结束时未确认 {viewport.label} 取景器")
         end_text = " ".join(n.get("text") for n in tree.iter("node") if n.get("text"))
     latest = replay.gallery_photos(adb)
     if not gallery <= latest:
         raise ValueError("回放期间已有相册照片丢失")
-    photos = published_photos(adb, latest - gallery, clock, folder)
+    photos = published_photos(adb, latest - gallery, clock, folder, viewport)
     staged = [] if release else adb("shell", *replay.RUN_AS, "ls", "-1", "cache").decode().splitlines()
     adb("shell", "am", "force-stop", replay.PACKAGE)
     # Guidance transitions are throttled in the app. Missing log entries do not prove absence.
     hits = [dict(at=round(float(l.split()[0]) - clock, 3), ready="ready=true" in l, outline="outline=true" in l)
             for l in events if "LumiGuidance" in l]
+    warnings = release_replay.vision_warnings(logs) if release else []
     result = dict(key=key, mode=mode, sourceSha256=entry.get("sourceSha256"), videoSha256=sha256(movie),
                 action=actions, lead=LEAD, end=round(end, 3), clock=clock, screens=screens, guide=hits,
                 ready=any(h["ready"] for h in hits), **capture_checks(logs),
                 staged=sum(s.startswith("lumi_auto_") for s in staged),
-                fail="failed" in logs.lower(), sampleCount=len(after - before),
+                **log_failures(logs, warnings), sampleCount=len(after - before),
                 subject=((sample or {}).get("selected") or {}).get("name"), advice=(sample or {}).get("firstAdviceMs"),
                 photos=photos, endText=end_text, auto=sum(x["auto"] for x in screens) > len(screens) / 2)
     if release:
-        warnings = release_replay.vision_warnings(logs)
         result.update(release=True, similarity=similarity, sampleCount=None, staged=None,
-                      ready=None, checks=None, colorChecks=None, guide=None, visionWarnings=warnings,
-                      fail=any("failed" in line.lower() and not any(w in line for w in warnings)
-                               for line in logs.splitlines()))
+                      ready=None, checks=None, colorChecks=None, guide=None, visionWarnings=warnings)
     return result
 
 
@@ -231,8 +260,17 @@ def failures(result):
     if any(s["at"] - s.get("scheduled", s["at"]) > 1 or s["done"] - s["at"] > 1.5
            for s in result.get("screens", [])):
         errors.append("取景截图错过采样时段，请单独重跑该场景")
+    for action in result.get("action", []):
+        if action["event"] != "manual" or "scheduled" not in action:
+            continue
+        if abs(action["at"] - action["scheduled"]) > .25:
+            errors.append("手动快门与预约时刻相差超过 0.25 秒，请单独重跑该场景")
+        if any(s.get("scheduled") == 6.6 and s["at"] >= action["at"] for s in result.get("screens", [])):
+            errors.append("快门前的取景截图请求过晚，请单独重跑该场景")
     if result["auto"] == manual:
         errors.append("自动快门开关与操作不符")
+    if result.get("cloudRequestFailed"):
+        errors.append("云端构图请求失败，请复核模型响应和端侧引导")
     if result["fail"] or result["staged"]:
         errors.append("拍摄报错或存在未清理的成片")
     if len(result["photos"]) > 1 or (manual and not result["photos"]):
@@ -258,10 +296,15 @@ def main():
     parser.add_argument("--port", type=int, default=5584)
     parser.add_argument("--apk", type=Path, help="本地安装包，默认重新编译离线调试包")
     parser.add_argument("--release", action="store_true", help="通过正式包界面操作，须指定 --apk")
+    parser.add_argument("--aspect", choices=release_replay.VIEWPORTS, default="3:4",
+                        help="回放画幅，默认 3:4。9:16 和全屏 full 需要 --release")
     parser.add_argument("--output", type=Path, help="新建的证据目录，不覆盖旧结果")
     args = parser.parse_args()
     if args.release and not args.apk:
         parser.error("--release 需要本地 --apk")
+    viewport = release_replay.VIEWPORTS[args.aspect]
+    if viewport != release_replay.DEFAULT and not args.release:
+        parser.error("调试包回放只预设 3:4，请使用 --release --apk 复核其他画幅")
     if args.port not in range(5554, 5683, 2):
         parser.error("模拟器端口必须为 5554 到 5682 之间的偶数")
     manifest = json.loads(args.manifest.read_text())
@@ -273,15 +316,16 @@ def main():
     output = args.output or replay.BUILD / "shoots" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     output.mkdir(parents=True, exist_ok=False)
     print(f"回放证据 {output}", flush=True)
-    report = dict(apkSha256=sha256(apk), manifestSha256=sha256(args.manifest), abi=replay.ABI, scenes={})
+    report = dict(apkSha256=sha256(apk), manifestSha256=sha256(args.manifest), abi=replay.ABI,
+                  ratio=viewport.label, scenes={})
     with tempfile.TemporaryDirectory(dir=output.resolve()) as tmp:
         movie = Path(tmp) / "camera.mp4"
         shutil.copyfile(cases[names[0]][0], movie)
         with replay.emulator(Path(tmp), movie, output / "emulator.log", args.port) as adb:
             replay.install(adb, apk, debug=not args.release)
             if args.release:
-                release_replay.prepare(adb)
-            options = {"release": True} if args.release else {}
+                release_replay.prepare(adb, viewport)
+            options = {"release": True, "viewport": viewport} if args.release else {}
             for name in names:
                 try:
                     item = play(adb, args.port, movie, output / name, cases[name], manifest[name], **options)

@@ -1,15 +1,17 @@
 from pathlib import Path
 import tempfile
+from threading import Event
 import unittest
 from unittest import mock
+from xml.etree import ElementTree
 
 import cv2
 import numpy as np
 
-from photoshoot import capture_checks, failures, published_photos, read_case, timeline
+from photoshoot import capture_checks, failures, log_failures, manual_previews, published_photos, read_case, timeline
 import release_replay
 import replay
-from scenes import sha256
+from scenes import measure, sha256
 
 
 class PhotoshootTest(unittest.TestCase):
@@ -66,6 +68,49 @@ class PhotoshootTest(unittest.TestCase):
         self.assertEqual([], failures(dict(scene, screens=[dict(at=6.6, done=7.0)])))
         self.assertEqual([], check(7.3, 7.5))  # a deliberate long press can straddle a slot
 
+    def test_both_previews_can_be_in_flight_when_the_shutter_fires(self):
+        started = {t: Event() for t in (5.7, 6.6)}
+        pressed = Event()
+        second_done = Event()
+
+        def preview(t):
+            started[t].set()
+            self.assertTrue(pressed.wait(2))
+            if t == 5.7:
+                self.assertTrue(second_done.wait(2))
+            else:
+                second_done.set()
+            return t
+
+        def press():
+            try:
+                for ready in started.values():
+                    self.assertTrue(ready.wait(2))
+            finally:
+                pressed.set()
+
+        self.assertEqual([5.7, 6.6], manual_previews(timeline(12)[:2], preview, press))
+
+    def test_manual_previews_propagate_capture_failure(self):
+        with self.assertRaisesRegex(RuntimeError, "lost screen"):
+            manual_previews([5.7, 6.6], mock.Mock(side_effect=RuntimeError("lost screen")), lambda: None)
+
+    def test_a_slow_png_must_not_move_the_manual_shutter_to_another_pose(self):
+        scene = dict(mode="manual", auto=False, photos=[{}], sampleCount=1, fail=False, staged=0,
+                     screens=[dict(scheduled=6.6, at=6.602, done=7.32)])
+
+        def recorded(at):
+            return failures(dict(scene, action=[dict(event="manual", scheduled=7, at=at)]))
+
+        self.assertFalse(recorded(7.004))
+        self.assertFalse(recorded(7.25))
+        self.assertTrue(recorded(7.382))
+        self.assertTrue(recorded(8.119))
+        self.assertTrue(recorded(6.6))
+        self.assertFalse(failures(dict(scene, action=[dict(event="manual", at=7.38)])))
+        scene["screens"] = [dict(scheduled=6.6, at=7.03, done=7.30)]
+        self.assertTrue(recorded(7.004))
+
     def test_an_empty_exposure_cannot_pass_by_being_published_and_accepted(self):
         report = dict(mode="smart", auto=True, sampleCount=1, fail=False, staged=0,
                       photos=[dict(uniform=True)], checks=[True])
@@ -87,6 +132,34 @@ class PhotoshootTest(unittest.TestCase):
         self.assertEqual([], failures(dict(result, colorChecks=[False], photos=[])))
         self.assertTrue(failures(dict(result, mode="manual", auto=False)))
         self.assertEqual([], failures(dict(result, mode="manual", auto=False, colorChecks=[])))
+
+    def test_object_rejection_wins_even_when_the_image_contains_multiple_colors(self):
+        logs = "D LumiAuto: object accepted=false variation=true\n"
+        self.assertEqual(dict(checks=[], colorChecks=[False]), capture_checks(logs))
+        result = dict(mode="select", auto=True, sampleCount=1, fail=False, staged=0, photos=[],
+                      **capture_checks(logs))
+        self.assertEqual([], failures(result))
+        self.assertTrue(failures(dict(result, photos=[dict(uniform=False)])))
+        logs += "D LumiAuto: object accepted=true variation=true\nD LumiAuto: portrait accepted=false\n"
+        self.assertEqual(dict(checks=[False], colorChecks=[False, True]), capture_checks(logs))
+
+    def test_model_failure_is_reported_separately_even_if_an_on_device_capture_succeeds(self):
+        line = "1797407010.642 16277 17434 W LumiCamera: Cloud composition request failed\n"
+        scene = dict(mode="smart", auto=True, sampleCount=1, staged=0, photos=[dict(uniform=False)])
+        cloud = "云端构图请求失败，请复核模型响应和端侧引导"
+        capture = "拍摄报错或存在未清理的成片"
+        report = dict(scene, **log_failures(line))
+        self.assertEqual([cloud], failures(report))
+        self.assertEqual([cloud, capture], failures(dict(report, staged=1)))
+        for message in ("Save failed", "Automatic capture failed", "Unknown operation failed"):
+            other = f"W LumiCamera: {message}\n"
+            self.assertEqual([capture], failures(dict(scene, **log_failures(other))))
+            self.assertEqual([cloud, capture], failures(dict(scene, **log_failures(line + other))))
+        vision = "W LumiCamera: Subject segmentation failed"
+        warnings = release_replay.vision_warnings(vision)
+        self.assertEqual([cloud, "视觉组件异常，请复核 events.log"],
+                         failures(dict(scene, release=True, visionWarnings=warnings,
+                                       **log_failures(vision + "\n" + line, warnings))))
 
     def test_release_flags_visual_fallback_even_when_a_photo_was_saved(self):
         scene = dict(mode="smart", auto=True, photos=[dict(uniform=False)], release=True, sampleCount=None,
@@ -150,3 +223,49 @@ class PhotoshootTest(unittest.TestCase):
         jpeg = b"not a photo"
         with self.assertRaises(ValueError):
             published_photos(adb, [name], 120, self.folder)
+
+    def test_full_and_vertical_use_their_own_visible_crop_and_tap_positions(self):
+        frame = np.random.default_rng(12).integers(0, 255, (720, 1280, 3), dtype=np.uint8)
+        screen = np.zeros((1440, 720, 3), np.uint8)
+        for key, top, height, left, right in (("full", 0, 1440, 250, 610), ("9:16", 80, 1280, 227, 633)):
+            viewport = release_replay.VIEWPORTS[key]
+            self.assertEqual(top + height * .4, viewport.y(.4))
+            screen[:] = 0
+            screen[top:top + height] = cv2.resize(frame[:, left:right], (720, height))
+            with mock.patch("release_replay.cv2.VideoCapture") as capture:
+                capture.return_value.read.return_value = True, frame
+                adb = mock.Mock(side_effect=[b"Status: ok", cv2.imencode(".png", screen)[1].tobytes()])
+                _, similarity = release_replay.start_camera(adb, self.path, self.folder, viewport)
+                self.assertGreater(similarity, .95)
+            screen[:] = 0
+            screen[1185:1190, 70:100] = (255, 169, 70)
+            self.assertEqual(0, measure(screen)["outlinePixels"])
+            rows = slice(viewport.top, viewport.top + viewport.height)
+            self.assertEqual(150, measure(screen, preview_rows=rows)["outlinePixels"])
+
+    def test_ratio_picker_and_other_apps_cannot_confirm_the_requested_viewport(self):
+        tree = ElementTree.fromstring(f"""
+            <hierarchy>
+              <node package="another.app" text="全屏"/>
+              <node package="{replay.PACKAGE}" content-desc="9:16"/>
+            </hierarchy>""")
+        phone = release_replay.VIEWPORTS["9:16"]
+        self.assertTrue(release_replay.selected_viewport(tree, phone))
+        self.assertFalse(release_replay.selected_viewport(tree, release_replay.VIEWPORTS["full"]))
+        ElementTree.SubElement(tree, "node", {"package": replay.PACKAGE, "text": "3:4"})
+        self.assertFalse(release_replay.selected_viewport(tree, phone))
+        self.assertFalse(release_replay.selected_viewport(tree, release_replay.DEFAULT))
+
+    def test_non_default_photos_must_match_the_selected_viewport(self):
+        name = "Lumi_123456.jpg"
+        row = f"{name}, is_pending=0, relative_path=Pictures/Lumi/".encode()
+        for key, width in (("full", 640), ("9:16", 720), ("3:4", 960)):
+            jpg = cv2.imencode(".jpg", np.zeros((1280, width, 3), dtype=np.uint8))[1].tobytes()
+            for requested, viewport in release_replay.VIEWPORTS.items():
+                adb = mock.Mock(side_effect=[row, jpg])
+                if requested == key:
+                    shot, = published_photos(adb, [name], 120, self.folder, viewport)
+                    self.assertEqual([1280, width], shot["shape"])
+                else:
+                    with self.assertRaises(ValueError):
+                        published_photos(adb, [name], 120, self.folder, viewport)

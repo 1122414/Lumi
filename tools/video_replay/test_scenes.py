@@ -6,7 +6,7 @@ from unittest import mock
 import cv2
 import numpy as np
 
-from replay import collect_sample, gallery_photos
+from replay import capture_failed, collect_sample, gallery_photos, photo_timeline
 from scenes import HALL, SCENES, center_pose_strokes, compare_photo, failures, measure, source
 from timing import frame_number, preview_lag
 
@@ -46,6 +46,20 @@ class ReplayTest(unittest.TestCase):
     def test_gallery_comparison_uses_only_lumi_jpegs(self):
         adb = mock.Mock(return_value=b"Lumi_24.jpg\nLumi_24.jpg.tmp\nother.jpg\n../Lumi_9.jpg\n")
         self.assertEqual({"Lumi_24.jpg"}, gallery_photos(adb))
+
+    def test_late_gallery_entry_is_flagged_even_with_early_submission_and_standing_photo(self):
+        name = "Lumi_110040.jpg"
+        scans = [dict(done=11.21, files=[]), dict(done=12.28, files=[name]), dict(done=13.27, files=[name])]
+        timeline = photo_timeline({name}, 100, scans)
+        self.assertEqual([dict(file=name, submitted=10.04, firstSeenBy=12.28)], timeline)
+        result = dict(clear_exit(), photos=[name], latePhotos=[name], photoTimeline=timeline,
+                      photoChecks=[dict(standingError=11, emptyError=58)])
+        self.assertEqual(["离场观察窗口中有新照片"], failures("dark", result))
+
+    def test_capture_errors_are_distinct_from_automatic_rejections(self):
+        for warning in ("Automatic capture failed", "Portrait capture failed", "Unable to start filtered capture"):
+            self.assertTrue(capture_failed("W LumiCamera: " + warning))
+        self.assertFalse(capture_failed("D LumiAuto: portrait accepted=false"))
 
     def test_frame_counter_reads_both_high_and_low_bits_and_checks_references(self):
         image = np.zeros((720, 540, 3), dtype=np.uint8)
@@ -117,6 +131,8 @@ class ReplayTest(unittest.TestCase):
         back = clear_exit()
         self.assertTrue(failures("back", back))
         back["photos"] = ["auto.jpg"]
+        self.assertIn("缺少自动成片对照", failures("back", back))
+        back["photoChecks"] = [dict(standingError=8, emptyError=50)]
         self.assertFalse(failures("back", back))
         pair = dict(clear_exit(), subject="合照")
         self.assertTrue(failures("pair", pair))
@@ -147,7 +163,7 @@ class ReplayTest(unittest.TestCase):
             image = np.full((960, 720, 3), value, np.uint8)
             return compare_photo(image, standing, empty)
 
-        for name in ("walk-out", "back-out"):
+        for name in ("walk-out", "back-out", "dark", "jacket"):
             result = clear_exit()
             self.assertFalse(failures(name, result))
             result["photos"] = ["early.jpg"]
