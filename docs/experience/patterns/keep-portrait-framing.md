@@ -6,6 +6,18 @@
 
 ## 确认构图是否连续
 
+### 拍摄者视角和主角人数
+
+先区分拍摄者看到的取景和第三方拍到的摄影花絮。前者适合验证给一个人或一组人拍照，后者只用于检查遮挡。人像构图和摆姿都应使用本次选择的成员。若跟踪已锁单人，画面里另外两张脸仍可能让按全帧人数推断的摆姿卡跳到合影。见 [G 版增量](../../../tools/video_replay/patches/0.3.0/README.md) 中的 `lockedPortraitTakesPriorityOverOtherFacesAndModelPoseLabels`。对单人、两人及三人用例做过 JVM 验证。
+
+只有相近证据能用来比较远近。使用脸面积时避免与扩展躯干面积混算，全是可信人体时才用人体面积比较。相邻面积出现断层可以推断前景，但不能断定拍摄意图。用逐渐变小的多人队列验证不会仅因与最大脸相差过多而漏掉后排。同时保留整组和手动重选，不能将自动判断标成用户点选。这里只验证了合成输入的行为，真实场景中大幅前后错位的合影仍需手动判断。
+
+绿环的平滑位置、传感器进入可保持范围、身份复核通过和快门提交是四个时刻。用原始投影进入稳定区的信号提示稳住，不以平滑环刚靠近中心就触发。模型既可能在倒计时期间返回，也可能在返回后等新追踪器时遇到快门。两个交接点都要检查同一次快门状态，不能用接收成功代替已显示。见 G 版 `CaptureReadinessTest` 与 `CompatibilityAndGuidanceTest`。
+
+G 版的一次调试回放中，双人场景的请求和响应都标为 `workbuddy/deepseek-v4.1-flash`，1108 毫秒返回 `group_balance`，有接收记录却缺少首次显示时间。另一段 1713 毫秒返回 `keep`，应用侧已超时。户外全身片在检测阶段就超时，没有模型请求。这三段都没有自动成片。检测日志有超时且当时也在构建，不能由这次回放推断正常手机上的延迟或模型收益。复核时分开看 `trace1.json` 的请求与返回、应用接收、首次显示、就绪和相册 JPEG。
+
+### 保持已有构图
+
 用 [KeepPortraitTest](../../../app/src/test/java/com/lumi/camera/shotplan/KeepPortraitTest.kt) 中的 `slightScaleChangesDoNotMoveAStationaryPortraitOutOfAlignment` 固定相机、主体中心和四边，令尺度在 1.000、0.999、0.993、1.001 之间变化。旧逻辑仅在原尺度接受当前取景，轻微缩小时重新套用统一留白，脚边较紧的样本从 0° 跳到约 4.1°。这足以反复打断就绪计时。
 
 - [CompositionChoice](../../../app/src/main/java/com/lumi/camera/shotplan/CompositionChoice.kt) 的 KEEP 先量原有余量，再沿各轴分别约束变化后的主体及必要边界。缩小时保留原目标，放大到可能截断时才纠偏。

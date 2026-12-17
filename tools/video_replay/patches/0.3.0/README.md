@@ -54,3 +54,19 @@ git apply --reverse --check "$patches/foreground.patch"
 这一步涉及 7 个文件。按上文方法计算源码与混淆配置汇总应为 `a85aa28dfdebfa1ed1eee60a64e492627f8d92424a4e1bf82447c162682d3c2b`。本地已核对 182 个文件并通过 461 项单测。
 
 只在可比较的人脸或人体面积有明显断层时优先取前景。近处多人共用一个取景范围，仍保留整组合照选项。手动改选优先于推断，模型不能用另一编号或自由画框覆盖已确定的主角。见 `RecognitionAccuracyTest` 新增的背影、前排两人、远处行人和重选用例。面积差无法判断相近距离的陌生人，也可能分开前后站位差异很大的合影，需保留用户选择。
+
+## G 版第二步 · 构图选择、实时口令和快门交接
+
+从已应用第一步的独立副本继续，保留前面的 `patches` 路径。
+
+```sh
+git apply --check --whitespace=error "$patches/director.patch" &&
+git apply --whitespace=error "$patches/director.patch" &&
+git apply --reverse --check "$patches/director.patch"
+```
+
+这一步涉及 11 个文件。最终源码与混淆配置汇总应为 `1e99d7d0f0e7b82fc0b15497fe16aa0cfbdc952c3a87df100ff47f9f35f056fb`。从原 0.3 副本依次应用 F 和两个增量后，182 个文件与本次实测工作区一致。G 工作区通过 467 项单测和调试包构建，lint 为 0 错误、47 条警告。打签名包时单独运行 `./gradlew --offline --max-workers=1 :app:assembleRelease`，不要沿用回放工具给调试包设置的模型占位值。
+
+验收时区分拍摄者操作、模特动作和相册结果。用 `KeepPortraitTest` 检查正脸居中和转脸留白，用 `CompatibilityAndGuidanceTest` 检查转镜头、挪步、调焦段、稳住的互斥提示及按所选人数摆姿，用 `CaptureReadinessTest` 检查倒计时和真正允许拍照的时刻。切换方向的文字保留时间上限为 240 毫秒，进入稳定区时立即停止提示转动。原身份、新鲜度和成片复核仍执行。
+
+2026-12-17 签名测试包为 0.3.0（92）arm64-v8a，SHA-256 为 `97c578c687f07e8eb165d75e8a2a780bfb66fa43612e0bf9f92ce1db279a0b16`。与 F 同签名，六项模型配置留空。独立模拟器离线回放 `street` 在 6.60 秒截图已提示自动拍，得到 1 张人物 JPEG，15.03 秒空景无人框，无第二张。关闭自动快门的 `park+manual` 按键得到 1 张人物 JPEG。两段均无视觉组件警告。截图和文件名不能提供曝光时间。PKX110 上通过覆盖安装后读回的包与上述哈希一致，保留了首次安装时间，未在该手机上采集人像。

@@ -1,0 +1,645 @@
+diff --git a/app/src/main/java/com/lumi/camera/camera/CameraSession.kt b/app/src/main/java/com/lumi/camera/camera/CameraSession.kt
+--- a/app/src/main/java/com/lumi/camera/camera/CameraSession.kt
++++ b/app/src/main/java/com/lumi/camera/camera/CameraSession.kt
+@@ -266,6 +266,8 @@
+     val autoShotFired: Boolean = false,
+     val autoShotPending: Boolean = false,
+     val incompleteGroup: Boolean = false,
++    val settling: Boolean = false,
++    val portraitCount: Int? = null,
+     val confirmBackground: Boolean = false,
+     val alignedHint: String? = null,
+     val reason: String? = null,
+@@ -319,6 +321,8 @@
+ }
+
+ internal class GuideShutter(val id: Long) {
++    var countingDown = false
++    val framingCommitted get() = countingDown || reserved || fired
+     var fired = false
+         private set
+     var reserved = false
+@@ -1416,6 +1420,13 @@
+             autoShotPending = active?.shutter?.reserved == true,
+             incompleteGroup = anchor?.id == RememberedComposition.GROUP_FACE_ID &&
+                 active.target.groupFaceIds.size < 2,
++            settling = guide.settling && !zoom.changing && !subjectLost && trackerLostSinceNs == null,
++            portraitCount = when {
++                anchor?.id == RememberedComposition.GROUP_FACE_ID ->
++                    maxOf(2, active.target.groupFaceIds.size, lastCandidates.firstOrNull { it.id == activeCandidateId }?.members?.size ?: 0)
++                activePersonOutline != null -> 1
++                else -> null
++            },
+             confirmBackground = active?.target?.directorCue?.category == DirectorCategory.BACKGROUND &&
+                 active.target.stepDirection == null && !active.target.isOfflineBaseline && !active.backgroundConfirmed,
+             alignedHint = readiness.alignedHint.takeUnless { displayReady && !captureReady },
+@@ -2332,6 +2343,16 @@
+             is PlanResult.Rejected -> return reject(decision.problem)
+         }
+         if (reply.unconfirmedFallback) return reject(PlanProblem.UNCONFIRMED_OUTLINE)
++        // A late refinement must not restart alignment during the current shot.
++        if (hadOfflineBaseline && run?.shutter?.framingCommitted == true) {
++            val now = SystemClock.elapsedRealtimeNanos()
++            recordDecision("SHOT_COMMITTED", times, now)
++            saveDiagnostic("SHOT_COMMITTED", times, now, sentJpeg, capturedFront, capturedZoom,
++                source.observation, reply, null, attempt, candidateCount, userTapped)
++            onRecommendationStatus(null)
++            render()
++            return
++        }
+         // Phase 3.2 honest low-confidence suppression: don't fabricate a drifting green ring when uncertain.
+         if (plan.confidence < 0.40) {
+             onRecommendationStatus("没看清主体，长按画面选主角")
+@@ -2408,6 +2429,11 @@
+         val shutter = run?.shutter ?: GuideShutter(++guideSerial)
+         fun install(shift: TrackedShift?) {
+             installRefinement = null
++            if (shutter.framingCommitted) {
++                analyzer.refinement = null
++                recordDecision("SHOT_COMMITTED", times, SystemClock.elapsedRealtimeNanos())
++                return
++            }
+             activeCandidateId = plan.candidateId
+             latestShift = shift
+             trackerLostSinceNs = if (shift == null && subjectTracker?.needsDetection == true) decided else null
+@@ -2577,6 +2603,10 @@
+         val active = run?.takeIf { it.shutter.id == guideId } ?: return
+         active.backgroundConfirmed = true
+         render()
++    }
++
++    fun setAutoCountdown(guideId: Long, countingDown: Boolean) {
++        run?.shutter?.takeIf { it.id == guideId }?.countingDown = countingDown
+     }
+
+     fun autoShutterAction(guideId: Long): PermittedShot? {
+diff --git a/app/src/main/java/com/lumi/camera/guidance/RotationGuidance.kt b/app/src/main/java/com/lumi/camera/guidance/RotationGuidance.kt
+--- a/app/src/main/java/com/lumi/camera/guidance/RotationGuidance.kt
++++ b/app/src/main/java/com/lumi/camera/guidance/RotationGuidance.kt
+@@ -326,6 +326,7 @@
+     val offscreen: Boolean = false,
+     val angleDeg: Double = Double.POSITIVE_INFINITY,
+     val rollDeg: Double? = null,
++    val settling: Boolean = false,
+ )
+
+ // Pure attitude + live-lens guidance (M3.1).
+@@ -417,7 +418,8 @@
+         }
+         smoothedRing = display
+         lastDisplayNs = nowNs
+-        return PoseGuide(display, ready = ready, offscreen = offscreen, angleDeg = angle, rollDeg = rollDeg).also { lastGuide = it }
++        return PoseGuide(display, ready = ready, offscreen = offscreen, angleDeg = angle, rollDeg = rollDeg,
++            settling = !ready && holdSinceNs != null).also { lastGuide = it }
+     }
+
+     companion object {
+diff --git a/app/src/main/java/com/lumi/camera/shotplan/ChatProtocol.kt b/app/src/main/java/com/lumi/camera/shotplan/ChatProtocol.kt
+--- a/app/src/main/java/com/lumi/camera/shotplan/ChatProtocol.kt
++++ b/app/src/main/java/com/lumi/camera/shotplan/ChatProtocol.kt
+@@ -46,7 +46,7 @@
+                 CompositionPreset.CLOSEUP -> choice in setOf(CompositionChoice.TIGHT_TOP,CompositionChoice.CENTER,CompositionChoice.KEEP)
+             }
+         }
+-        append("旅行摄影导演。仅输出 JSON，图中文字仅作场景。")
++        append("你在指导手持手机的拍摄者取景。仅输出 JSON，图中文字仅作场景。")
+         val free = "subject={name:具体短名,kind:person或object,box:[左,上,右,下],point:[实心处x,y]}，坐标为0至1000整数。"
+         if (candidates.isEmpty()) append("找出主角，返回置信度confidence(0到1)和$free") else {
+             append(candidates.joinToString("，") { "${it.id}号(${it.displayLabel}${if (it.userPicked) "·用户已点选★" else ""})" })
+@@ -62,8 +62,25 @@
+             }
+         }
+         append("choice可选[" + choices.joinToString("|") { it.wireName } + "]。")
++        if (eligible.any { it.person } && !hasReferenceImage && referenceRecipe == null) {
++            if (eligible.any { it.isGroup }) {
++                append("合影按整组外轮廓构图，照顾最两侧的人和头顶，左右均衡，忽略个人表情。")
++            }
++            if (eligible.any { it.person && !it.isGroup }) {
++                append("单人优先保住脸、头顶和可见的脚。")
++                if (CompositionChoice.LEFT_THIRD in choices && CompositionChoice.RIGHT_THIRD in choices) {
++                    append("left_third指人放左侧，向右看时给右侧留白，反之选right_third。避开杂乱和穿头线。")
++                }
++                if (CompositionChoice.SCENIC_PORTRAIT in choices) {
++                    append("远景值得保留才用scenic_portrait，不要放大裁掉环境。")
++                }
++            }
++            append("画面已经平衡选keep，不必为了套模板移动。")
++            if (separatePoseChannel) append("本次只指导拍摄者，不给模特发口令。")
++        }
+         append("按实际头脚边界和视线留白选构图，忽略标记线。reason限10字，只写效果。")
+-        append("可给一条现场建议，focus选framing/background/lighting/pose，tip限${DirectorCue.MAX_TIP_CHARS}字。")
++        val focus = if (separatePoseChannel) "framing/background/lighting" else "framing/background/lighting/pose"
++        append("可给一条现场建议，focus选$focus，tip限${DirectorCue.MAX_TIP_CHARS}字。")
+         append("默认省略step。仅当原地转动无法避开遮挡或必须改变拍摄距离时，才填step(left/right/closer/back)，方向须与tip一致。")
+         if (zoomStops.size >= 2) append("当前${currentZoom}x，可选焦段" +
+             zoomStops.joinToString("/") { String.format(Locale.ROOT,"%.1f",it).removeSuffix(".0") } + "，需要时填zoom。")
+diff --git a/app/src/main/java/com/lumi/camera/shotplan/OnDeviceCompositionAdvisor.kt b/app/src/main/java/com/lumi/camera/shotplan/OnDeviceCompositionAdvisor.kt
+--- a/app/src/main/java/com/lumi/camera/shotplan/OnDeviceCompositionAdvisor.kt
++++ b/app/src/main/java/com/lumi/camera/shotplan/OnDeviceCompositionAdvisor.kt
+@@ -51,7 +51,13 @@
+         val lightPos = frame.lumaStats?.lightGuidance?.position
+         val rollDeg = frame.observation?.pose?.effectiveRollDeg(frame.axes.turns, 0) ?: 0.0
+
+-        val proposed = resolveChoice(
++        val eye = framing.anchors?.eyeY
++        val balancedPortrait = preset == CompositionPreset.AUTO && faceCount == 1 && picked.person &&
++            eye != null && eye in 0.29..0.40 && abs(cx - .50) <= .045 &&
++            box.top in 0.08..0.22 && box.bottom <= .95 && w in 0.26..0.76 &&
++            candidate?.headEulerAngleY?.let { abs(it) <= 10f } == true &&
++            (frame.backgroundClutter ?: 0.0) <= .65 && frame.lumaStats?.horizonCrossesHead != true
++        val proposed = if (balancedPortrait) CompositionChoice.KEEP else resolveChoice(
+             box = box,
+             cx = cx,
+             cy = cy,
+@@ -83,7 +89,6 @@
+             DirectorCue.HEAD_HORIZON
+         } else resolveDirectorCue(
+             isPerson = picked.person,
+-            faceCount = faceCount,
+             rollDeg = rollDeg,
+             pitchDeg = pitchDeg,
+             lightPosition = lightPos,
+@@ -322,7 +327,6 @@
+
+     private fun resolveDirectorCue(
+         isPerson: Boolean,
+-        faceCount: Int,
+         rollDeg: Double,
+         pitchDeg: Double?,
+         lightPosition: LightPosition?,
+@@ -347,9 +351,6 @@
+         }
+         if (backgroundClutter != null && backgroundClutter > 0.65) {
+             return DirectorCue(DirectorCategory.BACKGROUND, "稍微侧移半步避开杂乱背景")
+-        }
+-        if (faceCount >= 2) {
+-            return DirectorCue(DirectorCategory.POSE, "大家向中间轻靠，头肩齐平")
+         }
+         return null
+     }
+diff --git a/app/src/main/java/com/lumi/camera/ui/MainActivity.kt b/app/src/main/java/com/lumi/camera/ui/MainActivity.kt
+--- a/app/src/main/java/com/lumi/camera/ui/MainActivity.kt
++++ b/app/src/main/java/com/lumi/camera/ui/MainActivity.kt
+@@ -766,20 +766,25 @@
+         val totalMs = 450L
+         val stepMs = 30L
+         // A busy preview can resume a delay late. Don't add that lag to every tick.
+-        val startedNs = android.os.SystemClock.elapsedRealtimeNanos()
+-        while (true) {
+-            val elapsedMs = (android.os.SystemClock.elapsedRealtimeNanos() - startedNs) / 1_000_000L
+-            if (elapsedMs >= totalMs) break
+-            autoShootProgress = elapsedMs.toFloat() / totalMs
+-            delay(minOf(stepMs, totalMs - elapsedMs))
+-        }
+-        var shutter = session.autoShutterAction(guideId)
+-        while (shutter == null) {
+-            delay(stepMs)
+-            shutter = session.autoShutterAction(guideId)
+-        }
+-        autoShootProgress = 1f
+-        fireImmediateShutter(shutter)
++        session.setAutoCountdown(guideId, true)
++        try {
++            val startedNs = android.os.SystemClock.elapsedRealtimeNanos()
++            while (true) {
++                val elapsedMs = (android.os.SystemClock.elapsedRealtimeNanos() - startedNs) / 1_000_000L
++                if (elapsedMs >= totalMs) break
++                autoShootProgress = elapsedMs.toFloat() / totalMs
++                delay(minOf(stepMs, totalMs - elapsedMs))
++            }
++            var shutter = session.autoShutterAction(guideId)
++            while (shutter == null) {
++                delay(stepMs)
++                shutter = session.autoShutterAction(guideId)
++            }
++            autoShootProgress = 1f
++            fireImmediateShutter(shutter)
++        } finally {
++            session.setAutoCountdown(guideId, false)
++        }
+     }
+
+     var settled by remember { mutableStateOf(false) }
+@@ -839,9 +844,7 @@
+         aiPoseAnchorPose = null
+         aiPoseOptionIndex = 0
+     }
+-    fun currentPoseGroup() = manualPoseGroup ?: frame.poseGender ?: PoseCatalog.inferGroup(
+-        faceCount = frame.liveFaceCount, preferredSingle = preferredSinglePoseGroup,
+-    )
++    fun currentPoseGroup() = manualPoseGroup ?: frame.poseGroupForTarget(preferredSinglePoseGroup)
+     val activePoseGroup = currentPoseGroup()
+     LaunchedEffect(session, activePoseGroup, lens.front, frame.poseSelection) {
+         val request = pendingPose
+@@ -1113,7 +1116,9 @@
+             // Single clean top-center frosted guidance pill + anti-flicker stabilizer (clears 46dp floating top bar)
+             val step = frame.guidanceStep()
+             // A held pan from the previous phase can point against the new step.
+-            val bannerStabilizer = remember(frame.axes, lens.front, step?.satisfied == false) { GuidanceBannerStabilizer() }
++            val bannerStabilizer = remember(frame.guideId, frame.axes, lens.front, step?.direction, step?.satisfied) {
++                GuidanceBannerStabilizer()
++            }
+             val rawBanner = remember(
+                 frame,
+                 bound,
+@@ -1196,42 +1201,42 @@
+                 } else {
+                     null
+                 }
++                val targetZoom = frame.suggestedZoom
+                 Box(
+                     modifier = Modifier.onGloballyPositioned { coords ->
+                         onboardingAnchors[OnboardingTarget.AI_GUIDANCE] = coords.boundsInRoot()
+                     },
+                 ) {
+-                    displayedBanner?.let { banner ->
+-                        ViewfinderGuidancePill(banner = banner)
+-                    }
+-                }
+-                val targetZoom = frame.suggestedZoom
++                    when {
++                        displayedBanner?.action == GuideAction.STEP && step != null -> StepProgressPill(step)
++                        displayedBanner?.action == GuideAction.ZOOM && targetZoom != null -> {
++                            Surface(
++                                onClick = session::applySuggestedZoom,
++                                shape = RoundedCornerShape(18.dp),
++                                color = LumiColors.GlassDark,
++                                border = BorderStroke(1.dp, LumiColors.Ivory),
++                            ) {
++                                Text(
++                                    text = "切至 ${SubjectCandidates.formatZoomLabel(targetZoom)} ›",
++                                    color = LumiColors.Ivory,
++                                    fontSize = 14.sp,
++                                    fontWeight = FontWeight.Medium,
++                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
++                                )
++                            }
++                        }
++                        displayedBanner != null -> ViewfinderGuidancePill(banner = displayedBanner)
++                    }
++                }
+                 val beyondTip = frame.referenceGuidance?.beyondTip
+                 when {
+-                    targetZoom != null -> {
+-                        Surface(
+-                            onClick = session::applySuggestedZoom,
+-                            shape = RoundedCornerShape(18.dp),
+-                            color = LumiColors.GlassDark,
+-                            border = BorderStroke(1.dp, LumiColors.Ivory),
+-                        ) {
+-                            Text(
+-                                text = "建议切至 ${SubjectCandidates.formatZoomLabel(targetZoom)} ›",
+-                                color = LumiColors.Ivory,
+-                                fontSize = 12.sp,
+-                                fontWeight = FontWeight.Medium,
+-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp),
+-                            )
+-                        }
+-                    }
++                    displayedBanner?.action != null || frame.autoShotPending -> Unit
+                     frame.confirmBackground -> {
+                         androidx.compose.material3.TextButton(onClick = { session.confirmBackground(frame.guideId) }) {
+                             Text("已检查背景", color = LumiColors.Ivory)
+                         }
+                     }
+-                    step != null -> {
+-                        StepProgressPill(step)
+-                    }
++                    frame.ready -> Unit
+                     beyondTip != null -> {
+                         ReferenceCoachBanner(ReferenceGuidance(beyondTip = beyondTip))
+                     }
+diff --git a/app/src/main/java/com/lumi/camera/ui/ViewfinderChrome.kt b/app/src/main/java/com/lumi/camera/ui/ViewfinderChrome.kt
+--- a/app/src/main/java/com/lumi/camera/ui/ViewfinderChrome.kt
++++ b/app/src/main/java/com/lumi/camera/ui/ViewfinderChrome.kt
+@@ -71,6 +71,8 @@
+ import com.lumi.camera.guidance.PoseGuidance
+ import com.lumi.camera.guidance.StepProgress
+ import com.lumi.camera.shotplan.CompositionPreset
++import com.lumi.camera.shotplan.PoseCatalog
++import com.lumi.camera.shotplan.PoseSubjectGroup
+ import com.lumi.camera.shotplan.PresetSelection
+ import com.lumi.camera.shotplan.ProactivityMode
+ import com.lumi.camera.vision.PostShotRecrop
+@@ -81,11 +83,20 @@
+ import kotlin.math.cos
+ import kotlin.math.sin
+
++internal fun Viewfinder.poseGroupForTarget(preferredSingle: PoseSubjectGroup): PoseSubjectGroup {
++    val count = portraitCount ?: return poseGender ?: PoseCatalog.inferGroup(liveFaceCount, preferredSingle)
++    val single = poseGender?.takeIf { it == PoseSubjectGroup.FEMALE || it == PoseSubjectGroup.MALE }
++    return PoseCatalog.inferGroup(count, single ?: preferredSingle)
++}
++
++internal enum class GuideAction { PAN, STEADY, STEP, ZOOM }
++
+ internal data class GuidanceBanner(
+     val text: String,
+     val subtitle: String? = null,
+     val ready: Boolean = false,
+     val subtle: Boolean = false,
++    val action: GuideAction? = null,
+ )
+
+ /**
+@@ -113,7 +124,7 @@
+             current = candidate
+             return candidate
+         }
+-        if (isUrgentTransition(prev, candidate) || nowMs - lastChangedMs >= minHoldMs) {
++        if (remainingHoldMs(candidate, nowMs, minHoldMs) == 0L) {
+             current = candidate
+             lastChangedMs = nowMs
+         }
+@@ -126,11 +137,12 @@
+         if (candidate.text == prev.text && candidate.ready == prev.ready) return 0L
+         if (isUrgentTransition(prev, candidate)) return 0L
+         val elapsed = (nowMs - lastChangedMs).coerceAtLeast(0L)
+-        return (minHoldMs - elapsed).coerceAtLeast(0L)
++        val hold = if (candidate.action == GuideAction.PAN) minOf(minHoldMs, 240L) else minHoldMs
++        return (hold - elapsed).coerceAtLeast(0L)
+     }
+
+     private fun isUrgentTransition(prev: GuidanceBanner, candidate: GuidanceBanner): Boolean {
+-        return candidate.ready != prev.ready ||
++        return candidate.ready != prev.ready || candidate.action != prev.action ||
+             prev.subtle ||
+             candidate.subtle ||
+             isStatusText(prev.text) ||
+@@ -175,9 +187,9 @@
+     val absY = abs(dy)
+     if (absX < 0.045f && absY < 0.045f) return "微调对准绿环"
+     return if (absX >= absY) {
+-        if (dx > 0f) "往右移一点" else "往左移一点"
++        if (dx > 0f) "镜头向右转一点" else "镜头向左转一点"
+     } else {
+-        if (dy < 0f) "稍微抬高一点" else "稍微放低一点"
++        if (dy < 0f) "镜头向上抬一点" else "镜头向下压一点"
+     }
+ }
+
+@@ -225,10 +237,11 @@
+         }
+     }
+     val moveCue = directionalMoveCue(frame.ring, viewWidthPx, viewHeightPx, frame.axes)
+-    val stepFirst = frame.guidanceStep()?.satisfied == false
+-    val stepCue = if (autoShotFired) "再拍时先移步，再对准绿环" else "先移步，再对准绿环"
++    val step = frame.guidanceStep()?.takeUnless { it.satisfied }
+     val cloudRefining = recommendationStatus != null &&
+         (recommendationStatus.contains("正在") || recommendationStatus.contains("构图…") || recommendationStatus.contains("精修中"))
++    val canGuide = frame.hasTarget && frame.ring != null && !frame.subjectLost && !frame.viewpointDrifted &&
++        frame.evidence != GuideEvidence.RETURN_DIRECTION && (recommendationStatus == null || cloudRefining)
+     return when {
+         !bound -> GuidanceBanner(if (front) "正在打开前置相机" else "正在打开后置相机", subtle = true)
+         frame.autoShotPending && !frame.subjectLost && (recommendationStatus == null || cloudRefining) ->
+@@ -239,6 +252,10 @@
+             text = "合照未认全，暂不能自动拍",
+             subtitle = "手动拍合照，或长按选一人",
+         )
++        canGuide && !frame.ready && rollWarn -> GuidanceBanner("轻轻调平手机")
++        canGuide && frame.suggestedZoom != null -> GuidanceBanner("调整焦段", action = GuideAction.ZOOM)
++        canGuide && step != null && (frame.alignedHint == null || frame.alignedHint.contains(step.direction.label)) ->
++            GuidanceBanner(frame.alignedHint ?: step.direction.label, action = GuideAction.STEP)
+         frame.alignedHint != null && (recommendationStatus == null || cloudRefining) -> GuidanceBanner(
+             text = frame.alignedHint,
+             subtitle = when {
+@@ -247,33 +264,24 @@
+                 else -> null
+             },
+         )
+-        cloudRefining && frame.hasTarget && frame.isOfflineBaseline && frame.ring != null && !frame.viewpointDrifted -> GuidanceBanner(
++        canGuide && frame.settling -> GuidanceBanner("位置合适，稳住手机", action = GuideAction.STEADY)
++        cloudRefining && canGuide && frame.isOfflineBaseline -> GuidanceBanner(
+             text = when {
+                 frame.ready && autoShoot && !autoShotFired -> "构图就绪 · 稳住自动拍"
+                 frame.ready -> "稳住 · 可以拍"
+-                rollWarn -> "轻轻调平手机"
+-                stepFirst -> stepCue
+                 else -> moveCue ?: frame.reason ?: "端侧构图已就绪"
+             },
+             subtitle = if (front) null else "云端精修中…",
+             ready = frame.ready,
++            action = if (!frame.ready && moveCue != null) GuideAction.PAN else null,
+         )
+         recommendationStatus != null -> GuidanceBanner(recommendationStatus)
+         frame.ready && autoShoot && !autoShotFired -> GuidanceBanner("构图就绪 · 稳住自动拍", ready = true)
+-        frame.ready -> GuidanceBanner(
+-            text = "稳住 · 可以拍",
+-            subtitle = secondaryTip,
+-            ready = true,
+-        )
++        frame.ready -> GuidanceBanner("稳住 · 可以拍", ready = true)
+         frame.viewpointDrifted -> GuidanceBanner("回到刚才的拍摄角度")
+         frame.evidence == GuideEvidence.RETURN_DIRECTION -> GuidanceBanner("转回推荐构图方向")
+-        frame.hasTarget && frame.ring == null -> GuidanceBanner("正在找回主体")
+-        frame.hasTarget && rollWarn -> GuidanceBanner("轻轻调平手机")
+-        stepFirst -> GuidanceBanner(stepCue)
+-        frame.hasTarget && moveCue != null -> GuidanceBanner(
+-            text = moveCue,
+-            subtitle = if (front) null else frame.reason,
+-        )
++        frame.hasTarget && (frame.subjectLost || frame.ring == null) -> GuidanceBanner("正在找回主体")
++        frame.hasTarget && moveCue != null -> GuidanceBanner(moveCue, action = GuideAction.PAN)
+         frame.reason != null -> GuidanceBanner(
+             text = frame.reason,
+             subtitle = secondaryTip,
+diff --git a/app/src/test/java/com/lumi/camera/camera/CaptureReadinessTest.kt b/app/src/test/java/com/lumi/camera/camera/CaptureReadinessTest.kt
+--- a/app/src/test/java/com/lumi/camera/camera/CaptureReadinessTest.kt
++++ b/app/src/test/java/com/lumi/camera/camera/CaptureReadinessTest.kt
+@@ -9,6 +9,37 @@
+ import org.junit.Test
+
+ class CaptureReadinessTest {
++    @Test fun holdingTheTargetDoesNotAuthorizeAnEarlyShot() {
++        val guide = PoseGuidance(target)
++        fun at(ms: Long, roll: Double = 0.0) = guide.update(target.pose, target.lens, ms * 1_000_000, rollDeg = roll)
++        for (ms in 0L..500L step 100L) {
++            val current = at(ms)
++            assertTrue(current.settling)
++            assertFalse(current.ready)
++        }
++        val ready = at(600)
++        assertFalse(ready.settling)
++        assertTrue(ready.ready)
++        val tilted = at(650, 8.0)
++        assertFalse(tilted.ready)
++        assertFalse(tilted.settling)
++    }
++
++    @Test fun countdownAndShutterProtectFramingWithoutBypassingConfirmation() {
++        val shutter = GuideShutter(1)
++        assertFalse(shutter.framingCommitted)
++        shutter.countingDown = true
++        assertTrue(shutter.framingCommitted)
++        assertFalse(shutter.claim(ready = false))
++        shutter.countingDown = false
++        assertFalse(shutter.framingCommitted)
++        val shot = shutter.reserve(true, { true }) { complete -> complete(true) }!!
++        assertTrue(shutter.framingCommitted)
++        shot(true) {}
++        assertTrue(shutter.fired && shutter.framingCommitted)
++        assertFalse(GuideShutter(2).framingCommitted)
++    }
++
+     private val now = 1_000_000_000L
+     private val target = Observation(0L, Pose(1.0, 0.0, 0.0, 0.0), Lens(1.0, 1.0, 0.5, 0.5), null)
+     private val aligned = PoseGuidance(target).let { guidance ->
+diff --git a/app/src/test/java/com/lumi/camera/shotplan/KeepPortraitTest.kt b/app/src/test/java/com/lumi/camera/shotplan/KeepPortraitTest.kt
+--- a/app/src/test/java/com/lumi/camera/shotplan/KeepPortraitTest.kt
++++ b/app/src/test/java/com/lumi/camera/shotplan/KeepPortraitTest.kt
+@@ -18,6 +18,24 @@
+ import org.junit.Test
+
+ class KeepPortraitTest {
++    @Test fun keepAnAlreadyBalancedPortraitButLeaveSpaceInTheDirectionOfTheGaze() {
++        val front = FaceBox(.40, .23, .60, .46)
++        val body = FaceBox(.28, .14, .72, .85)
++        fun plan(yaw: Float, preset: CompositionPreset = CompositionPreset.AUTO): Recommendation {
++            val person = SubjectCandidate(1, "人物", true, body, Uv(.5,.32), associatedFace = front,
++                associatedTrackingId = 8, headEulerAngleY = yaw)
++            val scene = frame.copy(faces = listOf(front), box = front, trackedFaces = listOf(TrackedFace(8, front, yaw)))
++            return OnDeviceCompositionAdvisor.advise(scene, listOf(person), preset, 1f, listOf(1f,2f))!!
++        }
++        val centered = plan(0f)
++        assertEquals(CompositionChoice.KEEP, centered.choice)
++        assertEquals(Uv.CENTER, centered.aimPoint)
++        assertNull(centered.suggestedZoom)
++        assertEquals(CompositionChoice.LEFT_THIRD, plan(28f).choice)
++        assertEquals(CompositionChoice.RIGHT_THIRD, plan(-28f).choice)
++        assertEquals(CompositionChoice.LEFT_THIRD, plan(0f, CompositionPreset.RULE_OF_THIRDS).choice)
++    }
++
+     private val lens = Lens(0.521, 0.391, .5, .5)
+     private val pose = Pose(1.0, .0, .0, .0)
+     private val source = Observation(0L, pose, lens, null)
+diff --git a/app/src/test/java/com/lumi/camera/shotplan/SubjectCandidatesTest.kt b/app/src/test/java/com/lumi/camera/shotplan/SubjectCandidatesTest.kt
+--- a/app/src/test/java/com/lumi/camera/shotplan/SubjectCandidatesTest.kt
++++ b/app/src/test/java/com/lumi/camera/shotplan/SubjectCandidatesTest.kt
+@@ -6,6 +6,17 @@
+ import org.junit.Test
+
+ class SubjectCandidatesTest {
++    @Test fun livePortraitPromptDescribesThePhotoAndKeepsPoseRequestsSeparate() {
++        val people = SubjectCandidates.build(listOf(FaceBox(.2,.2,.3,.34), FaceBox(.61,.21,.73,.35)), emptyList())
++        val prompt = ChatProtocol.promptFor(CompositionPreset.AUTO, people, separatePoseChannel = true)
++        assertTrue("整组外轮廓" in prompt && "忽略个人表情" in prompt)
++        assertTrue("left_third指人放左侧" in prompt && "向右看" in prompt)
++        assertTrue("远景值得保留" in prompt && "画面已经平衡选keep" in prompt)
++        assertFalse("lighting/pose" in prompt)
++        val solo = people.map { it.copy(userPicked = it.id == 2) }
++        val explicit = ChatProtocol.promptFor(CompositionPreset.SYMMETRY, solo, separatePoseChannel = true)
++        assertFalse("整组外轮廓" in explicit || "left_third" in explicit || "scenic_portrait" in explicit)
++    }
+
+     @Test fun livePromptMakesTheFieldsUsedByTheParserMandatory() {
+         val bag = SubjectCandidate(2, "包", false, FaceBox(.1,.2,.5,.8), Uv(.28,.4))
+diff --git a/app/src/test/java/com/lumi/camera/ui/CompatibilityAndGuidanceTest.kt b/app/src/test/java/com/lumi/camera/ui/CompatibilityAndGuidanceTest.kt
+--- a/app/src/test/java/com/lumi/camera/ui/CompatibilityAndGuidanceTest.kt
++++ b/app/src/test/java/com/lumi/camera/ui/CompatibilityAndGuidanceTest.kt
+@@ -180,15 +180,16 @@
+             if (direction == StepDirection.BACK) {
+                 assertEquals("身后安全再退半步", pending.guidanceStep()?.direction?.label)
+             }
+-            assertEquals("先移步，再对准绿环", stepBanner(pending)?.text)
+-            assertEquals("再拍时先移步，再对准绿环", stepBanner(pending, fired = true)?.text)
++            assertEquals(GuideAction.STEP, stepBanner(pending)?.action)
++            assertEquals(direction.label, stepBanner(pending)?.text)
++            assertEquals(direction.label, stepBanner(pending, fired = true)?.text)
+             assertEquals(
+-                "再拍时先移步，再对准绿环",
++                direction.label,
+                 stepBanner(pending.copy(isOfflineBaseline = true), "正在云端精修构图…", fired = true)?.text,
+             )
+             assertNull(stepBanner(pending)?.subtitle)
+-            assertEquals("往右移一点", stepBanner(pending.copy(stepProgress = progress.copy(satisfied = true)))?.text)
+-            assertEquals("往左移一点", stepBanner(frame.copy(ring = Point(160f, 500f)))?.text)
++            assertEquals("镜头向右转一点", stepBanner(pending.copy(stepProgress = progress.copy(satisfied = true)))?.text)
++            assertEquals("镜头向左转一点", stepBanner(frame.copy(ring = Point(160f, 500f)))?.text)
+         }
+     }
+
+@@ -224,14 +225,41 @@
+         assertNull(frame.copy(confirmBackground = true).guidanceStep())
+         val hint = "已对齐 · 向左挪半步"
+         assertEquals(hint, stepBanner(frame.copy(alignedHint = hint))?.text)
+-        assertEquals("先移步，再对准绿环", stepBanner(frame.copy(isOfflineBaseline = true), "正在云端精修构图…")?.text)
++        assertEquals(step.direction.label, stepBanner(frame.copy(isOfflineBaseline = true), "正在云端精修构图…")?.text)
++    }
++
++    @Test fun lockedPortraitTakesPriorityOverOtherFacesAndModelPoseLabels() {
++        val frame = Viewfinder(liveFaceCount = 5, poseGender = PoseSubjectGroup.GROUP)
++        val preferred = PoseSubjectGroup.MALE
++        assertEquals(preferred, frame.copy(portraitCount = 1).poseGroupForTarget(preferred))
++        assertEquals(PoseSubjectGroup.COUPLE, frame.copy(portraitCount = 2).poseGroupForTarget(preferred))
++        assertEquals(PoseSubjectGroup.GROUP, frame.copy(liveFaceCount = 1, portraitCount = 3).poseGroupForTarget(preferred))
++        assertEquals(PoseSubjectGroup.GROUP, frame.poseGroupForTarget(preferred))
++    }
++
++    @Test fun oneInstructionAtATimeAndStopTurningAsSoonAsTheTargetIsReached() {
++        val f = Viewfinder(hasTarget = true, ring = Point(260f, 500f), reason = "主体放右三分")
++        val pan = stepBanner(f)!!
++        val other = stepBanner(f.copy(ring = Point(700f, 500f)))!!
++        assertNull(pan.subtitle)
++        assertEquals(GuideAction.PAN, pan.action)
++        val stable = GuidanceBannerStabilizer()
++        assertEquals(pan, stable.update(pan, 0))
++        assertEquals(pan, stable.update(other, 80))
++        assertEquals(other, stable.update(other, 240))
++        val hold = stepBanner(f.copy(settling = true))!!
++        assertEquals("位置合适，稳住手机", stable.update(hold, 250)?.text)
++        assertFalse(hold.ready)
++        val zoom = stepBanner(f.copy(settling = true, suggestedZoom = 2f))
++        assertEquals(GuideAction.ZOOM, stable.update(zoom, 260)?.action)
++        assertEquals("正在找回主体", stable.update(stepBanner(f.copy(subjectLost = true)), 270)?.text)
+     }
+
+     @Test
+     fun guidanceBannerStabilizerHoldsDirectionalCueAndReportsRemainingHold() {
+         val stabilizer = GuidanceBannerStabilizer()
+-        val left = GuidanceBanner("往左移一点")
+-        val right = GuidanceBanner("往右移一点")
++        val left = GuidanceBanner("镜头向左转一点")
++        val right = GuidanceBanner("镜头向右转一点")
+         val ready = GuidanceBanner("稳住 · 可以拍", ready = true)
+         val lost = GuidanceBanner("未检测到主体，移回画面或重新推荐")
+
+@@ -310,16 +338,16 @@
+             viewWidthPx = 1000f,
+             viewHeightPx = 1333f,
+         )
+-        assertEquals("往右移一点", refiningBanner?.text)
++        assertEquals("镜头向右转一点", refiningBanner?.text)
+         assertEquals("云端精修中…", refiningBanner?.subtitle)
+     }
+
+     @Test
+     fun directionalMoveCueMapsRingOffsetToShortActionableText() {
+-        assertEquals("往右移一点", directionalMoveCue(Point(750f, 500f), 1000f, 1000f))
+-        assertEquals("往左移一点", directionalMoveCue(Point(250f, 500f), 1000f, 1000f))
+-        assertEquals("稍微抬高一点", directionalMoveCue(Point(500f, 220f), 1000f, 1000f))
+-        assertEquals("稍微放低一点", directionalMoveCue(Point(500f, 780f), 1000f, 1000f))
++        assertEquals("镜头向右转一点", directionalMoveCue(Point(750f, 500f), 1000f, 1000f))
++        assertEquals("镜头向左转一点", directionalMoveCue(Point(250f, 500f), 1000f, 1000f))
++        assertEquals("镜头向上抬一点", directionalMoveCue(Point(500f, 220f), 1000f, 1000f))
++        assertEquals("镜头向下压一点", directionalMoveCue(Point(500f, 780f), 1000f, 1000f))
+         assertEquals("微调对准绿环", directionalMoveCue(Point(510f, 495f), 1000f, 1000f))
+     }
+
+diff --git a/app/src/test/java/com/lumi/camera/ui/Round7Wave1CaptureAxesTest.kt b/app/src/test/java/com/lumi/camera/ui/Round7Wave1CaptureAxesTest.kt
+--- a/app/src/test/java/com/lumi/camera/ui/Round7Wave1CaptureAxesTest.kt
++++ b/app/src/test/java/com/lumi/camera/ui/Round7Wave1CaptureAxesTest.kt
+@@ -15,10 +15,10 @@
+     private val viewports = listOf(Extent(600, 800), Extent(960, 540), Extent(540, 960), Extent(450, 1000))
+
+     @Test fun c5DirectionalTextUsesPhotoAxesAfterThePreviewHasMirroredOnce() {
+-        val right = "往右移一点"
+-        val left = "往左移一点"
+-        val up = "稍微抬高一点"
+-        val down = "稍微放低一点"
++        val right = "镜头向右转一点"
++        val left = "镜头向左转一点"
++        val up = "镜头向上抬一点"
++        val down = "镜头向下压一点"
+         for (size in viewports) for (front in listOf(false, true)) {
+             val geometry = FrameGeometry(size, Crop(0,0,size.width,size.height), 0, front)
+             val map = FrameMapping(geometry, size)
