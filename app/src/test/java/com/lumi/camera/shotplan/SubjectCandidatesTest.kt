@@ -13,6 +13,7 @@ class SubjectCandidatesTest {
         assertTrue("left_third指人放左侧" in prompt && "向右看" in prompt)
         assertTrue("远景值得保留" in prompt && "画面已经平衡选keep" in prompt)
         assertTrue("边缘亮斑" in prompt && "保留有意义的环境" in prompt)
+        assertTrue("脸部明暗" in prompt && "景别选机位" in prompt)
         assertFalse("lighting/pose" in prompt)
         val solo = people.map { it.copy(userPicked = it.id == 2) }
         val explicit = ChatProtocol.promptFor(CompositionPreset.SYMMETRY, solo, separatePoseChannel = true)

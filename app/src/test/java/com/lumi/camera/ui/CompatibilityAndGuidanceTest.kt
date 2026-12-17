@@ -23,6 +23,8 @@ import com.lumi.camera.vision.FaceBox
 import com.lumi.camera.vision.HeadLine
 import com.lumi.camera.vision.LightFinder
 import com.lumi.camera.vision.LightSample
+import com.lumi.camera.shotplan.PortraitViewpoint
+import com.lumi.camera.shotplan.CompositionPreset
 import com.lumi.camera.vision.PostShotRecrop
 import com.lumi.camera.vision.SubjectPixels
 import org.junit.Assert.assertEquals
@@ -255,6 +257,25 @@ class CompatibilityAndGuidanceTest {
         assertEquals(PoseSubjectGroup.COUPLE, frame.copy(portraitCount = 2).poseGroupForTarget(preferred))
         assertEquals(PoseSubjectGroup.GROUP, frame.copy(liveFaceCount = 1, portraitCount = 3).poseGroupForTarget(preferred))
         assertEquals(PoseSubjectGroup.GROUP, frame.poseGroupForTarget(preferred))
+    }
+
+    @Test fun viewpointAdviceLeavesShutterReferenceAndExplicitAnglesAlone() {
+        val tip = PortraitViewpoint.LOWER_WAIST
+        val manual = Viewfinder(hasTarget = true, ring = Point(500f,500f), ready = true, portraitCount = 1,
+            portraitViewpoint = tip)
+        fun show(frame: Viewfinder, front: Boolean = false, preset: CompositionPreset = CompositionPreset.AUTO,
+            mode: ProactivityMode = ProactivityMode.MANUAL) = resolveGuidanceBanner(
+                frame, true, front, null, false, false, mode, 1000f, 1000f, preset)
+        assertEquals(tip.tip, show(manual)?.subtitle)
+        assertEquals(true, show(manual)?.ready)
+        assertEquals(tip.hint, show(manual.copy(ready = false))?.subtitle)
+        assertNull(show(manual, front = true)?.subtitle)
+        assertNull(show(manual, preset = CompositionPreset.LOW_ANGLE)?.subtitle)
+        assertNull(show(manual, mode = ProactivityMode.QUIET)?.subtitle)
+        assertNull(show(manual.copy(referenceGuidance = com.lumi.camera.shotplan.ReferenceGuidance(beyondTip = "保留原角度")))?.subtitle)
+        assertNull(stepBanner(manual)?.subtitle)
+        val light = LightFinder.analyze(LightSample(160,160,160,160,160, -70, hasFace = true))
+        assertEquals(light.photographerTip, show(manual.copy(lightGuidance = light))?.subtitle)
     }
 
     @Test fun showTheLivePhotographerTipOnlyWhenItDoesNotCompeteWithCapture() {

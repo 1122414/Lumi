@@ -82,6 +82,7 @@ import com.lumi.camera.shotplan.ModelConfig
 import com.lumi.camera.shotplan.ModelFailure
 import com.lumi.camera.shotplan.PhotoSceneKind
 import com.lumi.camera.shotplan.ShotScale
+import com.lumi.camera.shotplan.PortraitViewpoint
 import com.lumi.camera.shotplan.FramingGeometry
 import com.lumi.camera.shotplan.closeupFallback
 import com.lumi.camera.shotplan.ModelReply
@@ -287,6 +288,7 @@ internal data class Viewfinder(
     val stepProgress: StepProgress? = null,
     val referenceGuidance: ReferenceGuidance? = null,
     val lightGuidance: LightGuidance? = null,
+    val portraitViewpoint: PortraitViewpoint? = null,
     val poseSilhouette: PoseSilhouette? = null,
     val isOfflineBaseline: Boolean = false,
     val meanLuma: Int? = null,
@@ -1392,6 +1394,18 @@ internal class CameraSession(
         val stabilizedLight = if (activePersonOutline != null)
             lightStabilizer.forPortrait(livePortrait, now, observer?.subject?.generation, poseMemberIds())
         else lightStabilizer.update(fresh?.lumaStats?.lightGuidance, now).takeIf { fresh != null }
+        val viewpoint = if (livePortrait != null && current != null && active != null &&
+            presetSelection.preset == CompositionPreset.AUTO && active.target.referenceGuidance == null &&
+            !active.target.poseOnly && active.target.stepDirection == null && activeSuggestedZoom == null &&
+            active.target.choice !in setOf(CompositionChoice.LOW_ANGLE_TALL, CompositionChoice.SCENIC_PORTRAIT)) {
+            val scale = active.target.framing.anchors?.scale
+            val body = if (scale == ShotScale.FULL_BODY) latestShift?.takeIf {
+                it.matched && it.timeNs == current.timeNs
+            }?.let { active.target.liveSubjectBounds(current.pose, current.lens, it) } else null
+            val faces = if (poseMemberIds() == livePortrait.meteredMemberIds && livePortrait.sampledFaces)
+                livePortrait.meteredFaces else emptyList()
+            PortraitViewpoint.recommend(current, livePortrait.axes, scale, faces, body)
+        } else null
         val headLine = fresh?.takeIf { it.subjectGeneration == observer?.subject?.generation }?.lumaStats?.headLine
         val readiness = captureReadiness(guide, now, evidenceNs, rawStep, activeSuggestedZoom,
             active?.target?.directorCue, active?.target?.isOfflineBaseline == true, faceIdentityConfirmed, active?.backgroundConfirmed == true,
@@ -1458,6 +1472,7 @@ internal class CameraSession(
             stepProgress = visibleStep,
             referenceGuidance = active?.target?.referenceGuidance,
             lightGuidance = if (active != null) stabilizedLight else null,
+            portraitViewpoint = viewpoint,
             poseSilhouette = active?.target?.poseSilhouette,
             lockedPoseFaces = if (activePersonOutline != null && poseFrame != null && poseObservation != null &&
                 !subjectLost && !zoom.changing && poseFrame.capturedNs >= zoomSinceNs && poseFrame.geometry == geometry) {

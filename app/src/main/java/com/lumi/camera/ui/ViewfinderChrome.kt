@@ -76,6 +76,7 @@ import com.lumi.camera.shotplan.PoseSubjectGroup
 import com.lumi.camera.shotplan.PresetSelection
 import com.lumi.camera.shotplan.ProactivityMode
 import com.lumi.camera.shotplan.DirectorCategory
+import com.lumi.camera.vision.LightPosition
 import com.lumi.camera.vision.PostShotRecrop
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -228,8 +229,23 @@ internal fun resolveGuidanceBanner(
             else -> null
         }
     }
-    val liveTip = frame.lightGuidance?.photographerTip?.takeIf {
-        !front && frame.referenceGuidance == null && !frame.incompleteGroup && proactivityMode != ProactivityMode.QUIET
+    val canAdvise = !front && frame.referenceGuidance == null && !frame.incompleteGroup &&
+        !frame.subjectLost && !frame.viewpointDrifted && proactivityMode != ProactivityMode.QUIET
+    val viewpoint = frame.portraitViewpoint?.takeIf { canAdvise && preset == CompositionPreset.AUTO }
+    val light = frame.lightGuidance?.takeIf { canAdvise && it.photographerTip != null }
+    val preferLight = light != null && light.position != LightPosition.LEFT_SIDE && light.position != LightPosition.RIGHT_SIDE
+    val liveTip = when {
+        preferLight -> light?.photographerTip
+        viewpoint != null -> viewpoint.tip
+        else -> light?.photographerTip
+    }
+    // During alignment use a descriptive cue, never a second movement instruction.
+    val context = when {
+        !canAdvise -> null
+        preferLight -> light?.position?.label
+        viewpoint != null -> viewpoint.hint
+        frame.compositionChoice == CompositionChoice.SCENIC_PORTRAIT -> "人景 · 保留远景层次"
+        else -> light?.position?.label
     }
     val director = frame.directorCue?.takeUnless {
         frame.portraitCount != null && it.category == DirectorCategory.LIGHTING
@@ -276,7 +292,7 @@ internal fun resolveGuidanceBanner(
                 else -> null
             },
         )
-        canGuide && frame.settling -> GuidanceBanner("位置合适，稳住手机", action = GuideAction.STEADY)
+        canGuide && frame.settling -> GuidanceBanner("位置合适，稳住手机", subtitle = context, action = GuideAction.STEADY)
         cloudRefining && canGuide && frame.isOfflineBaseline -> GuidanceBanner(
             text = when {
                 frame.ready && autoShoot && !autoShotFired -> "构图就绪 · 稳住自动拍"
@@ -294,7 +310,8 @@ internal fun resolveGuidanceBanner(
         frame.viewpointDrifted -> GuidanceBanner("回到刚才的拍摄角度")
         frame.evidence == GuideEvidence.RETURN_DIRECTION -> GuidanceBanner("转回推荐构图方向")
         frame.hasTarget && (frame.subjectLost || frame.ring == null) -> GuidanceBanner("正在找回主体")
-        frame.hasTarget && moveCue != null -> GuidanceBanner(moveCue, action = GuideAction.PAN)
+        frame.hasTarget && moveCue != null -> GuidanceBanner(moveCue, subtitle = viewpoint?.hint
+            ?.takeIf { !preferLight && canGuide }, action = GuideAction.PAN)
         frame.reason != null -> GuidanceBanner(
             text = frame.reason,
             subtitle = secondaryTip,

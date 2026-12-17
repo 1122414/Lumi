@@ -75,8 +75,8 @@ internal object ChatProtocol {
                     append("远景值得保留才用scenic_portrait，不要放大裁掉环境。")
                 }
             }
-            append("能避开边缘亮斑或路人才换边，保留有意义的环境。画面已经平衡选keep。")
-            if (separatePoseChannel) append("只指导拍摄者，不指挥模特。")
+            append("避开边缘亮斑或路人，保留有意义的环境。画面已经平衡选keep。")
+            if (separatePoseChannel) append("只指导拍摄者。按脸部明暗借侧光，按景别选机位，勿指挥模特。")
         }
         append("按头脚和视线留白，忽略标记线。reason限10字，只写效果。")
         val focus = if (separatePoseChannel) "framing/background/lighting" else "framing/background/lighting/pose"
