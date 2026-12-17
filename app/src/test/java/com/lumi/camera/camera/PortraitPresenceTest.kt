@@ -28,6 +28,35 @@ class PortraitPresenceTest {
         ((y + bias) shl 16) or 0x8477
     })
 
+    @Test fun onlyTheFirstUnconfirmedInFrameProjectionWaits() {
+        assertTrue(waitingForOutlineMatch(true, null, null))
+        assertTrue(waitingForOutlineMatch(true, null, shift.copy(matched = false)))
+        assertFalse(waitingForOutlineMatch(true, null, shift))
+        assertFalse(waitingForOutlineMatch(true, 25, null))
+        assertFalse(waitingForOutlineMatch(false, null, null))
+    }
+
+    @Test fun aFreshPoseCannotReviveAnUnconfirmedPersonOrObject() {
+        val lastMatch = 1_000_000_000L
+        val lastVisible = lastMatch + 2 * RotationGuidance.FRESH_NS
+        assertFalse(outlineMatchExpired(true, lastMatch, lastVisible))
+        assertTrue(outlineMatchExpired(true, lastMatch, lastVisible + 1))
+        val resumed = lastVisible + 900_000_000L
+        assertTrue(outlineMatchExpired(true, lastMatch, resumed))
+        assertFalse(outlineMatchExpired(false, lastMatch, resumed))
+        assertFalse(outlineMatchExpired(true, resumed, resumed))
+        assertTrue(outlineMatchExpired(true, resumed + 1, resumed))
+    }
+
+    @Test fun hideUnconfirmedOutlineBeforeAbandoningRecovery() {
+        val start = 1_000_000_000L
+        val expires = start + 2 * RotationGuidance.FRESH_NS
+        assertFalse(outlineExpired(start, expires - 1))
+        assertTrue(outlineExpired(start, expires))
+        assertTrue(outlineExpired(start, expires + 1_000_000_000L))
+        assertFalse(outlineExpired(null, expires + 1_000_000_000L))
+    }
+
     @Test fun similarColourWallCannotKeepABoxAliveWhileExposureAndReturnStillWork() {
         val portrait = SelectedSubject.fromBox("人物", true, body, Uv(.5, .5))
         val original = scene()
@@ -45,6 +74,29 @@ class PortraitPresenceTest {
         }
         val back = tracker.track(source.copy(timeNs = 2_050_000_000), original)
         assertTrue(back.supportsPortrait(back.timeNs, false, true, emptyList(), null))
+    }
+
+    @Test fun texturedAccessoryCannotMatchAFeaturelessSurfaceAndCanReturn() {
+        val selected = SelectedSubject.fromBox("物体", false, body, Uv(.5, .5))
+        val original = scene()
+        val tracker = SubjectTracker.from(SubjectOutline.instantBox(source, selected, original)!!, original)!!
+        assertTrue(tracker.track(source.copy(timeNs = 50_000_000), scene(bias = 12)).matched)
+        val wall = scene(wall = true)
+        val noise = SubjectPixels(120, 160, IntArray(120 * 160) { ((109 + it % 3) shl 16) or 0x8477 })
+        for (i in 2..40) {
+            val image = if (i % 2 == 0) wall else noise
+            assertFalse(tracker.track(source.copy(timeNs = i * 50_000_000L), image).matched)
+        }
+        assertTrue(tracker.track(source.copy(timeNs = 2_050_000_000), original).matched)
+    }
+
+    @Test fun anObjectWithOnlyChromaTextureCanStillBeTracked() {
+        val selected = SelectedSubject.fromBox("物体", false, body, Uv(.5, .5))
+        val pixels = SubjectPixels(120, 160, IntArray(120 * 160) {
+            0x808000 or (60 + (it % 120) / 2 + (it / 120) / 2)
+        })
+        val tracker = SubjectTracker.from(SubjectOutline.instantBox(source, selected, pixels)!!, pixels)!!
+        assertTrue(tracker.track(source.copy(timeNs = 50_000_000), pixels).matched)
     }
 
     @Test fun onlyAFaceInTheTrackedRegionCanBridgeATurnAndItNeverConfirmsIdentity() {

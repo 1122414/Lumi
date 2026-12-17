@@ -13,23 +13,49 @@ import androidx.camera.core.ImageCaptureException
 import androidx.core.graphics.get
 import androidx.exifinterface.media.ExifInterface
 import com.lumi.camera.BuildConfig
+import com.lumi.camera.guidance.Uv
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.Executor
 
-internal fun PortraitReference.accepts(bitmap: Bitmap, orientation: Int = 1): Boolean {
-    val accepted = matches { point ->
+// No check for manual shots. An automatic shot may have an object instead of a portrait.
+internal class AutoCaptureCheck(val portrait: PortraitReference?, val objectReference: PortraitReference?)
+
+internal fun hasRgbVariation(width: Int, height: Int, readRow: (Int, IntArray) -> Unit): Boolean {
+    val row = IntArray(width)
+    var first = 0
+    for (y in 0 until height) {
+        readRow(y, row)
+        if (y == 0) first = row[0] and 0xFFFFFF
+        if (row.any { (it and 0xFFFFFF) != first }) return true
+    }
+    return false
+}
+
+internal fun AutoCaptureCheck.accepts(bitmap: Bitmap, orientation: Int = 1): Boolean {
+    fun lumaAt(point: Uv): Int {
         val p = point.encodedPoint(orientation)
         val color = bitmap[(p.x * bitmap.width).toInt(), (p.y * bitmap.height).toInt()]
-        (77 * (color shr 16 and 255) + 150 * (color shr 8 and 255) + 29 * (color and 255)) shr 8
+        return (77 * (color shr 16 and 255) + 150 * (color shr 8 and 255) + 29 * (color and 255)) shr 8
     }
+    val reference = portrait
+    if (reference == null) {
+        // Keep the whole-frame check even if the preview could not supply a usable region.
+        val varied = hasRgbVariation(bitmap.width, bitmap.height) { y, row ->
+            bitmap.getPixels(row, 0, row.size, 0, y, row.size, 1)
+        }
+        val accepted = varied && objectReference?.keepsObjectDetail(::lumaAt) != false
+        if (BuildConfig.DEBUG) Log.d("LumiAuto", "object accepted=$accepted variation=$varied")
+        return accepted
+    }
+    val accepted = reference.matches(::lumaAt)
     if (BuildConfig.DEBUG) Log.d("LumiAuto", "portrait accepted=$accepted")
     return accepted
 }
 
 // CameraX can expose well after the last ready frame. Inspect a thumbnail in private storage,
 // then copy the original JPEG unchanged. A mismatch must never create a public gallery row.
-internal fun PortraitReference.captureJpeg(
+internal fun AutoCaptureCheck.captureJpeg(
     context: Context,
     camera: ImageCapture,
     metadata: ImageCapture.Metadata,
@@ -50,7 +76,7 @@ internal fun PortraitReference.captureJpeg(
                         file.delete()
                     }
                 },
-                onComplete = { complete(it ?: Result.failure(IllegalStateException("Portrait check failed"))) },
+                onComplete = { complete(it ?: Result.failure(IllegalStateException("Automatic frame check failed"))) },
             )
             if (!submitted) {
                 file.delete()
@@ -71,9 +97,10 @@ internal fun PortraitReference.captureJpeg(
     }
 }
 
-private fun PortraitReference.matchesFile(file: File): Boolean {
-    val exif = ExifInterface(file.absolutePath)
-    val orientation = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+private fun AutoCaptureCheck.matchesFile(file: File): Boolean {
+    val orientation = if (portrait == null && objectReference == null) ExifInterface.ORIENTATION_NORMAL else {
+        ExifInterface(file.absolutePath).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+    }
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.absolutePath, options)
     options.inJustDecodeBounds = false

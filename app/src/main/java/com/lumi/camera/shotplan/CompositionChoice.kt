@@ -198,3 +198,42 @@ internal enum class CompositionChoice(val wireName: String, val label: String) {
         }
     }
 }
+
+// KEEP already accepted the original framing, including any tight edge. A small scale
+// change can consume that margin, but must not suddenly impose a new one.
+internal fun keptCenter(box: FaceBox, center: Uv, width: Double, height: Double,
+    required: List<FaceBox> = emptyList()): Uv {
+    fun axis(start: Double, end: Double, wanted: Double, size: Double, low: Double, high: Double): Double {
+        val mid = (start + end) / 2
+        val scale = size / (end - start).coerceAtLeast(0.001)
+        val before = mid - minOf(start, low)
+        val after = maxOf(end, high) - mid
+        val margin = minOf(0.08, wanted - before, 1 - wanted - after).coerceAtLeast(0.0)
+        val lower = scale * before + margin
+        val upper = 1 - scale * after - margin
+        return if (lower <= upper) wanted.coerceIn(lower, upper) else ((lower + upper) / 2).coerceIn(0.0, 1.0)
+    }
+    return Uv(
+        axis(box.left, box.right, center.x, width,
+            required.minOfOrNull { it.left } ?: box.left, required.maxOfOrNull { it.right } ?: box.right),
+        axis(box.top, box.bottom, center.y, height,
+            required.minOfOrNull { it.top } ?: box.top, required.maxOfOrNull { it.bottom } ?: box.bottom),
+    )
+}
+
+// Let a confirmed portrait breathe within the chosen KEEP composition. Only
+// compensate subject-relative motion, never camera rotation or a crowded edge.
+internal fun portraitKeepAim(desired: Uv, delta: Uv, size: Uv, box: FaceBox, required: FaceBox): Uv {
+    fun axis(wanted: Double, motion: Double, span: Double, start: Double, end: Double, lo: Double, hi: Double): Double {
+        val tolerance = minOf(0.025, span * 0.10)
+        val scale = span / (end - start).coerceAtLeast(0.001)
+        val mid = (start + end) / 2
+        val before = (wanted - (mid - lo) * scale - 0.02).coerceIn(0.0, tolerance)
+        val after = (1 - wanted - (hi - mid) * scale - 0.02).coerceIn(0.0, tolerance)
+        return wanted + motion.coerceIn(-before, after)
+    }
+    return Uv(
+        axis(desired.x, delta.x, size.x, box.left, box.right, required.left, required.right),
+        axis(desired.y, delta.y, size.y, box.top, box.bottom, required.top, required.bottom),
+    )
+}

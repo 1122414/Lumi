@@ -23,6 +23,7 @@ internal data class TrackedShift(
 // Compensates close-up parallax, distance change (e.g. stepping back after 2x zoom), and AE shifts.
 internal class SubjectTracker private constructor(
     private val source: Observation,
+    private val portrait: Boolean,
     private val samples: List<Sample>,
     private val center: Uv,
 ) {
@@ -250,6 +251,13 @@ internal class SubjectTracker private constructor(
             }
         }
 
+        if (!portrait && lostObjectContrast(projected, image, projectedCenter.x + bestDx,
+                projectedCenter.y + bestDy, bestScale)) {
+            wasMatched = false
+            pendingJumpDx = null
+            pendingJumpDy = null
+            return TrackedShift(initDx, initDy, current.lens, current.timeNs, matched = false, scale = initScale)
+        }
         val postGuardDist = hypot(bestDx - initDx, bestDy - initDy)
         val jumpGuardThreshold = 0.14 * scaleRatio.coerceAtLeast(1.0)
         if (wasMatched && postGuardDist > jumpGuardThreshold) {
@@ -284,6 +292,27 @@ internal class SubjectTracker private constructor(
         val consistent = templateConsistent(projected, image, projectedCenter.x + bestDx, projectedCenter.y + bestDy, bestScale)
         return TrackedShift(lastDx, lastDy, current.lens, current.timeNs, matched = true, scale = lastScale,
             templateConsistent = consistent)
+    }
+
+    // Include the boundary ring: a plain object may only have contrast along its silhouette.
+    // Check channel spans, not brightness. Four levels leave room for small compression noise.
+    private fun lostObjectContrast(samples: List<ProjectedSample>, image: SubjectPixels,
+        x: Double, y: Double, scale: Double): Boolean {
+        for (channel in 16 downTo 0 step 8) {
+            var low = 255
+            var high = 0
+            for (s in samples) {
+                val live = image.at(x + s.ox * scale, y + s.oy * scale) ?: continue
+                val value = (live shr channel) and 255
+                low = minOf(low, value)
+                high = maxOf(high, value)
+                if (high - low >= 4) return false
+            }
+        }
+        // Legacy templates can be uniform even at capture.
+        return (16 downTo 0 step 8).any { channel ->
+            samples.maxOf { (it.color shr channel) and 255 } - samples.minOf { (it.color shr channel) and 255 } >= 8
+        }
     }
 
     // A wall can match the average colour of clothing. Check spatial contrast once at the
@@ -358,7 +387,7 @@ internal class SubjectTracker private constructor(
             }
             if (interiorCount < 5 || samples.size < 8) return null
             val center = Uv((b.left + b.right) / 2.0, (b.top + b.bottom) / 2.0)
-            return SubjectTracker(outline.sourceObservation, samples, center)
+            return SubjectTracker(outline.sourceObservation, outline.person, samples, center)
         }
     }
 }

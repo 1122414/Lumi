@@ -177,6 +177,13 @@ internal fun directionalMoveCue(
     }
 }
 
+internal fun Viewfinder.guidanceStep(): StepProgress? {
+    if (!hasTarget || ring == null || subjectLost || viewpointDrifted ||
+        evidence == GuideEvidence.RETURN_DIRECTION || suggestedZoom != null
+    ) return null
+    return stepProgress
+}
+
 internal fun resolveGuidanceBanner(
     frame: Viewfinder,
     bound: Boolean,
@@ -214,22 +221,25 @@ internal fun resolveGuidanceBanner(
         }
     }
     val moveCue = directionalMoveCue(frame.ring, viewWidthPx, viewHeightPx)
+    val stepFirst = frame.guidanceStep()?.satisfied == false
+    val stepCue = if (autoShotFired) "再拍时先移步，再对准绿环" else "先移步，再对准绿环"
     val cloudRefining = recommendationStatus != null &&
         (recommendationStatus.contains("正在") || recommendationStatus.contains("构图…"))
     return when {
         !bound -> GuidanceBanner(if (front) "正在打开前置相机" else "正在打开后置相机", subtle = true)
         cloudRefining && frame.hasTarget && frame.isOfflineBaseline && frame.ring != null && !frame.viewpointDrifted -> GuidanceBanner(
             text = when {
-                frame.ready && autoShoot && !autoShotFired -> "构图就绪 · 自动拍摄中"
+                frame.ready && autoShoot && !autoShotFired -> "构图就绪 · 稳住自动拍"
                 frame.ready -> "稳住 · 可以拍"
                 rollWarn -> "轻轻调平手机"
+                stepFirst -> stepCue
                 else -> moveCue ?: frame.reason ?: "端侧构图已就绪"
             },
             subtitle = if (front) null else "云端精修中…",
             ready = frame.ready,
         )
         recommendationStatus != null -> GuidanceBanner(recommendationStatus)
-        frame.ready && autoShoot && !autoShotFired -> GuidanceBanner("构图就绪 · 自动拍摄中", ready = true)
+        frame.ready && autoShoot && !autoShotFired -> GuidanceBanner("构图就绪 · 稳住自动拍", ready = true)
         frame.ready && pendingStep != null -> GuidanceBanner("构图就绪 · ${pendingStep.direction.label}", ready = true)
         frame.ready -> GuidanceBanner(
             text = "稳住 · 可以拍",
@@ -240,6 +250,7 @@ internal fun resolveGuidanceBanner(
         frame.evidence == GuideEvidence.RETURN_DIRECTION -> GuidanceBanner("转回推荐构图方向")
         frame.hasTarget && frame.ring == null -> GuidanceBanner("正在找回主体")
         frame.hasTarget && rollWarn -> GuidanceBanner("轻轻调平手机")
+        stepFirst -> GuidanceBanner(stepCue)
         frame.hasTarget && moveCue != null -> GuidanceBanner(
             text = moveCue,
             subtitle = if (front) null else frame.reason,

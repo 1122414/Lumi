@@ -7,6 +7,9 @@ import com.lumi.camera.camera.OemFamily
 import com.lumi.camera.camera.Point
 import com.lumi.camera.camera.Viewfinder
 import com.lumi.camera.camera.buildSubjectChoiceChips
+import com.lumi.camera.guidance.GuideEvidence
+import com.lumi.camera.guidance.StepDirection
+import com.lumi.camera.guidance.StepProgress
 import com.lumi.camera.guidance.Uv
 import com.lumi.camera.observability.LumiCrashGuard
 import com.lumi.camera.shotplan.ChatProtocol
@@ -133,6 +136,60 @@ class CompatibilityAndGuidanceTest {
         )
     }
 
+    private fun stepBanner(frame: Viewfinder, status: String? = null, fired: Boolean = false) =
+        resolveGuidanceBanner(
+            frame = frame,
+            bound = true,
+            front = false,
+            recommendationStatus = status,
+            autoShoot = true,
+            autoShotFired = fired,
+            proactivityMode = ProactivityMode.PROACTIVE,
+            viewWidthPx = 1000f,
+            viewHeightPx = 1000f,
+        )
+
+    @Test
+    fun askForTheStepBeforePanningEvenWhenTheRingPointsTheOtherWay() {
+        val frame = Viewfinder(hasTarget = true, ring = Point(780f, 500f))
+        for (direction in StepDirection.entries) {
+            val progress = StepProgress(direction, .3f, satisfied = false)
+            val pending = frame.copy(stepProgress = progress)
+            if (direction == StepDirection.BACK) {
+                assertEquals("身后安全再退半步", pending.guidanceStep()?.direction?.label)
+            }
+            assertEquals("先移步，再对准绿环", stepBanner(pending)?.text)
+            assertEquals("再拍时先移步，再对准绿环", stepBanner(pending, fired = true)?.text)
+            assertEquals(
+                "再拍时先移步，再对准绿环",
+                stepBanner(pending.copy(isOfflineBaseline = true), "正在云端精修构图…", fired = true)?.text,
+            )
+            assertNull(stepBanner(pending)?.subtitle)
+            assertEquals("往右移一点", stepBanner(pending.copy(stepProgress = progress.copy(satisfied = true)))?.text)
+            assertEquals("往左移一点", stepBanner(frame.copy(ring = Point(160f, 500f)))?.text)
+        }
+    }
+
+    @Test
+    fun recoveryAndShutterFeedbackKeepPriorityOverTheStep() {
+        val step = StepProgress(StepDirection.RIGHT, .2f, satisfied = false)
+        val frame = Viewfinder(hasTarget = true, ring = Point(180f, 500f), stepProgress = step)
+        assertEquals(step, frame.guidanceStep())
+        assertNull(frame.copy(suggestedZoom = 2f).guidanceStep())
+        assertNull(frame.copy(subjectLost = true).guidanceStep())
+        assertNull(frame.copy(viewpointDrifted = true).guidanceStep())
+        assertNull(frame.copy(ring = null).guidanceStep())
+        val offscreen = frame.copy(evidence = GuideEvidence.RETURN_DIRECTION)
+        assertNull(offscreen.guidanceStep())
+        assertEquals("转回推荐构图方向", stepBanner(offscreen)?.text)
+        assertEquals("正在找回主体", stepBanner(frame.copy(ring = null))?.text)
+        assertEquals("未检测到主体", stepBanner(frame.copy(subjectLost = true), "未检测到主体")?.text)
+        assertEquals("轻轻调平手机", stepBanner(frame.copy(rollDeg = 15.0))?.text)
+        val ready = frame.copy(ready = true, stepProgress = step.copy(satisfied = true))
+        assertEquals("构图就绪 · 稳住自动拍", stepBanner(ready)?.text)
+        assertEquals("稳住 · 可以拍", stepBanner(ready, fired = true)?.text)
+    }
+
     @Test
     fun guidanceBannerStabilizerHoldsDirectionalCueAndReportsRemainingHold() {
         val stabilizer = GuidanceBannerStabilizer()
@@ -154,6 +211,26 @@ class CompatibilityAndGuidanceTest {
         assertEquals(ready, stabilizer.update(ready, nowMs = 2_700L, minHoldMs = 1_500L))
         // Clearing bypasses hold window immediately.
         assertEquals(null, stabilizer.update(null, nowMs = 2_750L, minHoldMs = 1_500L))
+    }
+
+    @Test
+    fun alignmentAsksToHoldSteadyBeforeTheAutomaticShutterIsCommitted() {
+        fun banner(auto: Boolean, fired: Boolean, status: String? = null) = resolveGuidanceBanner(
+            frame = Viewfinder(hasTarget = true, ready = true, isOfflineBaseline = true, ring = Point(500f, 500f)),
+            bound = true,
+            front = false,
+            recommendationStatus = status,
+            autoShoot = auto,
+            autoShotFired = fired,
+            proactivityMode = ProactivityMode.PROACTIVE,
+            viewWidthPx = 1000f,
+            viewHeightPx = 1000f,
+        )?.text
+
+        assertEquals("构图就绪 · 稳住自动拍", banner(auto = true, fired = false))
+        assertEquals("构图就绪 · 稳住自动拍", banner(auto = true, fired = false, status = "正在云端精修构图…"))
+        assertEquals("稳住 · 可以拍", banner(auto = false, fired = false))
+        assertEquals("稳住 · 可以拍", banner(auto = true, fired = true))
     }
 
     @Test

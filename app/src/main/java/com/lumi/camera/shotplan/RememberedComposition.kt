@@ -22,6 +22,9 @@ internal class RememberedComposition private constructor(val geometry: FrameGeom
     val poseSilhouette: PoseSilhouette? = null, val isOfflineBaseline: Boolean = false,
     val poseScene: PoseScene? = null, val poseGender: PoseSubjectGroup? = null) {
 
+    private val keptPortrait = if (choice == CompositionChoice.KEEP && outline?.person == true &&
+        (backgroundSource.subject?.id ?: -1) >= 0) outline.bounds else null
+
     fun withPreset(selection: PresetSelection, livePose: Pose, liveLens: Lens, shift: TrackedShift?): RememberedComposition {
         val trackedOutline = outline ?: return this
         if (selection.preset == CompositionPreset.AUTO) {
@@ -103,14 +106,18 @@ internal class RememberedComposition private constructor(val geometry: FrameGeom
         val apparentScale = (shift?.scale ?: 1.0).coerceIn(0.5, 1.6)
         val liveW = (w0 * zoomScale * apparentScale).coerceIn(0.01, 1.0)
         val liveH = (h0 * (liveLens.fy / backgroundSource.lens.fy) * apparentScale).coerceIn(0.01, 1.0)
-        val desired = CompositionChoice.desiredCenterFor(desired0, h0, liveW, liveH, choice)
+        val desired = if (choice == CompositionChoice.KEEP) keptCenter(b0, desired0, liveW, liveH)
+            else CompositionChoice.desiredCenterFor(desired0, h0, liveW, liveH, choice)
         // When live ML Kit face tracking directly sees the locked person on screen right now
         // (even inside a turning bus/car or after the person walks), trust the live face center
         // directly instead of clamping to the old world compass heading.
         if (shift?.faceConfirmed == true) {
             val liveCenter = predictedSubjectCenter(livePose, liveLens, shift)
             if (liveCenter != null) {
-                val targetPose = livePose * (liveLens.lookAt(liveCenter) * liveLens.lookAt(desired).inverse())
+                val aim = if (keptPortrait != null && shift.lens == liveLens && shift.matched) {
+                    portraitKeepAim(desired, Uv(shift.dx, shift.dy), Uv(liveW, liveH), b0, keptPortrait)
+                } else desired
+                val targetPose = livePose * (liveLens.lookAt(liveCenter) * liveLens.lookAt(aim).inverse())
                 return observation.copy(pose = targetPose, lens = liveLens)
             }
         }
@@ -153,9 +160,16 @@ internal class RememberedComposition private constructor(val geometry: FrameGeom
         val h0 = (b0.bottom - b0.top).coerceIn(0.01, 1.0)
         val liveW = (w0 * (liveLens.fx / backgroundSource.lens.fx)).coerceIn(0.01, 1.0)
         val liveH = (h0 * (liveLens.fy / backgroundSource.lens.fy)).coerceIn(0.01, 1.0)
-        val desired = CompositionChoice.desiredCenterFor(desired0, h0, liveW, liveH, choice)
+        val desired = if (choice == CompositionChoice.KEEP) keptCenter(b0, desired0, liveW, liveH)
+            else CompositionChoice.desiredCenterFor(desired0, h0, liveW, liveH, choice)
         val anchorTargetPose = backgroundSource.pose * (backgroundSource.lens.lookAt(c0) * liveLens.lookAt(desired).inverse())
-        return kotlin.math.abs(livePose.elevationDeg(liveLens.front) - anchorTargetPose.elevationDeg(liveLens.front)) > MAX_VIEWPOINT_PITCH_DRIFT_DEG
+        // The phone can start more than 12° from the suggested framing. Let the
+        // photographer follow the ring all the way there before asking them to return.
+        val start = backgroundSource.pose.elevationDeg(backgroundSource.lens.front)
+        val target = anchorTargetPose.elevationDeg(liveLens.front)
+        val current = livePose.elevationDeg(liveLens.front)
+        return current < minOf(start, target) - MAX_VIEWPOINT_PITCH_DRIFT_DEG ||
+            current > maxOf(start, target) + MAX_VIEWPOINT_PITCH_DRIFT_DEG
     }
 
     fun current(frame: SceneFrame): Observation? {

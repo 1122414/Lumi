@@ -10,7 +10,7 @@ internal enum class StepDirection(val wire: String, val label: String, val arrow
     LEFT("left", "向左挪半步", "←"),
     RIGHT("right", "向右挪半步", "→"),
     CLOSER("closer", "向前靠近半步", "↑"),
-    BACK("back", "向后退半步", "↓");
+    BACK("back", "身后安全再退半步", "↓");
 
     companion object {
         fun parse(raw: Any?): StepDirection? {

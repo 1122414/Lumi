@@ -12,6 +12,7 @@ import android.view.OrientationEventListener
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -599,6 +600,10 @@ private fun CameraScreen(
     val anyDialogOpen = cameraSettingsOpen || modelSettingsOpen || diagnosticOpen ||
         activeReviewDialogTarget != null || referenceDialogOpen || galleryViewerOpen ||
         firstLaunchConsentOpen || privacyHealthOpen || updateDialogOpen || onboardingVisible
+    BackHandler(enabled = !anyDialogOpen && !aiMenuOpen &&
+        (quickControlsOpen || activeTray != BottomTray.NONE)) {
+        if (quickControlsOpen) quickControlsOpen = false else activeTray = BottomTray.NONE
+    }
     LaunchedEffect(countdownRemaining, bound, anyDialogOpen) {
         if (countdownRemaining <= 0) return@LaunchedEffect
         if (!bound || anyDialogOpen) {
@@ -685,11 +690,13 @@ private fun CameraScreen(
         val portraitGuideId = frame.portraitGuideId
         val totalMs = 450L
         val stepMs = 30L
-        var elapsed = 0L
-        while (elapsed < totalMs) {
-            autoShootProgress = (elapsed.toFloat() / totalMs).coerceIn(0f, 1f)
-            delay(stepMs)
-            elapsed += stepMs
+        // A busy preview can resume a delay late. Don't add that lag to every tick.
+        val startedNs = android.os.SystemClock.elapsedRealtimeNanos()
+        while (true) {
+            val elapsedMs = (android.os.SystemClock.elapsedRealtimeNanos() - startedNs) / 1_000_000L
+            if (elapsedMs >= totalMs) break
+            autoShootProgress = elapsedMs.toFloat() / totalMs
+            delay(minOf(stepMs, totalMs - elapsedMs))
         }
         fun request() = session.automaticShot(portraitGuideId, ::shutterFeedback) { autoShotFired = true }
         var shot = request()
@@ -919,7 +926,9 @@ private fun CameraScreen(
             }
 
             // Single clean top-center frosted guidance pill + anti-flicker stabilizer (clears 46dp floating top bar)
-            val bannerStabilizer = remember { GuidanceBannerStabilizer() }
+            val step = frame.guidanceStep()
+            // A held pan from the previous phase can point against the new step.
+            val bannerStabilizer = remember(step?.satisfied == false) { GuidanceBannerStabilizer() }
             val rawBanner = remember(
                 frame,
                 bound,
@@ -1015,7 +1024,6 @@ private fun CameraScreen(
                     }
                 }
                 val targetZoom = frame.suggestedZoom
-                val step = frame.stepProgress
                 val beyondTip = frame.referenceGuidance?.beyondTip
                 when {
                     targetZoom != null -> {

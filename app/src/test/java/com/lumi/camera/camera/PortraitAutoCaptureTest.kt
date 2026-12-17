@@ -20,6 +20,28 @@ class PortraitAutoCaptureTest {
         value shl 16
     })
 
+    @Test fun anAutomaticObjectShotRejectsOnlyUniformRgbIncludingBlackAndWhite() {
+        for (color in listOf(0, 0x797979, 0xFFFFFF, 0x002244)) {
+            assertFalse(hasRgbVariation(13, 19) { y, row ->
+                row.fill(color or (y shl 24)) // Alpha cannot rescue a flat JPEG.
+            })
+        }
+        // Even a single level of blue in the last corner matters, despite unchanged luma.
+        assertTrue(hasRgbVariation(13, 19) { y, row ->
+            row.fill(0x101010)
+            if (y == 18) row[row.lastIndex] = 0x101011
+        })
+    }
+
+    @Test fun objectCheckComparesRowsAndStopsReadingWhenDetailIsFound() {
+        var reads = 0
+        assertTrue(hasRgbVariation(12, 30) { y, row ->
+            reads++
+            row.fill(if (y == 0) 0x121212 else 0x141414)
+        })
+        assertEquals(2, reads)
+    }
+
     @Test fun waitingForPermissionCannotMakeOneFrameStableOrPreserveAnExpiredLock() {
         val motion = PortraitStillness()
         motion.observe(0, body)
@@ -84,6 +106,92 @@ class PortraitAutoCaptureTest {
         assertFalse(reference.matches { if (it.x < .40) 195 else 85 })
         assertTrue(reference.matches { (scene.at(it.x, it.y)!! ushr 16) + 22 })
         assertTrue(reference.matches { if (it.x < .32) 195 else scene.at(it.x, it.y)!! ushr 16 })
+    }
+
+    @Test fun anObjectCannotBecomeAPlainWallButCanMoveOrLoseContrast() {
+        val item = PortraitReference.sample(body, scene, 0)!!
+        assertFalse(item.keepsObjectDetail { 108 })
+        assertFalse(item.keepsObjectDetail { if (it.x < .4) 108 else 112 })
+        assertTrue(item.keepsObjectDetail { if (it.y < .4) 108 else 112 })
+        assertTrue(item.keepsObjectDetail { if (it.x < .4) 40 else 85 })
+        val dim = SubjectPixels(100, 100, IntArray(10_000) { (if (it % 100 < 40) 14 else 21) shl 16 })
+        assertTrue(PortraitReference.sample(body, dim, 0)!!.keepsObjectDetail { 18 })
+    }
+
+    @Test fun rotatedObjectChecksCompareTheSamePartOfThePhoto() {
+        for (turn in 0..3) {
+            val item = PortraitReference.sample(body, scene, turn)!!
+            assertTrue(item.keepsObjectDetail {
+                val y = when (turn) { 1 -> it.x; 2 -> 1 - it.y; 3 -> 1 - it.x; else -> it.y }
+                if (y < .4) 110 else 113
+            })
+            assertFalse(item.keepsObjectDetail { 110 })
+        }
+    }
+
+    @Test fun aGroupCannotLoseItsLayoutWhileKeepingTheSameLumaHistogram() {
+        val motion = PortraitStillness()
+        motion.observe(0, body)
+        motion.observe(steadyNs, body)
+        val pair = SubjectPixels(100, 100, IntArray(10_000) {
+            (if (it % 100 < 40) 94 else 126) shl 16
+        })
+        val group = motion.reference(steadyNs, pair, 0, group = true)!!
+        val single = motion.reference(steadyNs, pair, 0)!!
+        // All changes are below the per-pixel tolerance, even after the pan.
+        val changed: (Uv) -> Int = { if (it.y < .5) 94 else 126 }
+        assertTrue(single.matches(changed))
+        assertFalse(group.matches(changed))
+        assertFalse(group.matches { if (it.x < .4) 126 else 94 })
+        assertTrue(group.matches { if (it.x < .4) 110 else 134 })
+        assertTrue(group.matches { if (it.x < .46) 94 else 126 })
+        assertTrue("same layout, lower contrast", group.matches { if (it.x < .4) 106 else 114 })
+        assertTrue("strong local contrast with movement", group.matches {
+            110 + (if (it.x < .4) -8 else 8) + (if (it.y < .5) -24 else 24)
+        })
+    }
+
+    @Test fun weakGroupTextureKeepsTheExistingContrastAndPresenceChecks() {
+        val dim = SubjectPixels(100, 100, IntArray(10_000) {
+            (if (it % 100 < 40) 29 else 35) shl 16
+        })
+        val group = PortraitReference.sample(body, dim, 0, group = true)!!
+        assertTrue(group.matches { if (it.y < .5) 31 else 36 })
+        assertFalse(group.matches { 32 })
+        assertFalse(group.matches { if (it.y < .5) 190 else 210 })
+    }
+
+    @Test fun groupLayoutUsesTheUprightCaptureCoordinates() {
+        val reference = PortraitReference.sample(body, scene, 1, group = true)!!
+        assertTrue(reference.matches { p -> (scene.at(1 - p.y, p.x)!! ushr 16) + 10 })
+        assertFalse(reference.matches { p -> if (p.y < .6) 45 else 80 })
+    }
+
+    @Test fun losingPortraitContrastCannotBeExplainedAwayAsExposure() {
+        // Only a quarter of the grid changes enough to trip the old per-point test.
+        val dancer = SubjectPixels(100, 100, IntArray(10_000) {
+            val y = it / 100
+            (if (y < 36) 24 else if (y < 60) 83 else 143) shl 16
+        })
+        val reference = PortraitReference.sample(body, dancer, 0)!!
+        assertFalse("plain background", reference.matches { 123 })
+        assertFalse("almost flat, with an outlier", reference.matches {
+            when {
+                it.x < .31 && it.y < .25 -> 210
+                it.x < .4 -> 120
+                else -> 126
+            }
+        })
+        assertTrue("small exposure change", reference.matches { (dancer.at(it.x, it.y)!! ushr 16) + 20 })
+    }
+
+    @Test fun aDimSubjectCanKeepItsOriginalLowContrast() {
+        val dim = SubjectPixels(100, 100, IntArray(10_000) {
+            (if (it / 100 < 50) 18 else 24) shl 16
+        })
+        val reference = PortraitReference.sample(body, dim, 0)!!
+        assertTrue(reference.matches { (dim.at(it.x, it.y)!! ushr 16) + 9 })
+        assertFalse(reference.matches { 22 })
     }
 
     @Test fun rotatedPortraitIsComparedInCaptureCoordinates() {

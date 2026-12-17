@@ -181,6 +181,19 @@ internal fun TrackedShift.supportsPortrait(
     }
 }
 
+// Hide the box after two stale-frame windows. Identity recovery and the
+// lost-subject notice keep their own, longer timeout.
+internal fun outlineExpired(missingSinceNs: Long?, nowNs: Long): Boolean =
+    missingSinceNs != null && nowNs - missingSinceNs >= 2 * RotationGuidance.FRESH_NS
+
+// A reused shift has already been confirmed. A newly projected outline has not.
+internal fun waitingForOutlineMatch(expectedInView: Boolean, confirmedNs: Long?, retained: TrackedShift?) =
+    expectedInView && confirmedNs == null && retained?.matched != true
+
+// A fresh camera pose alone cannot confirm that a tracked subject is still in view.
+internal fun outlineMatchExpired(expectedInView: Boolean, lastMatchNs: Long, nowNs: Long) =
+    expectedInView && nowNs - lastMatchNs !in 0L..(2 * RotationGuidance.FRESH_NS)
+
 // A person can walk past the tracking margin without the camera turning away.
 // The original location projected by camera motion alone can still be in view.
 internal fun subjectExpectedInView(tracked: Uv?, portraitAnchor: Uv?): Boolean =
@@ -285,16 +298,10 @@ internal class CameraSession(
     private val timeout = Runnable {
         if (requests.active != null) {
             val hadOfflineBaseline = run?.target?.isOfflineBaseline == true
-            val notice = if (requestGeometry == null) "取景超时，未取得同步的画面和手机姿态。" else VisionChat.TIMEOUT_NOTICE
+            val missingFrame = requestGeometry == null
             if (call != null) onConnection(ConnectionResult.UNREACHABLE)
             cancelRecommendation()
-            if (hadOfflineBaseline) {
-                onRecommendationStatus(null)
-                onMessage("云端响应超时，已保持端侧离线构图引导")
-            } else {
-                onRecommendationStatus(notice)
-            }
-            render()
+            showCompositionTimeout(hadOfflineBaseline, missingFrame)
         }
     }
     private val future = ProcessCameraProvider.getInstance(context)
@@ -302,8 +309,11 @@ internal class CameraSession(
     private class Run(var target: RememberedComposition, val originalReason: String?, val subjectName: String? = null) {
         var reason: String? = originalReason
         var onFirstRing: (() -> Unit)? = null
+        var latestCaptureNs = -1L
+        var explainedRejection = false
         val guidance = PoseGuidance(target.observation)
         val portrait = if (target.outline?.person == true) PortraitStillness() else null
+        var lastOutlineMatchNs: Long? = null
         var hadFaceLock = target.backgroundSource.subject?.let {
             it.id >= 0 || it.id == RememberedComposition.SINGLE_FACE_NO_ID
         } == true
@@ -879,6 +889,11 @@ internal class CameraSession(
                 trackerLostSinceNs = now
             }
         }
+        if (activeOutline != null && trackerLostSinceNs == null) {
+            latestShift?.takeIf { it.matched }?.let {
+                active.lastOutlineMatchNs = maxOf(active.lastOutlineMatchNs ?: active.target.backgroundSource.timeNs, it.timeNs)
+            }
+        }
         active?.portrait?.let { motion ->
             // A template can still measure movement between identity confirmations.
             // Only the confirmed lock below can authorize an automatic exposure.
@@ -965,18 +980,24 @@ internal class CameraSession(
         val portraitAnchor = if (trackerLostSinceNs != null && active?.target?.outline?.person == true &&
             pose != null && lens != null) active.target.predictedSubjectCenter(pose, lens, null) else null
         val expectedInView = subjectExpectedInView(expectedCenter, portraitAnchor)
-        val subjectLost = active?.target?.outline != null && expectedInView &&
+        val lostInView = active?.target?.outline != null && expectedInView &&
             trackerLostSinceNs?.let { now - it >= SUBJECT_LOST_NS } == true
-        if (subjectLost) {
+        if (lostInView) {
             active?.guidance?.resetHold()
             if (!subjectLostNotified) {
                 subjectLostNotified = true
-                onRecommendationStatus("未检测到主体，移回画面或重新推荐")
+                onRecommendationStatus("未检测到主体，移回画面或长按重选")
             }
         } else if (subjectLostNotified && !expectedInView) {
             subjectLostNotified = false
             onRecommendationStatus(null)
         }
+        val trackedOutline = active?.target?.outline?.let { it.person || observer?.tracker != null } == true
+        val staleMatch = active != null && trackedOutline && outlineMatchExpired(
+            expectedInView, active.lastOutlineMatchNs ?: active.target.backgroundSource.timeNs, now,
+        )
+        if (staleMatch) active?.guidance?.resetHold()
+        val subjectLost = lostInView || staleMatch
         val guide = if (active != null && pose != null && lens != null && !subjectLost) {
             val liveTarget = active.target.targetFor(pose, lens, latestShift)
             active.guidance.update(pose, lens, now, liveTarget)
@@ -989,7 +1010,9 @@ internal class CameraSession(
         val mapping = FrameMapping(geometry, size)
         fun preview(p: Uv) = mapping.referenceToPreview(Point((p.x * ref.width).toFloat(), (p.y * ref.height).toFloat()))
         val outlineSource = active?.target?.outline ?: identified?.outline
-        val outline = if (outlineSource == null || pose == null || lens == null || subjectLost) emptyList() else {
+        val hideOutline = subjectLost || outlineExpired(trackerLostSinceNs, now) ||
+            (trackedOutline && waitingForOutlineMatch(expectedInView, active?.lastOutlineMatchNs, latestShift))
+        val outline = if (outlineSource == null || pose == null || lens == null || hideOutline) emptyList() else {
             val shift = latestShift
             val ob = outlineSource.bounds
             val directCenter = if (shift?.faceConfirmed == true) shift.directSubjectCenter else null
@@ -1781,13 +1804,7 @@ internal class CameraSession(
         if (completion == RecommendationRequests.Completion.EXPIRED) {
             LumiTelemetry.recordCloudOutcome(succeeded = false)
             saveDiagnostic("EXPIRED", times, SystemClock.elapsedRealtimeNanos(), sentJpeg, capturedFront, capturedZoom, source.observation, result.getOrNull(), result.exceptionOrNull(), attempt, candidateCount, userTapped)
-            if (hadOfflineBaseline) {
-                onRecommendationStatus(null)
-                onMessage("云端响应超时，已保持端侧离线构图引导")
-            } else {
-                onRecommendationStatus(VisionChat.TIMEOUT_NOTICE)
-            }
-            render()
+            showCompositionTimeout(hadOfflineBaseline)
             return
         }
         val reply = result.getOrElse {
@@ -1954,6 +1971,17 @@ internal class CameraSession(
         }
     }
 
+    // The same deadline covers frame preparation, remote advice and local outline verification.
+    private fun showCompositionTimeout(keepingGuide: Boolean, missingFrame: Boolean = false) {
+        if (keepingGuide) {
+            onRecommendationStatus(null)
+            onMessage("AI 构图超时，继续使用端侧引导")
+        } else {
+            onRecommendationStatus(if (missingFrame) "取景超时，未取得同步的画面和手机姿态。" else "AI 构图超时，请重试。")
+        }
+        render()
+    }
+
     private fun cancelRecommendation() {
         requests.cancel()
         observer?.pendingFrame?.await(null)
@@ -2058,9 +2086,28 @@ internal class CameraSession(
         val activeAspect = aspectRatio
         val frontMirror = lensFacing == CameraSelector.LENS_FACING_FRONT
         val captureRotation = deviceSurfaceRotation
-        val portrait = run?.portrait?.takeIf { autoFeedback != null }?.let {
+        val captureGuide = run
+        val portrait = captureGuide?.portrait?.takeIf { autoFeedback != null }?.let {
             val relativeRotation = (captureRotation - (binding?.rotation ?: 0) + 4) % 4
-            it.reference(now, latest?.pixels, relativeRotation) ?: return
+            val group = captureGuide.target.backgroundSource.subject?.id == RememberedComposition.GROUP_FACE_ID
+            it.reference(now, latest?.pixels, relativeRotation, group) ?: return
+        }
+        val autoCheck = if (autoFeedback != null) {
+            val objectReference = if (portrait == null && captureGuide?.target?.outline?.person == false &&
+                captureBounds != null) {
+                latest?.takeIf { now - it.capturedNs in 0..RotationGuidance.FRESH_NS }?.pixels?.let {
+                    PortraitReference.sample(captureBounds, it, (captureRotation - (binding?.rotation ?: 0) + 4) % 4)
+                }
+            } else null
+            AutoCaptureCheck(portrait, objectReference)
+        } else null
+        captureGuide?.latestCaptureNs = now
+        fun explainRejection() {
+            // A later manual shot or a new composition supersedes this automatic attempt.
+            if (disposed || captureGuide == null || run !== captureGuide ||
+                captureGuide.latestCaptureNs != now || captureGuide.explainedRejection) return
+            captureGuide.explainedRejection = true
+            onMessage("画面变化较大，这次自动拍摄未保存")
         }
         photo.targetRotation = captureRotation
         photo.flashMode = if (hasFlashUnit) flashOption.toImageCaptureFlashMode() else ImageCapture.FLASH_MODE_OFF
@@ -2149,7 +2196,7 @@ internal class CameraSession(
                                 mirrorHorizontal = frontMirror,
                                 fallbackRotationDegrees = rotationDeg,
                                 aspectRatio = activeAspect,
-                                acceptFrame = portrait?.let { check ->
+                                acceptFrame = autoCheck?.let { check ->
                                     { bitmap -> check.accepts(bitmap).also { rejected = !it } }
                                 },
                             )
@@ -2160,7 +2207,9 @@ internal class CameraSession(
                             val filterMs = outcome?.second
                             if (savedUri != null) {
                                 finishSaved(savedUri, filterSaveMs = filterMs)
-                            } else if (!disposed && !rejected) {
+                            } else if (rejected) {
+                                explainRejection()
+                            } else if (!disposed) {
                                 onMessage("保存失败，请检查相册权限和存储空间。")
                             }
                         },
@@ -2197,11 +2246,13 @@ internal class CameraSession(
             isReversedHorizontal = frontMirror
         }
         submitted?.invoke()
-        if (portrait != null) {
-            portrait.captureJpeg(context.applicationContext, photo, metadata, values, main, capturePipeline) { outcome ->
-                outcome.getOrNull()?.let { finishSaved(it) }
+        if (autoCheck != null) {
+            autoCheck.captureJpeg(context.applicationContext, photo, metadata, values, main, capturePipeline) { outcome ->
+                val uri = outcome.getOrNull()
+                if (uri != null) finishSaved(uri)
+                else if (outcome.isSuccess) explainRejection()
                 outcome.exceptionOrNull()?.let {
-                    Log.w("LumiCamera", "Portrait capture failed", it)
+                    Log.w("LumiCamera", "Automatic capture failed", it)
                     if (!disposed) onMessage("保存失败，请检查相册权限和存储空间。")
                 }
             }
