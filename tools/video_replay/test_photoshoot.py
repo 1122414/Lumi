@@ -1,4 +1,5 @@
 from pathlib import Path
+import struct
 import tempfile
 from threading import Event
 import unittest
@@ -8,7 +9,9 @@ from xml.etree import ElementTree
 import cv2
 import numpy as np
 
-from photoshoot import capture_checks, failures, log_failures, manual_previews, published_photos, read_case, timeline
+from photoshoot import (
+    capture_checks, failures, log_failures, manual_previews, published_photos, read_case, save_preview, timeline,
+)
 import release_replay
 import replay
 from scenes import measure, sha256
@@ -55,6 +58,51 @@ class PhotoshootTest(unittest.TestCase):
                         dict(photos=[{}, {}]), dict(auto=False, mode="manual")]:
             self.assertTrue(failures(dict(scene, **changes)))
         self.assertEqual([], failures(dict(scene, auto=False, mode="manual", photos=[{}])))
+
+    def test_preview_keeps_device_png_bytes_by_default(self):
+        pixels = np.full((4, 3, 3), [220, 71, 10], np.uint8)
+        original = cv2.imencode(".png", pixels)[1].tobytes()
+        adb = mock.Mock(return_value=original)
+        path = self.folder / "preview.png"
+        np.testing.assert_array_equal(save_preview(adb, path), pixels)
+        adb.assert_called_once_with("exec-out", "screencap", "-p")
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_host_preview_preserves_color_and_frame_position(self):
+        rgb = np.zeros((1440, 720, 3), np.uint8)
+        rgb[0, -1] = [8, 71, 189]
+        rgb[721, 63] = [243, 0, 12]
+        rgb[-1, 0] = [24, 248, 31]
+        rgba = cv2.cvtColor(rgb, cv2.COLOR_RGB2RGBA)
+        adb = mock.Mock(return_value=struct.pack("<4I", 720, 1440, 1, 1) + rgba.tobytes())
+        path = self.folder / "preview.png"
+        actual = save_preview(adb, path, host_png=True)
+        adb.assert_called_once_with("exec-out", "screencap")
+        np.testing.assert_array_equal(actual, rgb[:, :, ::-1])
+        np.testing.assert_array_equal(cv2.imread(str(path)), actual)
+
+    def test_preview_rejects_empty_device_png_and_failed_host_write(self):
+        path = self.folder / "preview.png"
+        with self.assertRaisesRegex(ValueError, "无法解码"):
+            save_preview(mock.Mock(return_value=b""), path)
+        raw = struct.pack("<4I", 720, 1440, 1, 1) + bytes(720 * 1440 * 4)
+        with mock.patch.object(cv2, "imwrite", return_value=False), self.assertRaises(OSError):
+            save_preview(mock.Mock(return_value=raw), path, host_png=True)
+        self.assertFalse(path.exists())
+
+    def test_unknown_or_truncated_raw_buffer_cannot_trigger_a_second_screenshot(self):
+        path = self.folder / "preview.png"
+        body = bytes(720 * 1440 * 4)
+        header = struct.pack("<4I", 720, 1440, 1, 1)
+        for raw in [b"", header + body[:-1], header + body + b"x",
+                    struct.pack("<4I", 1440, 720, 1, 1) + body,
+                    struct.pack("<4I", 720, 1440, 2, 1) + body,
+                    struct.pack("<4I", 720, 1440, 1, 2) + body]:
+            adb = mock.Mock(return_value=raw)
+            with self.assertRaisesRegex(ValueError, "原始截图"):
+                save_preview(adb, path, host_png=True)
+            adb.assert_called_once_with("exec-out", "screencap")
+            self.assertFalse(path.exists())
 
     def test_slow_screen_capture_or_missed_slot_requires_a_repeat(self):
         scene = dict(mode="smart", auto=True, photos=[], sampleCount=1, fail=False, staged=0)

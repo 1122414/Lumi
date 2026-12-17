@@ -59,6 +59,8 @@ python3 tools/video_replay/photoshoot.py app/build/shoots/manifest.json
 
 手动模式分别预约第 5.7 秒和 6.6 秒的两次预览截图，并在第 7 秒请求按键。两次截图可同时传输，按预约顺序写入报告。第 6.5 秒另查相册，确保按键前没有新图。操作记录也包含 `scheduled`、`at` 和 `done`。如果按键请求比预约早或晚超过 0.25 秒，或第 6.6 秒的截图请求没有先于按键发出，保留证据并报告错时。按键准时仍可能报截图超时。这里校验的是主机发起操作的时间，不能代替实际曝光时刻。历史记录没有 `scheduled` 时需要另查原始计划。
 
+模拟器压缩截图较慢时，可在 `photoshoot.py` 命令中加 `--host-png`。分时截图会把 [Android screencap 输出](https://android.googlesource.com/platform/frameworks/base/+/main/cmds/screencap/screencap.cpp)的原始像素传到电脑，再写入无损 PNG。`report.json` 顶层记录 `hostPng: true`，省略该字段时仍由模拟器编码。仅支持本工具 API 36 模拟器的 720 × 1440、RGBA_8888、sRGB 输出。尺寸、格式或长度不符时直接报错，不重复截取另一时刻。单次传输约 4 MiB，传输慢时可能适得其反。先用同一视频交替对照耗时，保留原始结果。首帧对齐、录屏、快门时刻和超时标准保持不变。
+
 ### 复核压缩后的正式包
 
 对支持 0.3 取景界面的本地正式包，使用同一份清单和对应 ABI 的 APK。

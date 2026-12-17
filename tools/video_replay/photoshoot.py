@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -130,7 +131,29 @@ def log_failures(logs, vision_warnings=()):
     return dict(cloudRequestFailed=cloud, fail=other)
 
 
-def play(adb, port, movie, folder, case, entry, *, release=False, viewport=release_replay.DEFAULT):
+def save_preview(adb, path, *, host_png=False):
+    if not host_png:
+        png = adb("exec-out", "screencap", "-p")
+        image = cv2.imdecode(np.frombuffer(png, dtype=np.uint8), cv2.IMREAD_COLOR) if png else None
+        if image is None:
+            raise ValueError("模拟器截图无法解码")
+        path.write_bytes(png)
+        return image
+
+    # API 36 screencap writes width, height, pixel format, color space, then packed rows.
+    # Restrict this path to the replay AVD's RGBA_8888 sRGB buffer. A retry would sample a later pose.
+    raw = adb("exec-out", "screencap")
+    if len(raw) != 16 + 720 * 1440 * 4 or struct.unpack_from("<4I", raw) != (720, 1440, 1, 1):
+        raise ValueError("模拟器原始截图格式或长度不符，请移除 --host-png 并另开目录复测")
+    pixels = np.frombuffer(raw, dtype=np.uint8, offset=16).reshape(1440, 720, 4)
+    image = cv2.cvtColor(pixels, cv2.COLOR_RGBA2BGR)
+    if not cv2.imwrite(str(path), image, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
+        raise OSError("无法写入取景截图")
+    return image
+
+
+def play(adb, port, movie, folder, case, entry, *, release=False, viewport=release_replay.DEFAULT,
+         host_png=False):
     path, key, mode, end = case
     folder.mkdir()
     adb("shell", "am", "force-stop", replay.PACKAGE)
@@ -170,10 +193,8 @@ def play(adb, port, movie, folder, case, entry, *, release=False, viewport=relea
     def snapshot(at):
         wait(at)
         begin = stamp()
-        png = adb("exec-out", "screencap", "-p")
-        image = cv2.imdecode(np.frombuffer(png, dtype=np.uint8), cv2.IMREAD_COLOR)
         file = f"{at:05.2f}.png"
-        (folder / file).write_bytes(png)
+        image = save_preview(adb, folder / file, host_png=host_png)
         rows = slice(viewport.top, viewport.top + viewport.height)
         return dict(file=file, scheduled=at, at=begin, done=stamp(), **measure(image, preview_rows=rows))
 
@@ -296,6 +317,7 @@ def main():
     parser.add_argument("--port", type=int, default=5584)
     parser.add_argument("--apk", type=Path, help="本地安装包，默认重新编译离线调试包")
     parser.add_argument("--release", action="store_true", help="通过正式包界面操作，须指定 --apk")
+    parser.add_argument("--host-png", action="store_true", help="从 API 36 模拟器取原始像素，在本机压缩分时截图")
     parser.add_argument("--aspect", choices=release_replay.VIEWPORTS, default="3:4",
                         help="回放画幅，默认 3:4。9:16 和全屏 full 需要 --release")
     parser.add_argument("--output", type=Path, help="新建的证据目录，不覆盖旧结果")
@@ -318,6 +340,8 @@ def main():
     print(f"回放证据 {output}", flush=True)
     report = dict(apkSha256=sha256(apk), manifestSha256=sha256(args.manifest), abi=replay.ABI,
                   ratio=viewport.label, scenes={})
+    if args.host_png:
+        report["hostPng"] = True
     with tempfile.TemporaryDirectory(dir=output.resolve()) as tmp:
         movie = Path(tmp) / "camera.mp4"
         shutil.copyfile(cases[names[0]][0], movie)
@@ -325,12 +349,13 @@ def main():
             replay.install(adb, apk, debug=not args.release)
             if args.release:
                 release_replay.prepare(adb, viewport)
-            options = {"release": True, "viewport": viewport} if args.release else {}
             for name in names:
                 try:
-                    item = play(adb, args.port, movie, output / name, cases[name], manifest[name], **options)
+                    item = play(adb, args.port, movie, output / name, cases[name], manifest[name],
+                                release=args.release, viewport=viewport, host_png=args.host_png)
                     item["errors"] = failures(item)
-                except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, ElementTree.ParseError) as err:
+                except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, ElementTree.ParseError,
+                        cv2.error) as err:
                     item = dict(errors=[str(err)])
                 report["scenes"][name] = item
                 (output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
