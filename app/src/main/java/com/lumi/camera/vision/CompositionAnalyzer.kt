@@ -50,7 +50,8 @@ import java.util.concurrent.atomic.AtomicReference
 
 internal data class FaceBox(val left: Double, val top: Double, val right: Double, val bottom: Double)
 internal data class TrackedFace(val id: Int?, val box: FaceBox, val headEulerAngleY: Float? = null, val headEulerAngleX: Float? = null)
-internal data class AsyncDetections(val capturedNs: Long, val pose: Pose, val lens: Lens, val items: List<DetectedObject>, val generation: Long = 0) {
+internal data class AsyncDetections(val capturedNs: Long, val pose: Pose, val lens: Lens,
+    val items: List<DetectedObject>, val generation: Long = 0, val pixels: SubjectPixels? = null) {
     fun appliesTo(frameNs: Long, framePose: Pose, frameLens: Lens, currentGeneration: Long = 0): Boolean =
         generation == currentGeneration && frameNs - capturedNs in 0L..SubjectTracker.RECHECK_WINDOW_NS && frameLens == lens && pose.degreesTo(framePose) <= 4.0
 }
@@ -173,7 +174,7 @@ internal data class SceneFrame(
 ) {
     fun currentRefinement(expected: TrackingSubject?): TrackedShift? =
         refinementShift?.takeIf { expected != null && refinement === expected && expected.generation == subjectGeneration &&
-            it.matched && it.timeNs == capturedNs }
+            it.confirmed && it.timeNs == capturedNs }
 }
 
 internal class CompositionAnalyzer(
@@ -362,6 +363,16 @@ internal class CompositionAnalyzer(
                         }
                         else -> null
                     }
+                    val observation = Observation(captured, pose, lens, detected)
+                    val target = tracking.target
+                    // Follow the original face ID while it is available. Keep the fallback's
+                    // search centred on the moving person for the first frame of a turn.
+                    val anchor = target?.backgroundSource?.subject
+                    val faceShift = if (activeTracker != null && pixels != null && anchor != null &&
+                        anchor.id >= 0 && !target.isCloseup && target.outline === activeTracker.outline) {
+                        activeTracker.followFace(observation, pixels, anchor, trackedFaces,
+                            target.directFaceShift(observation, trackedFaces, null))
+                    } else null
                     val pending = trackingSlot.take(tracking.generation)?.takeIf {
                         token == null && it.appliesTo(captured, pose, lens, tracking.generation)
                     }
@@ -371,22 +382,23 @@ internal class CompositionAnalyzer(
                         // A detection-only track needs a dated box. Bound the wait to the current frame budget.
                         mpFuture?.awaitDetection(RELOCATION_WAIT_MS).orEmpty().map { it.copy(box = axes.inverse.box(it.box)) }
                     } else {
-                        // During tracking, NEVER block the CameraX analysis thread with MediaPipe!
-                        // Dispatch asynchronously every 600ms and consume fresh results (< 350ms old).
-                        if (!needsDetection && activeTracker != null && pixels != null &&
-                            captured - lastDetectorReconfirmNs >= DETECTOR_RECONFIRM_INTERVAL_NS) {
+                        // One outstanding request at most. While the template is uncertain, check
+                        // again before the last confirmed overlay expires, without blocking CameraX.
+                        val interval = if (activeTracker?.needsRecheck == true) RELOCATION_INTERVAL_NS
+                            else DETECTOR_RECONFIRM_INTERVAL_NS
+                        if (faceShift == null && !needsDetection && activeTracker != null && pixels != null &&
+                            captured - lastDetectorReconfirmNs >= interval) {
                             trackingSlot.schedule(tracking.generation) {
                                 lastDetectorReconfirmNs = captured
                                 mpExecutor.submit {
                                     val dets = mpObjectDetector.detect(pixels.rotated(axes)).map { it.copy(box = axes.inverse.box(it.box)) }
-                                    trackingSlot.publish(AsyncDetections(captured, pose, lens, dets, tracking.generation))
+                                    trackingSlot.publish(AsyncDetections(captured, pose, lens, dets, tracking.generation, pixels))
                                 }
                             }
                         }
                         pending?.items.orEmpty()
                     }
 
-                    val observation = Observation(captured, pose, lens, detected)
                     val budget = token?.segmentation
                     var probedOutline: OutlineAttempt? = null
                     if (token != null && pixels != null && budget != null) {
@@ -439,7 +451,6 @@ internal class CompositionAnalyzer(
                                 segmenter::segment, budget = budget, measured = measured)
                         }
                     }
-                    val target = tracking.target
                     val picked = token?.selection?.let { selection ->
                         selection.resolve(empty.copy(observation = observation, trackedFaces = trackedFaces), candidates, SystemClock.elapsedRealtimeNanos())
                     } ?: candidates.firstOrNull { it.userPicked }
@@ -474,9 +485,14 @@ internal class CompositionAnalyzer(
                         val estimate = tracker.track(observation, pixels)
                         if (trackingDetections.isEmpty() && !(tracker.needsDetection && (relocate || token != null))) return estimate
                         val detectedNs = if (relocate || token != null) captured else pending?.capturedNs ?: captured
-                        return tracker.reconfirmWithDetections(observation, trackingDetections, estimate, detectedNs)
+                        val detectedPixels = if (detectedNs == captured) pixels else pending?.pixels
+                        return tracker.reconfirmWithDetections(observation, trackingDetections, estimate, detectedNs, detectedPixels)
                     }
-                    val shift = measure(activeTracker)
+                    val measured = faceShift ?: measure(activeTracker)
+                    val shift = if (anchor?.id == RememberedComposition.BODY_OUTLINE_ID &&
+                        activeTracker != null && measured != null && pixels != null) {
+                        activeTracker.followBody(observation, pixels, trackedFaces, measured)
+                    } else measured
                     val refinementShift = refining?.let {
                         val targetFace = it.target?.takeIf { plan -> plan.outline?.person == true &&
                             plan.backgroundSource.subject?.id != RememberedComposition.BODY_OUTLINE_ID }
@@ -526,7 +542,7 @@ internal class CompositionAnalyzer(
             poseRequests.offerFrame(captured) { poseRequest ->
                 val trackedBox = if (poseRequest.selection.trackedGeneration == result.subjectGeneration) {
                     result.meteredFaces.singleOrNull() ?: result.observation?.let { obs ->
-                        result.shift?.takeIf { it.matched && it.timeNs == captured }?.let {
+                        result.shift?.takeIf { it.confirmed && it.timeNs == captured }?.let {
                             tracking.target?.liveSubjectBounds(obs.pose, obs.lens, it)
                         }
                     }

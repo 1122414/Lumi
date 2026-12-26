@@ -283,7 +283,14 @@ internal object SubjectCandidates {
             val owner = owners.firstOrNull()
             if (owner != null && owner.second - (owners.getOrNull(1)?.second ?: -1.0) > 0.015) {
                 val c = people[owner.first]
-                people[owner.first] = c.copy(box = poseBodyBox, seed = clampSeed(c.seed, poseBodyBox),
+                val face = c.associatedFace
+                // Occlusion can leave just a few visible landmarks. Preserve the
+                // single-person framing when a partial skeleton cuts into it.
+                val partial = people.size == 1 && face != null && face.right - face.left < .50 &&
+                    legs?.supportsFullBody != true && areaOf(c.box) < .78 &&
+                    (areaOf(poseBodyBox) < .72 * areaOf(c.box) || intersection(poseBodyBox, face) < .95 * areaOf(face))
+                val box = if (partial) unionOf(listOf(c.box, poseBodyBox)) ?: poseBodyBox else poseBodyBox
+                people[owner.first] = c.copy(box = box, seed = clampSeed(c.seed, box),
                     detectedBody = true, legs = legs)
             }
         }

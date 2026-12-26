@@ -36,7 +36,7 @@ class SubjectReconfirmationTest {
         val template = tracker.track(current, pixels)
         assertTrue(template.matched)
         for (estimate in listOf(template, template.copy(matched = false), template.copy(dx = 0.01, dy = -0.02))) {
-            val shift = tracker.reconfirmWithDetections(current, listOf(detection), estimate)
+            val shift = tracker.reconfirmWithDetections(current, listOf(detection), estimate, detectedPixels = pixels)
             assertTrue(shift.matched)
             assertEquals(0.0, shift.dx, 0.0)
             assertEquals(0.0, shift.dy, 0.0)
@@ -50,7 +50,7 @@ class SubjectReconfirmationTest {
         val b = detection.box
         val moved = detection.copy(box = FaceBox(b.left + 0.1, b.top + 0.06, b.right + 0.1, b.bottom + 0.06))
         val shift = tracker.reconfirmWithDetections(current, listOf(moved),
-            TrackedShift(0.0, 0.0, lens, current.timeNs, matched = false), detectedNs = 90_000_000L)
+            TrackedShift(0.0, 0.0, lens, current.timeNs, matched = false), detectedNs = 90_000_000L, detectedPixels = pixels)
         assertTrue(shift.matched)
         assertEquals(0.1, shift.dx, 1e-12)
         assertEquals(0.06, shift.dy, 1e-12)

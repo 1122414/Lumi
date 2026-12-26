@@ -5,6 +5,7 @@ import com.lumi.camera.guidance.Pose
 import com.lumi.camera.guidance.Observation
 import com.lumi.camera.guidance.RotationGuidance
 import com.lumi.camera.guidance.RotationProjection
+import com.lumi.camera.guidance.SubjectPosition
 import com.lumi.camera.guidance.Uv
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -20,13 +21,17 @@ internal data class TrackedShift(
     val directSubjectCenter: Uv? = null,
     val templateConsistent: Boolean = true,
     val closeupTargetPose: Pose? = null,
-)
+    // A plausible location may keep the guide visible without proving the subject is still there.
+    val displayOnly: Boolean = false,
+) {
+    val confirmed get() = matched && !displayOnly
+}
 
 // Candidate IDs identify an instance only within the same captured candidate list.
 internal fun reanchorShift(previousId: Int?, nextId: Int?, previous: SubjectOutline?, next: SubjectOutline?,
     live: Observation?, shift: TrackedShift?, nowNs: Long): TrackedShift? {
     if (previousId == null || previousId != nextId || previous == null || next == null || live == null ||
-        previous.sourceObservation != next.sourceObservation || shift?.matched != true ||
+        previous.sourceObservation != next.sourceObservation || shift?.confirmed != true ||
         nowNs - shift.timeNs !in 0..RotationGuidance.FRESH_NS) return null
     val projection = RotationProjection(previous.sourceObservation, live)
     val oldAnchor = projection.project(previous.bounds.center) ?: return null
@@ -38,16 +43,20 @@ internal fun reanchorShift(previousId: Int?, nextId: Int?, previous: SubjectOutl
 
 private fun FaceBox.center() = Uv(left + (right - left) * 0.5, top + (bottom - top) * 0.5)
 
-// Lightweight IMU-assisted 2D translation + apparent-scale tracker (~1-2ms/frame, zero TFLite).
+// IMU-assisted 2D translation and apparent-scale tracker.
 // Compensates close-up parallax, distance change (e.g. stepping back after 2x zoom), and AE shifts.
 internal class SubjectTracker private constructor(
     val outline: SubjectOutline,
+    sourcePixels: SubjectPixels,
     private val samples: List<Sample>,
     private val center: Uv,
     private val targetIsPerson: Boolean = false,
     private val targetCategoryZh: String? = null,
 ) {
     private val source = outline.sourceObservation
+    private val appearance = if (targetIsPerson && targetCategoryZh != "合照") {
+        SubjectAppearance(sourcePixels, outline.bounds)
+    } else null
     private data class Sample(val p: Uv, val color: Int, val weight: Double, val interior: Boolean)
     private data class ProjectedSample(val ox: Double, val oy: Double, val color: Int, val weight: Double, val interior: Boolean)
     private data class EvalResult(val cost: Double, val interiorError: Double, val totalError: Double)
@@ -59,19 +68,100 @@ internal class SubjectTracker private constructor(
     private var lastLensFy = source.lens.fy
     private var lastTimeNs = source.timeNs
     val needsDetection get() = samples.isEmpty()
+    var needsRecheck = false
+        private set
     private var wasMatched = !needsDetection
+    private var lastDisplayOnly = false
+    private var lastBodyDetectionNs: Long? = null
     private var pendingJumpDx: Double? = null
     private var pendingJumpDy: Double? = null
 
+    private data class FaceSample(val observation: Observation, val face: TrackedFace, val scale: Double,
+        val offset: Uv, val referenceWidth: Double)
+    private var recentFace: FaceSample? = null
+
     private data class Snapshot(val observation: Observation, val center: Uv, val scale: Double)
     private val history = ArrayDeque<Snapshot>().apply { add(Snapshot(source, center, 1.0)) }
+
+    // A face detector can assign a new number across a short occlusion. Continue the
+    // outline only when a single, nearby face and the original outfit still agree.
+    // This never changes the stored face ID, metering target or shutter authorization.
+    fun followFace(current: Observation, image: SubjectPixels, anchor: SubjectPosition,
+        faces: List<TrackedFace>, direct: TrackedShift?): TrackedShift? {
+        if (anchor.id < 0 || anchor.width <= 0.0 || appearance == null) return null
+        if (direct?.faceConfirmed == true) {
+            if (!direct.confirmed || direct.timeNs != current.timeNs || direct.lens != current.lens) return null
+            val face = faces.singleOrNull { it.id == anchor.id } ?: return null
+            recentFace = FaceSample(current, face, direct.scale,
+                Uv(center.x - anchor.center.x, center.y - anchor.center.y), anchor.width)
+            seed(direct)
+            return direct
+        }
+        if (faces.any { it.id == anchor.id }) return null
+        return continueWithFace(current, image, faces, allowIdChange = true)
+    }
+
+    // A back-facing person has no face ID in the plan. Once a uniquely associated
+    // face appears, use its relative position between reliable body measurements.
+    fun followBody(current: Observation, image: SubjectPixels, faces: List<TrackedFace>,
+        estimate: TrackedShift): TrackedShift {
+        if (appearance == null || faces.isEmpty()) return estimate
+        if (!estimate.matched) return continueWithFace(current, image, faces, allowIdChange = false) ?: estimate
+        if (current.timeNs - estimate.timeNs !in 0..RotationGuidance.FRESH_NS) return estimate
+        val live = snapshot(current, estimate) ?: return estimate
+        val sx = current.lens.fx / source.lens.fx * live.scale
+        val sy = current.lens.fy / source.lens.fy * live.scale
+        val width = (outline.bounds.right - outline.bounds.left) * sx
+        val height = (outline.bounds.bottom - outline.bounds.top) * sy
+        val face = faces.singleOrNull {
+            abs(it.box.center().x - live.center.x) <= .45 * width &&
+                abs(it.box.center().y - live.center.y) <= .48 * height
+        }?.takeIf { it.id != null } ?: return estimate
+        val point = face.box.center()
+        recentFace = FaceSample(current, face, live.scale,
+            Uv((live.center.x - point.x) / sx, (live.center.y - point.y) / sy),
+            (face.box.right - face.box.left) / sx)
+        return estimate
+    }
+
+    private fun continueWithFace(current: Observation, image: SubjectPixels, faces: List<TrackedFace>,
+        allowIdChange: Boolean): TrackedShift? {
+        val last = recentFace ?: return null
+        if (appearance == null || current.timeNs - last.observation.timeNs !in 1L..FACE_BRIDGE_NS ||
+            current.lens != last.observation.lens) return null
+        val old = last.face.box
+        val predicted = RotationProjection(last.observation, current).project(old.center()) ?: return null
+        val oldWidth = old.right - old.left
+        val next = faces.singleOrNull {
+            it.box.center().distance(predicted) < (oldWidth * .55).coerceIn(.03, .13)
+        }?.takeIf { it.id != null && (allowIdChange || it.id == last.face.id) } ?: return null
+        val w = next.box.right - next.box.left
+        if (w / oldWidth !in .70..1.40) return null
+        val zoomX = current.lens.fx / source.lens.fx
+        val zoomY = current.lens.fy / source.lens.fy
+        val ratio = (w / (last.referenceWidth * zoomX)).coerceIn(MIN_SCALE, MAX_SCALE)
+        val scale = last.scale + .35 * (ratio - last.scale)
+        val x = next.box.center().x + last.offset.x * zoomX * scale
+        val y = next.box.center().y + last.offset.y * zoomY * scale
+        val halfW = (outline.bounds.right - outline.bounds.left) * .5 * zoomX * scale
+        val halfH = (outline.bounds.bottom - outline.bounds.top) * .5 * zoomY * scale
+        val body = FaceBox(maxOf(0.0, x - halfW), maxOf(0.0, y - halfH),
+            minOf(1.0, x + halfW), minOf(1.0, y + halfH))
+        if (body.left >= body.right || body.top >= body.bottom ||
+            appearance.difference(image, body) > MAX_APPEARANCE_ERROR) return null
+        val origin = RotationProjection(source, current).project(center) ?: return null
+        recentFace = last.copy(observation = current, face = next, scale = scale)
+        return TrackedShift(x - origin.x, y - origin.y, current.lens, current.timeNs,
+            matched = true, scale = scale, displayOnly = true).also(::seed)
+    }
 
     fun track(current: Observation, image: SubjectPixels): TrackedShift {
         val shift = if (needsDetection) {
             TrackedShift(lastDx * current.lens.fx / lastLensFx, lastDy * current.lens.fy / lastLensFy,
                 current.lens, lastTimeNs, matched = wasMatched && current.timeNs - lastTimeNs in
-                    0..RotationGuidance.FRESH_NS, scale = lastScale)
+                    0..RotationGuidance.FRESH_NS, scale = lastScale, displayOnly = lastDisplayOnly)
         } else trackTemplate(current, image)
+        needsRecheck = appearance != null && !shift.confirmed
         snapshot(current, shift)?.let {
             while (history.isNotEmpty() && current.timeNs - history.first().observation.timeNs > RECHECK_WINDOW_NS) {
                 history.removeFirst()
@@ -88,7 +178,11 @@ internal class SubjectTracker private constructor(
         lastLensFx = shift.lens.fx
         lastLensFy = shift.lens.fy
         lastTimeNs = shift.timeNs
-        wasMatched = true
+        wasMatched = shift.matched
+        lastDisplayOnly = shift.displayOnly
+        pendingJumpDx = null
+        pendingJumpDy = null
+        needsRecheck = appearance != null && !shift.confirmed
     }
 
     private fun snapshot(current: Observation, shift: TrackedShift): Snapshot? {
@@ -342,12 +436,21 @@ internal class SubjectTracker private constructor(
             if (!nearPending) {
                 pendingJumpDx = bestDx
                 pendingJumpDy = bestDy
-                return TrackedShift(initDx, initDy, current.lens, lastTimeNs, matched = true, scale = initScale)
+                return TrackedShift(initDx, initDy, current.lens, lastTimeNs, matched = true,
+                    scale = initScale, displayOnly = true)
             }
         }
         pendingJumpDx = null
         pendingJumpDy = null
 
+        val consistent = templateConsistent(projected, image, projectedCenter.x + bestDx, projectedCenter.y + bestDy, bestScale)
+        // A cheap colour match on the background must not move the search origin
+        // while we wait for a detector measurement from the same camera frame.
+        if (appearance != null && !consistent) {
+            wasMatched = false
+            return TrackedShift(initDx, initDy, current.lens, lastTimeNs, matched = false,
+                scale = initScale, templateConsistent = false)
+        }
         val dtMs = ((current.timeNs - lastTimeNs) / 1_000_000.0).coerceIn(1.0, 250.0)
         val alpha = if (reacquired && !wasMatched) 1.0
             else (1.0 - kotlin.math.exp(-dtMs / 32.0)).coerceIn(0.32, 0.88)
@@ -359,7 +462,6 @@ internal class SubjectTracker private constructor(
         lastLensFy = current.lens.fy
         lastTimeNs = current.timeNs
         wasMatched = true
-        val consistent = templateConsistent(projected, image, projectedCenter.x + bestDx, projectedCenter.y + bestDy, bestScale)
         return TrackedShift(lastDx, lastDy, current.lens, current.timeNs, matched = true, scale = lastScale,
             templateConsistent = consistent)
     }
@@ -420,13 +522,18 @@ internal class SubjectTracker private constructor(
         detections: List<DetectedObject>,
         baseShift: TrackedShift,
         detectedNs: Long = current.timeNs,
+        detectedPixels: SubjectPixels? = null,
     ): TrackedShift {
         fun unconfirmed(): TrackedShift {
             if (!needsDetection) return baseShift
+            lastBodyDetectionNs = null
             wasMatched = false
             return baseShift.copy(matched = false)
         }
         if (detections.isEmpty() || targetCategoryZh == "合照" || current.timeNs - detectedNs !in 0..RECHECK_WINDOW_NS) return unconfirmed()
+        // Never confirm a portrait against pixels from a later frame or the category alone.
+        if (appearance != null && detectedPixels == null) return unconfirmed()
+        if (needsDetection && lastBodyDetectionNs?.let { detectedNs <= it } == true) return baseShift
         val now = snapshot(current, baseShift) ?: return baseShift
         val past = if (detectedNs == current.timeNs) now else history.lastOrNull { it.observation.timeNs == detectedNs }
             // Before the first template measurement a stationary source is the only available estimate.
@@ -454,22 +561,34 @@ internal class SubjectTracker private constructor(
             val distance = det.box.center().distance(past.center)
             val wr = (det.box.right - det.box.left) / width
             val hr = (det.box.bottom - det.box.top) / height
-            if (distance > maxDist || wr !in 0.45..2.2 || hr !in 0.45..2.2 || det.score !in 0.50f..1f) null
+            if (distance !in 0.0..maxDist || wr !in 0.45..2.2 || hr !in 0.45..2.2 || det.score !in 0.50f..1f) null
             else {
+                val difference = if (appearance != null && detectedPixels != null)
+                    appearance.difference(detectedPixels, det.box) else 0.0
+                if (difference > MAX_APPEARANCE_ERROR) return@mapNotNull null
                 val sizeError = abs(kotlin.math.ln(wr)) + abs(kotlin.math.ln(hr))
-                det to (0.55 * det.score + 0.32 * (1 - distance / maxDist) - 0.13 * sizeError)
+                det to (0.55 * det.score + 0.32 * (1 - distance / maxDist) - 0.13 * sizeError - .018 * difference)
             }
         }.sortedByDescending { it.second }
         val best = ranked.firstOrNull() ?: return unconfirmed()
         if (best.second - (ranked.getOrNull(1)?.second ?: -1.0) < 0.08) {
-            if (needsDetection) wasMatched = false
+            if (needsDetection) return unconfirmed()
             return if (baseShift.matched) baseShift.copy(matched = false) else baseShift
         }
 
         val detected = best.first.box.center()
         val stationaryAnchor = detectedNs == current.timeNs && source.pose == current.pose &&
             source.lens == current.lens && detected.distance(center) < 1e-12
-        if (!needsDetection && baseShift.matched && detected.distance(past.center) < 0.035 && !stationaryAnchor) return baseShift
+        val bodyCheck = appearance != null && detectedPixels != null
+        val bodyScale = if (bodyCheck) {
+            val b = best.first.box
+            // Prefer the longer dimension: sleeves and outstretched arms change width abruptly.
+            val ratio = if (height * detectedPixels.height >= width * detectedPixels.width)
+                (b.bottom - b.top) / height else (b.right - b.left) / width
+            (past.scale * ratio).coerceIn(MIN_SCALE, MAX_SCALE)
+        } else baseShift.scale
+        if (!needsDetection && baseShift.matched && detected.distance(past.center) < 0.035 &&
+            abs(bodyScale - past.scale) < .12 && !stationaryAnchor) return baseShift
         val projection = RotationProjection(past.observation, current)
         val measured = projection.project(detected) ?: return baseShift
         val expected = projection.project(past.center) ?: return baseShift
@@ -478,10 +597,19 @@ internal class SubjectTracker private constructor(
         lastDy = if (stationaryAnchor) 0.0 else baseShift.dy + blend * (measured.y - expected.y)
         lastLensFx = current.lens.fx
         lastLensFy = current.lens.fy
-        if (needsDetection) {
+        if (bodyCheck) {
+            lastScale = (baseShift.scale + blend * (bodyScale - past.scale)).coerceIn(MIN_SCALE, MAX_SCALE)
+        } else if (needsDetection) {
             lastScale = ((best.first.box.right - best.first.box.left) / width * past.scale).coerceIn(MIN_SCALE, MAX_SCALE)
         }
         lastTimeNs = detectedNs
+        // A textureless portrait requires a second fresh, unambiguous detection.
+        lastDisplayOnly = when {
+            !bodyCheck -> false
+            needsDetection -> lastBodyDetectionNs?.let { detectedNs - it in 1..RotationGuidance.FRESH_NS } != true
+            else -> !baseShift.confirmed
+        }
+        if (bodyCheck && needsDetection) lastBodyDetectionNs = detectedNs
         wasMatched = true
         pendingJumpDx = null
         pendingJumpDy = null
@@ -492,14 +620,17 @@ internal class SubjectTracker private constructor(
             timeNs = detectedNs,
             matched = true,
             scale = lastScale,
+            displayOnly = lastDisplayOnly,
         )
     }
 
     companion object {
         const val RECHECK_WINDOW_NS = 350_000_000L
+        private const val FACE_BRIDGE_NS = 650_000_000L
         private const val MIN_SCALE = 0.50
         private const val MAX_SCALE = 2.0
         private const val MAX_EXPOSURE_SHIFT = 22.0
+        private const val MAX_APPEARANCE_ERROR = 22.0
         private const val EARLY_REACQUIRE_ERROR = 25.0
         private const val MAX_INTERIOR_ERROR = 34.0
         private const val MAX_TOTAL_ERROR = 42.0
@@ -517,7 +648,7 @@ internal class SubjectTracker private constructor(
 
         // Keep template rejection strict. A detection-only track starts without visual evidence.
         fun forGuidance(outline: SubjectOutline, image: SubjectPixels, person: Boolean, category: String?): SubjectTracker =
-            from(outline, image, person, category) ?: SubjectTracker(outline, emptyList(), outline.bounds.center(), person, category)
+            from(outline, image, person, category) ?: SubjectTracker(outline, image, emptyList(), outline.bounds.center(), person, category)
 
         fun from(
             outline: SubjectOutline,
@@ -566,7 +697,7 @@ internal class SubjectTracker private constructor(
                 if (axisContrast((b.right - b.left) * 0.13, 0.0) < 2.0 ||
                     axisContrast(0.0, (b.bottom - b.top) * 0.13) < 2.0) return null
             }
-            return SubjectTracker(outline, samples, b.center(), targetIsPerson, targetCategoryZh)
+            return SubjectTracker(outline, image, samples, b.center(), targetIsPerson, targetCategoryZh)
         }
     }
 }

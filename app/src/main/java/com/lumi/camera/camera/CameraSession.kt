@@ -1099,11 +1099,17 @@ internal class CameraSession(
                 if (faceTracked || activeOutline?.person != true || !estimate.matched) return@let estimate
                 val bounds = if (active.hadFaceLock && obs != null && frame.faces.isNotEmpty())
                     active.target.liveSubjectBounds(obs.pose, obs.lens, estimate) else null
-                if (estimate.supportsPortrait(frame.capturedNs, active.hadFaceLock, subjectLostNotified, frame.faces, bounds))
-                    estimate else estimate.copy(matched = false)
+                when {
+                    !estimate.supportsPortrait(frame.capturedNs, active.hadFaceLock, subjectLostNotified, frame.faces, bounds) ->
+                        estimate.copy(matched = false)
+                    active.hadFaceLock -> estimate.copy(displayOnly = true)
+                    else -> estimate
+                }
             }
         if (!faceTracked && latestShift?.let { it.faceConfirmed && !it.bridgeMissingObservation(obs, now) } == true) {
-            latestShift = null
+            // Hold only the last visual location until the normal outline timeout.
+            latestShift = latestShift?.copy(faceConfirmed = false, directSubjectCenter = null,
+                closeupTargetPose = null, displayOnly = true)
         }
         if (!faceTracked && shift != null && now >= zoomSettleUntilNs) {
             if (shift.matched) {
@@ -1123,19 +1129,18 @@ internal class CameraSession(
             }
         }
         active?.portrait?.let { motion ->
-            // A template can still measure movement between identity confirmations.
-            // Only the confirmed lock below can authorize an automatic exposure.
-            val estimate = if (faceTracked) latestShift else frame.shift?.takeIf { frame.follower === activeOutline }
-            if (obs != null && frame.pixels != null && estimate?.matched == true &&
+            // A recovery box alone must not build up the stillness time for the shutter.
+            val estimate = if (faceTracked) latestShift else shift
+            if (obs != null && frame.pixels != null && estimate?.confirmed == true &&
                 frame.capturedNs - estimate.timeNs in 0..RotationGuidance.FRESH_NS) {
                 motion.observe(estimate.timeNs,
                     active.target.liveSubjectBounds(obs.pose, obs.lens, estimate)
                         ?: SubjectCandidates.unionOf(frame.meteredFaces))
-            } else if (subjectLostNotified) {
+            } else if (subjectLostNotified || estimate?.displayOnly == true) {
                 motion.observe(frame.capturedNs, null)
             }
         }
-        if (!faceTracked && shift?.matched == true && activeOutline != null &&
+        if (!faceTracked && shift?.confirmed == true && activeOutline != null &&
             frame.capturedNs - shift.timeNs in 0..RotationGuidance.FRESH_NS && obs != null &&
             (!activeOutline.person || active.target.backgroundSource.subject?.id == RememberedComposition.BODY_OUTLINE_ID)) {
             meterRegions = listOfNotNull(active.target.predictedSubjectCenter(obs.pose, obs.lens, shift)?.let {
@@ -1357,7 +1362,7 @@ internal class CameraSession(
             latestCloseupFrame = null
             emptyList()
         }
-        val activeSuggestedZoom = (if (pose != null && lens != null && !subjectLost)
+        val activeSuggestedZoom = (if (pose != null && lens != null && !subjectLost && latestShift?.displayOnly != true)
             active?.target?.liveSuggestedZoom(pose, lens, zoom.ratio, latestShift) else null)?.takeIf { targetZoom ->
             abs(zoom.ratio - targetZoom) > 0.15f && targetZoom in zoom.min..zoom.max
         }
@@ -1376,8 +1381,9 @@ internal class CameraSession(
             else -> rawStep
         }
         // The visible step can disappear on viewpoint drift. Its required action still applies.
-        val trackedEvidenceNs = if (current != null && !zoom.changing && !subjectLost && trackerLostSinceNs == null) {
-            val tracked = fresh.shift?.takeIf { it.matched && fresh.follower != null && fresh.follower === active?.target?.outline }
+        val trackedEvidenceNs = if (current != null && !zoom.changing && !subjectLost && trackerLostSinceNs == null &&
+            latestShift?.displayOnly != true) {
+            val tracked = fresh.shift?.takeIf { it.confirmed && fresh.follower != null && fresh.follower === active?.target?.outline }
             maxOf(latestShift?.timeNs ?: -1L, tracked?.timeNs ?: -1L).takeIf { it >= zoomSinceNs }
         } else null
         val poseEvidenceNs = poseSample?.first?.takeIf { !zoom.changing && it >= zoomSinceNs }
@@ -1386,7 +1392,7 @@ internal class CameraSession(
         val requiresFace = active?.target?.outline?.person != false && anchor != null && anchor.id != RememberedComposition.BODY_OUTLINE_ID
         val faceIdentityConfirmed = !requiresFace || latestShift?.let { it.faceConfirmed && it.timeNs == current?.timeNs } == true
         val livePortrait = fresh?.takeIf {
-            activePersonOutline != null && faceIdentityConfirmed && !subjectLost && !viewpointDrifted &&
+            activePersonOutline != null && faceIdentityConfirmed && latestShift?.displayOnly != true && !subjectLost && !viewpointDrifted &&
                 !zoom.changing && it.capturedNs >= zoomSinceNs && trackerLostSinceNs == null &&
                 it.subjectGeneration == observer?.subject?.generation && it.axes == active.target.framing.axes &&
                 (anchor?.id != RememberedComposition.GROUP_FACE_ID || active.target.groupFaceIds.size >= 2)
@@ -1412,7 +1418,8 @@ internal class CameraSession(
             headLine)
         val captureReady = readiness.ready
         val displayReady = active?.display?.displayReady(captureReady,
-            ageGap = !active.target.isCloseup && current == null && guide.ready && !zoom.changing && !subjectLost && trackerLostSinceNs == null,
+            ageGap = !active.target.isCloseup && current == null && guide.ready && !zoom.changing &&
+                !subjectLost && trackerLostSinceNs == null && latestShift?.displayOnly != true,
             now = now) == true
         active?.trace(guide, captureReady, outline.any { it != null }, now)
         val evidence = when {

@@ -256,6 +256,19 @@ class RecognitionAccuracyTest {
         }
     }
 
+    @Test fun partiallyVisibleLandmarksCannotCropASoloPortraitToJustTheFace() {
+        val face = FaceBox(.37, .37, .65, .59)
+        val partial = FaceBox(.24, .32, .62, .79)
+        val torso = FaceBox(.20, .30, .81, .96)
+        for (bodies in listOf(emptyList(), listOf(body(torso)))) {
+            val person = SubjectCandidates.build(listOf(face), emptyList(), detectedObjects = bodies,
+                poseBodyBox = partial, legs = LowerBodyEvidence(false, false, .0)).single()
+            assertTrue(person.box.right >= face.right)
+            assertTrue(person.box.bottom >= .94)
+            assertFalse(person.legs!!.supportsFullBody)
+        }
+    }
+
     @Test fun oneSkeletonAndItsFeetBelongOnlyToBestMatchingBody() {
         val left = body(FaceBox(.2,.16,.57,.88))
         val right = body(FaceBox(.30,.15,.67,.89))
