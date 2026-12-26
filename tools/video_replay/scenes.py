@@ -140,7 +140,26 @@ def center_pose_strokes(preview) -> int:
     return int(np.count_nonzero(sample(0) - np.maximum(sample(-5), sample(5)) > 16))
 
 
-def measure(image, reference=None, *, preview_rows=slice(144, 1104)) -> dict:
+def outline_box(blue):
+    """Approximate the visible outline in viewport coordinates, ignoring isolated blue pixels."""
+    if cv2.countNonZero(blue) < 100:
+        return None
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(blue)
+    # A dash is roughly 12 by 4 pixels on the replay AVD. Camera noise is usually disconnected.
+    keep = stats[:, cv2.CC_STAT_AREA] >= 8
+    keep[0] = False
+    y, x = np.nonzero(keep[labels])
+    if len(x) < 100:
+        return None
+    h, w = blue.shape
+    left, right = np.percentile(x, (1, 99)) / w
+    top, bottom = np.percentile(y, (1, 99)) / h
+    if right - left < 8 / w or bottom - top < 8 / h:
+        return None
+    return [round(float(v), 5) for v in (left, top, right, bottom)]
+
+
+def measure(image, reference=None, *, preview_rows=slice(144, 1104), locate=False) -> dict:
     if image is None or image.shape[:2] != (1440, 720):
         raise ValueError("回放需要 720 × 1440 的模拟器截图")
     preview = image[preview_rows]
@@ -148,6 +167,8 @@ def measure(image, reference=None, *, preview_rows=slice(144, 1104)) -> dict:
     blue = cv2.inRange(preview, (252, 166, 67), (255, 172, 73))
     green = cv2.inRange(image[60:127, 530:600], (100, 134, 0), (194, 255, 75))
     result = {"outlinePixels": cv2.countNonZero(blue), "auto": cv2.countNonZero(green) > 150}
+    if locate:
+        result["outlineBox"] = outline_box(blue)
     if reference is not None:
         result["emptyError"] = round(float(np.mean(cv2.absdiff(middle(preview), reference))), 2)
         result["poseStrokes"] = center_pose_strokes(preview)

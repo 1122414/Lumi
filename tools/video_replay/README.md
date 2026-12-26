@@ -61,6 +61,21 @@ python3 tools/video_replay/photoshoot.py app/build/shoots/manifest.json
 
 模拟器压缩截图较慢时，可在 `photoshoot.py` 命令中加 `--host-png`。分时截图会把 [Android screencap 输出](https://android.googlesource.com/platform/frameworks/base/+/main/cmds/screencap/screencap.cpp)的原始像素传到电脑，再写入无损 PNG。`report.json` 顶层记录 `hostPng: true`，省略该字段时仍由模拟器编码。仅支持本工具 API 36 模拟器的 720 × 1440、RGBA_8888、sRGB 输出。尺寸、格式或长度不符时直接报错，不重复截取另一时刻。单次传输约 4 MiB，传输慢时可能适得其反。先用同一视频交替对照耗时，保留原始结果。首帧对齐、录屏、快门时刻和超时标准保持不变。
 
+### 检查移动中的主角
+
+只计蓝色像素会让跟错人的测试也通过。`photoshoot.py` 在每张无损截图上另记录 `outlineBox`。在清单条目内加入可选的 `"lockChecks": [{"at": 8, "box": [0.2, 0.3, 0.5, 0.9]}, {"at": 16.35, "box": null}]` 可以按原片人工标注逐点验收。这里第二个时刻对应 10 秒原片。用 `photoshoot.timeline(4 + seconds)` 取得预约时刻，每个时刻只标一次。坐标为可见取景器内的左、上、右、下，范围 0 到 1。`lockAspect` 默认为 `3:4`，换画幅必须重标。
+
+在场时，排除零散蓝点后取蓝框像素的 1% 和 99% 分位边界。至少 100 个有效像素、两轴均展开、中心在目标框内且交并比 ≥ 0.35 记为 `onTarget`，否则区分 `missing` 和 `offTarget`。标注 `null` 时，100 个以上蓝色像素即记为 `residual`，包括只剩一条边的情况。其余记为 `clear`。三种异常都会让命令返回非零。出现错时、取景裁切不同、原片本身有大量同色元素或人物重叠时，需对照实际截图，不可从交并比推断个体身份。
+
+[九段本地样片的标注](portrait_motion.json)保留原始来源页与**适配后**的输入摘要，未附视频。已有同一批已校验素材时，可将清单复制到 `inputs/` 的上一级目录运行。例如
+
+```sh
+cp -n tools/video_replay/portrait_motion.json app/build/photoshoot/portrait_motion.json
+python3 tools/video_replay/photoshoot.py app/build/photoshoot/portrait_motion.json --host-png
+```
+
+这组标注以未叠加 UI 的原片为参照。51 个在场点覆盖灯架旁的红衣模特、街边边走边拍、湖边靠近镜头的戴帽者、群舞前排、彩纸和芭蕾。13 个清框点包括环拍离开模特后出现摄影师的片段和九段灰尾。没有标注的过渡时刻不计分。手臂摆幅大时按头部和躯干的主要范围标注。取样是离散的，无法证明帧间稳定或实体镜头对焦准确。换用自己的视频时按前节生成输入、替换摘要并重做标注。
+
 ### 复核压缩后的正式包
 
 对支持 0.3 取景界面的本地正式包，使用同一份清单和对应 ABI 的 APK。

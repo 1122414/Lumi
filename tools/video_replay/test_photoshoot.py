@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from photoshoot import (
-    capture_checks, failures, log_failures, manual_previews, published_photos, read_case, save_preview, timeline,
+    capture_checks, check_locks, failures, log_failures, manual_previews, published_photos, read_case, save_preview, timeline,
 )
 import release_replay
 import replay
@@ -50,6 +50,41 @@ class PhotoshootTest(unittest.TestCase):
             self.assertEqual(sorted(set(ticks)), ticks)
             self.assertLess(ticks[-3], end)
             self.assertEqual([end + .5, end + 2.35], ticks[-2:])
+
+    def test_marks_use_unique_scheduled_times_and_ordered_viewport_bounds(self):
+        valid = dict(at=8, box=[.1, .2, .4, .9])
+        read_case(self.folder, "model", dict(self.entry, lockChecks=[valid, dict(at=12.5, box=None)]))
+        for marks in ([valid, valid], [dict(valid, at=8.1)], [dict(valid, box=[.1, .9, .2, .5])],
+                      [dict(valid, box=[-1, 0, 1, 1])], [dict(valid, box=[.3, .4, .3, .6])]):
+            with self.assertRaises(ValueError):
+                read_case(self.folder, "model", dict(self.entry, lockChecks=marks))
+        with self.assertRaises(ValueError):
+            check_locks([], [valid])
+
+    def test_visible_dashes_follow_the_same_subject_in_each_viewport(self):
+        for view in release_replay.VIEWPORTS.values():
+            image = np.zeros((1440, 720, 3), np.uint8)
+            for x in (144, 360):
+                for y in range(round(view.y(.25)), round(view.y(.75)), 20):
+                    image[y:y+12, x:x+4] = (255, 169, 70)
+            image[400:800:2, 660] = (255, 169, 70)
+            rows = slice(view.top, view.top + view.height)
+            sample = measure(image, preview_rows=rows, locate=True)
+            np.testing.assert_allclose(sample["outlineBox"], [.2, .25, .5, .75], atol=.025)
+            sample.update(scheduled=8, at=8.05)
+            check, = check_locks([sample], [dict(at=8, box=[.2, .25, .5, .75])])
+            self.assertEqual("onTarget", check["state"])
+            self.assertGreater(check["iou"], .92)
+
+    def test_wrong_person_and_giant_box_fail_even_if_the_outline_never_disappears(self):
+        target = [.25, .3, .5, .8]
+        marks = [dict(at=i, box=target if i < 3 else None) for i in range(5)]
+        samples = [dict(scheduled=i, outlineBox=box, outlinePixels=count) for i, (box, count) in enumerate([
+            ([.52, .3, .8, .8], 500), ([0, 0, 1, 1], 1800), (None, 0), (None, 130), (None, 4)])]
+        checks = check_locks(samples, marks)
+        self.assertEqual(["offTarget", "offTarget", "missing", "residual", "clear"], [c["state"] for c in checks])
+        scene = dict(mode="smart", auto=True, photos=[], sampleCount=1, fail=False, staged=0)
+        self.assertEqual(4, len(failures(dict(scene, lockChecks=checks))))
 
     def test_no_auto_shot_is_an_observation_not_a_test_failure(self):
         scene = dict(mode="smart", auto=True, photos=[], sampleCount=1, fail=False, staged=0)

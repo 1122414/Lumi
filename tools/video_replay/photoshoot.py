@@ -49,6 +49,16 @@ def read_case(folder, name, entry):
         x, y = .5, .5
     if not (0 < x < 1 and 0 < y < 1):
         raise ValueError(f"选人坐标须落在取景器内 {name}")
+    seen = set()
+    for mark in entry.get("lockChecks", []):
+        at, box = mark["at"], mark["box"]
+        if at in seen or at not in timeline(LEAD + seconds):
+            raise ValueError(f"跟踪标注须使用唯一的截图预约时刻 {name} {at}")
+        seen.add(at)
+        if box is not None:
+            l, t, r, b = box
+            if not (0 <= l < r <= 1 and 0 <= t < b <= 1):
+                raise ValueError(f"主体框须位于可见取景器内 {name} {at}")
     return path, key, mode, LEAD + seconds
 
 
@@ -56,6 +66,33 @@ def timeline(end):
     return [5.7, 6.6] + [i / 2 for i in range(16, int((end - .15) * 2), 3)] + [
         round(end + .5, 3), round(end + 2.35, 3),
     ]
+
+
+def check_locks(screens, marks):
+    """Compare the visible UI with independently annotated bounds, not detector outputs."""
+    by_time = {s["scheduled"]: s for s in screens}
+    results = []
+    for mark in marks:
+        at, target = mark["at"], mark["box"]
+        frame = by_time.get(at)
+        if frame is None or "outlineBox" not in frame:
+            raise ValueError(f"缺少跟踪标注对应的截图或位置 {at}")
+        box = frame["outlineBox"]
+        result = dict(at=at, target=target, outline=box)
+        if target is None:
+            # A clipped edge may not span enough of the screen to form a box.
+            result["state"] = "residual" if frame["outlinePixels"] >= 100 else "clear"
+        elif box is None:
+            result["state"] = "missing"
+        else:
+            l, t, r, b = target
+            x, y, u, v = box
+            intersection = max(0, min(r, u) - max(l, x)) * max(0, min(b, v) - max(t, y))
+            iou = intersection / ((r - l) * (b - t) + (u - x) * (v - y) - intersection)
+            inside = l <= (x + u) / 2 <= r and t <= (y + v) / 2 <= b
+            result.update(iou=round(iou, 4), state="onTarget" if inside and iou >= .35 else "offTarget")
+        results.append(result)
+    return results
 
 
 def manual_previews(times, snapshot, press):
@@ -196,7 +233,7 @@ def play(adb, port, movie, folder, case, entry, *, release=False, viewport=relea
         file = f"{at:05.2f}.png"
         image = save_preview(adb, folder / file, host_png=host_png)
         rows = slice(viewport.top, viewport.top + viewport.height)
-        return dict(file=file, scheduled=at, at=begin, done=stamp(), **measure(image, preview_rows=rows))
+        return dict(file=file, scheduled=at, at=begin, done=stamp(), **measure(image, preview_rows=rows, locate=True))
 
     def manual_shutter():
         wait(6.5)
@@ -262,6 +299,7 @@ def play(adb, port, movie, folder, case, entry, *, release=False, viewport=relea
     warnings = release_replay.vision_warnings(logs) if release else []
     result = dict(key=key, mode=mode, sourceSha256=entry.get("sourceSha256"), videoSha256=sha256(movie),
                 action=actions, lead=LEAD, end=round(end, 3), clock=clock, screens=screens, guide=hits,
+                lockChecks=check_locks(screens, entry.get("lockChecks", [])),
                 ready=any(h["ready"] for h in hits), **capture_checks(logs),
                 staged=sum(s.startswith("lumi_auto_") for s in staged),
                 **log_failures(logs, warnings), sampleCount=len(after - before),
@@ -276,6 +314,9 @@ def play(adb, port, movie, folder, case, entry, *, release=False, viewport=relea
 def failures(result):
     errors = []
     manual = result["mode"].startswith("manual")
+    for check in result.get("lockChecks", []):
+        if check["state"] not in ("onTarget", "clear"):
+            errors.append(f"主体跟踪 {check['at']}s {check['state']}")
     # Leave room for an intentional 680 ms long press, but don't compare
     # a stalled capture with a different pose or with the gray tail.
     if any(s["at"] - s.get("scheduled", s["at"]) > 1 or s["done"] - s["at"] > 1.5
@@ -333,6 +374,8 @@ def main():
     names = list(dict.fromkeys(args.case or manifest))
     if not names or any(n not in manifest for n in names):
         parser.error("请指定清单中存在的场景")
+    if any(manifest[n].get("lockChecks") and manifest[n].get("lockAspect", "3:4") != args.aspect for n in names):
+        parser.error("跟踪标注画幅与回放画幅不一致，请对当前画幅重新标注")
     cases = {n: read_case(args.manifest.parent / "inputs", n, manifest[n]) for n in names}
     apk = args.apk.resolve() if args.apk else replay.build()
     output = args.output or replay.BUILD / "shoots" / datetime.now().strftime("%Y%m%d-%H%M%S-%f")

@@ -1,0 +1,138 @@
+{
+  "stand+select": {
+    "sourcePage": "https://mixkit.co/free-stock-video/model-turns-to-pose-as-a-photographer-takes-photos-in-50641/",
+    "videoSha256": "02c90b9ee8a1ea2f654de22f47b158bd58d0e22c7d417d2bf4bf5e0e79113e76",
+    "seconds": 14.347667,
+    "point": [0.23, 0.49],
+    "lockChecks": [
+      {"at": 6.6, "box": [0.17, 0.42, 0.3, 0.72]},
+      {"at": 8.0, "box": [0.15, 0.41, 0.28, 0.73]},
+      {"at": 9.5, "box": [0.13, 0.41, 0.25, 0.76]},
+      {"at": 11.0, "box": [0.09, 0.4, 0.24, 0.78]},
+      {"at": 12.5, "box": [0.08, 0.39, 0.25, 0.81]},
+      {"at": 14.0, "box": [0.01, 0.36, 0.22, 0.84]},
+      {"at": 15.5, "box": [0.0, 0.32, 0.15, 0.83]},
+      {"at": 17.0, "box": [0.0, 0.31, 0.14, 0.84]},
+      {"at": 20.698, "box": null}
+    ]
+  },
+  "walkLog+select": {
+    "sourcePage": "https://mixkit.co/free-stock-video/man-being-recorded-himself-for-a-blog-on-the-street-34469/",
+    "videoSha256": "55b807ce8e9fb90d1e6923a035568b5447d46b521b499eea2d10f53c944b5605",
+    "seconds": 15.875,
+    "point": [0.43, 0.46],
+    "lockChecks": [
+      {"at": 6.6, "box": [0.0, 0.26, 0.6, 0.79]},
+      {"at": 8.0, "box": [0.0, 0.31, 0.62, 0.79]},
+      {"at": 9.5, "box": [0.11, 0.3, 0.75, 0.79]},
+      {"at": 11.0, "box": [0.1, 0.27, 0.76, 0.79]},
+      {"at": 12.5, "box": [0.11, 0.25, 0.72, 0.79]},
+      {"at": 14.0, "box": [0.2, 0.26, 0.82, 0.79]},
+      {"at": 15.5, "box": [0.12, 0.27, 0.7, 0.79]},
+      {"at": 17.0, "box": [0.14, 0.27, 0.78, 0.79]},
+      {"at": 18.5, "box": [0.0, 0.3, 0.76, 0.79]},
+      {"at": 22.225, "box": null}
+    ]
+  },
+  "lakeWalk+select": {
+    "sourcePage": "https://mixkit.co/free-stock-video/couple-walk-around-a-lake-in-nature-41538/",
+    "videoSha256": "c7a269cc0641e1cbc3e06b1f973972261e7217fef8c20e6cc4ee335839a6a301",
+    "seconds": 17.541666666666668,
+    "point": [0.41, 0.46],
+    "lockChecks": [
+      {"at": 6.6, "box": [0.47, 0.32, 0.81, 0.79]},
+      {"at": 8.0, "box": [0.33, 0.32, 0.61, 0.79]},
+      {"at": 9.5, "box": [0.18, 0.35, 0.57, 0.79]},
+      {"at": 11.0, "box": [0.31, 0.36, 0.64, 0.79]},
+      {"at": 12.5, "box": [0.33, 0.38, 0.74, 0.79]},
+      {"at": 14.0, "box": [0.52, 0.42, 0.8, 0.79]},
+      {"at": 15.5, "box": [0.51, 0.45, 0.78, 0.79]},
+      {"at": 17.0, "box": [0.4, 0.43, 0.76, 0.79]},
+      {"at": 18.5, "box": [0.57, 0.37, 0.96, 0.79]},
+      {"at": 23.892, "box": null}
+    ]
+  },
+  "crew+select": {
+    "sourcePage": "https://mixkit.co/free-stock-video/group-of-hip-hop-dancers-40369/",
+    "videoSha256": "ffe83f9e9c32e68cea6b9dfa1fa7e6a1dfc04e76b23e00c92dbf31abcaa7a0cb",
+    "seconds": 18.018,
+    "point": [0.47, 0.37],
+    "lockChecks": [
+      {"at": 6.6, "box": [0.2, 0.27, 0.81, 0.75]},
+      {"at": 8.0, "box": [0.19, 0.25, 0.71, 0.75]},
+      {"at": 9.5, "box": [0.1, 0.28, 0.65, 0.75]},
+      {"at": 11.0, "box": [0.14, 0.29, 0.7, 0.75]},
+      {"at": 12.5, "box": [0.2, 0.27, 0.8, 0.75]},
+      {"at": 14.0, "box": [0.2, 0.25, 0.82, 0.75]},
+      {"at": 15.5, "box": [0.12, 0.25, 0.93, 0.75]},
+      {"at": 17.0, "box": [0.37, 0.25, 0.91, 0.75]},
+      {"at": 18.5, "box": [0.1, 0.25, 0.86, 0.75]},
+      {"at": 20.0, "box": [0.17, 0.25, 0.86, 0.75]},
+      {"at": 24.368, "box": null}
+    ]
+  },
+  "confetti+select": {
+    "sourcePage": "https://mixkit.co/free-stock-video/a-young-beautiful-happy-model-strikes-poses-over-a-pink-100019/",
+    "videoSha256": "27816050cd91dcfcbefaf62722d19a0e037a82835b80a68a7c2a7c3318279b67",
+    "seconds": 16.0,
+    "point": [0.5, 0.43],
+    "lockChecks": [
+      {"at": 6.6, "box": [0.05, 0.3, 0.95, 0.94]},
+      {"at": 8.0, "box": [0.08, 0.28, 0.92, 0.94]},
+      {"at": 9.5, "box": [0.14, 0.31, 0.88, 0.94]},
+      {"at": 11.0, "box": [0.1, 0.31, 0.92, 0.94]},
+      {"at": 12.5, "box": [0.12, 0.3, 0.92, 0.94]},
+      {"at": 14.0, "box": [0.13, 0.29, 0.83, 0.94]},
+      {"at": 15.5, "box": [0.18, 0.3, 0.87, 0.94]},
+      {"at": 17.0, "box": [0.07, 0.28, 0.9, 0.94]},
+      {"at": 18.5, "box": [0.19, 0.22, 0.87, 0.94]},
+      {"at": 22.35, "box": null}
+    ]
+  },
+  "dance+select": {
+    "sourcePage": "https://mixkit.co/free-stock-video/portrait-of-a-ballerina-in-ballet-pose-40162/",
+    "videoSha256": "fa9049174dede0e32497449b8bd06d0509c06f1116e5611411b1db3d68bd5868",
+    "seconds": 11.791667,
+    "point": [0.46, 0.34],
+    "lockChecks": [
+      {"at": 6.6, "box": [0.25, 0.11, 0.66, 0.99]},
+      {"at": 8.0, "box": [0.2, 0.11, 0.71, 0.99]},
+      {"at": 9.5, "box": [0.23, 0.12, 0.71, 0.99]},
+      {"at": 11.0, "box": [0.23, 0.13, 0.71, 0.99]},
+      {"at": 12.5, "box": [0.24, 0.13, 0.7, 0.99]},
+      {"at": 14.0, "box": [0.24, 0.13, 0.7, 0.99]},
+      {"at": 18.142, "box": null}
+    ]
+  },
+  "pan+select": {
+    "sourcePage": "https://mixkit.co/free-stock-video/creative-studio-for-a-fashion-shoot-with-a-photographer-and-50639/",
+    "videoSha256": "a990b42a694a41d748cdcf44269442e0ab4dced4b658440fb594c6b96213eafe",
+    "seconds": 13.76375,
+    "point": [0.43, 0.52],
+    "lockChecks": [
+      {"at": 20.114, "box": null},
+      {"at": 8, "box": null},
+      {"at": 9.5, "box": null},
+      {"at": 11, "box": null},
+      {"at": 12.5, "box": null}
+    ]
+  },
+  "street": {
+    "sourcePage": "https://mixkit.co/free-stock-video/blonde-girl-smiling-head-on-on-the-street-4815/",
+    "videoSha256": "4151d81f12b85e971ffad03e9857bce9d51840cedc6c7ebf0b54f9c3d8031c7c",
+    "seconds": 8.675333,
+    "point": [0.5, 0.32],
+    "lockChecks": [
+      {"at": 15.025, "box": null}
+    ]
+  },
+  "couplepark": {
+    "sourcePage": "https://mixkit.co/free-stock-video/cute-old-couple-in-a-park-4764/",
+    "videoSha256": "8b4e264644ba6fdcd45cae8e1c694cbcd68468c278f678c62bee88d02fd21946",
+    "seconds": 7.0,
+    "point": [0.5, 0.34],
+    "lockChecks": [
+      {"at": 13.35, "box": null}
+    ]
+  }
+}
