@@ -1,0 +1,40 @@
+{
+  "redFace+select": {
+    "sourcePage": "https://mixkit.co/free-stock-video/stylish-woman-sitting-in-a-sports-car-44542/",
+    "videoSha256": "2d0b172ef3a8977ddfbfa4941c4decaad38b9b3664422f63435c2c588aa88255",
+    "seconds": 12.345667,
+    "point": [0.825, 0.26],
+    "expectPerson": true,
+    "lockChecks": [
+      {"at": 6.6, "box": [0.38, 0.17, 0.69, 0.5]},
+      {"at": 8, "box": [0.46, 0.15, 0.74, 0.52]},
+      {"at": 9.5, "box": [0.38, 0.21, 0.69, 0.54]},
+      {"at": 11, "box": [0.44, 0.18, 0.74, 0.52]},
+      {"at": 12.5, "box": [0.39, 0.2, 0.7, 0.55]},
+      {"at": 14, "box": [0.39, 0.2, 0.7, 0.55]},
+      {"at": 15.5, "box": [0.4, 0.18, 0.71, 0.54]},
+      {"at": 18.696, "box": null}
+    ]
+  },
+  "redWheel+select": {
+    "sourcePage": "https://mixkit.co/free-stock-video/stylish-woman-sitting-in-a-sports-car-44542/",
+    "videoSha256": "2d0b172ef3a8977ddfbfa4941c4decaad38b9b3664422f63435c2c588aa88255",
+    "seconds": 12.345667,
+    "point": [0.455, 0.407],
+    "expectPerson": false
+  },
+  "garage+select": {
+    "sourcePage": "https://mixkit.co/free-stock-video/stylish-woman-posing-with-a-camaro-car-44560/",
+    "videoSha256": "d958890fdcd1fb26327ef17b103603cbd8ca992930463602048bdbd98563d7f7",
+    "seconds": 9.342667,
+    "point": [0.5, 0.45],
+    "expectPerson": true
+  },
+  "gear+select": {
+    "sourcePage": "https://mixkit.co/free-stock-video/close-shot-of-a-dslr-camera-44076/",
+    "videoSha256": "0b3f702ce19cb68cb290d60c8c1a6fe00edaf1e20996d68e542200d4d3214684",
+    "seconds": 12.26225,
+    "point": [0.45, 0.45],
+    "expectPerson": false
+  }
+}

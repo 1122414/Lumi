@@ -132,6 +132,19 @@ class PhotoshootTest(unittest.TestCase):
         scene = dict(mode="smart", auto=True, photos=[], sampleCount=1, fail=False, staged=0)
         self.assertEqual(4, len(failures(dict(scene, lockChecks=checks))))
 
+    def test_the_same_car_scene_can_expect_a_face_or_the_wheel_in_debug(self):
+        for bad in (1, "false", None):
+            with self.assertRaisesRegex(ValueError, "expectPerson"):
+                read_case(self.folder, "model+select", dict(self.entry, expectPerson=bad))
+        for person in (False, True):
+            read_case(self.folder, "model+select", dict(self.entry, expectPerson=person))
+            result = dict(mode="select", auto=True, sampleCount=1, fail=False, staged=0,
+                          photos=[], expectPerson=person)
+            self.assertFalse(failures(dict(result, person=person)))
+            for observed in (not person, None, int(person)):
+                self.assertIn("未确认首个主体", failures(dict(result, person=observed))[0])
+            self.assertFalse(failures(dict(result, release=True, sampleCount=None)))
+
     def test_no_auto_shot_is_an_observation_not_a_test_failure(self):
         scene = dict(mode="smart", auto=True, photos=[], sampleCount=1, fail=False, staged=0)
         self.assertEqual([], failures(scene))

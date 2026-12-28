@@ -49,6 +49,8 @@ def read_case(folder, name, entry):
         x, y = .5, .5
     if not (0 < x < 1 and 0 < y < 1):
         raise ValueError(f"选人坐标须落在取景器内 {name}")
+    if "expectPerson" in entry and not isinstance(entry["expectPerson"], bool):
+        raise ValueError(f"主体类型 expectPerson 必须为布尔值 {name}")
     seen = set()
     for mark in entry.get("lockChecks", []):
         at, box = mark["at"], mark["box"]
@@ -348,6 +350,7 @@ def play(adb, port, movie, folder, case, entry, *, release=False, viewport=relea
                 outlineContinuity=None if release else outline_continuity(events, clock, entry.get("lockChecks", [])),
                 ready=any(h["ready"] for h in hits), **capture_checks(logs),
                 staged=sum(s.startswith("lumi_auto_") for s in staged),
+                expectPerson=entry.get("expectPerson"), person=((sample or {}).get("selected") or {}).get("person"),
                 **log_failures(logs, warnings), sampleCount=len(after - before),
                 subject=((sample or {}).get("selected") or {}).get("name"), advice=(sample or {}).get("firstAdviceMs"),
                 photos=photos, endText=end_text, auto=sum(x["auto"] for x in screens) > len(screens) / 2)
@@ -360,6 +363,9 @@ def play(adb, port, movie, folder, case, entry, *, release=False, viewport=relea
 def failures(result):
     errors = []
     manual = result["mode"].startswith("manual")
+    expected = result.get("expectPerson")
+    if not result.get("release") and expected is not None and result.get("person") is not expected:
+        errors.append("未确认首个主体为" + ("人物" if expected else "物体"))
     for check in result.get("lockChecks", []):
         if check["state"] not in ("onTarget", "clear"):
             errors.append(f"主体跟踪 {check['at']}s {check['state']}")
