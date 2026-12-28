@@ -242,6 +242,51 @@ class MovingSubjectTest {
         assertSame(back, follow(42, listOf(original), shift = back))
     }
 
+    private inner class OutfitScene {
+        fun lighting(u: Int) = SubjectPixels(width, height, IntArray(width * height) { 0x600080 + (u shl 8) })
+        val base = lighting(100)
+        val selected = SelectedSubject.fromBox("人物", true, box(origin), box(origin).center)
+        val tracker = SubjectTracker.forGuidance(
+            SubjectOutline.instantBox(source, selected, base)!!, base, true, "人物")
+        val face = FaceBox((origin - 3.0) / width, .25, (origin + 3.0) / width, .34)
+        val anchor = SubjectPosition(7, face.center, face.right - face.left)
+        val original = TrackedFace(7, face)
+        val next = TrackedFace(9, face)
+        fun observe(i: Int, u: Int, faces: List<TrackedFace> = listOf(next), proof: TrackedShift? = null) =
+            tracker.followFace(frame(i), lighting(u), anchor, faces, proof)
+        val confirmed = TrackedShift(.0, .0, source.lens, frame(1).timeNs, matched = true,
+            faceConfirmed = true, directSubjectCenter = box(origin).center)
+    }
+
+    @Test fun recentOutfitCanBridgeOneShortOcclusionWithoutTrainingOnProvisionalFrames() = with(OutfitScene()) {
+        assertSame(confirmed, observe(1, 126, listOf(original), confirmed))
+        assertNull(observe(2, 131, listOf(next, next.copy(id = 10))))
+        assertNull(observe(3, 157))
+        assertNull(observe(4, 75))
+        assertNull(observe(5, 131, emptyList()))
+        for (i in 6..17) {
+            val shift = observe(i, 131)!!
+            assertTrue(shift.displayOnly && shift.matched)
+            assertFalse(shift.faceConfirmed || shift.confirmed)
+        }
+        assertNull(observe(18, 131))
+        assertNull(observe(19, 138))
+        assertTrue(observe(20, 100)!!.displayOnly)
+        val returned = confirmed.copy(timeNs = frame(21).timeNs)
+        assertSame(returned, observe(21, 100, listOf(original), returned))
+        assertNull(observe(22, 131))
+    }
+
+    @Test fun aContinuingIdCanUseRecentClothingWhereANewNumberNeedsBothObservations() = with(OutfitScene()) {
+        observe(1, 114, listOf(original), confirmed)
+        assertNull(observe(2, 131))
+        assertTrue(observe(3, 103)!!.displayOnly)
+        assertTrue(observe(4, 131)!!.displayOnly)
+        assertNull(observe(5, 131, listOf(next.copy(id = 11))))
+        assertNull(observe(6, 135))
+        assertNull(observe(7, 75))
+    }
+
     @Test fun aBackFacingSubjectMayBorrowMotionFromOneNewlyVisibleFace() {
         val track = tracker()
         val seen = TrackedShift(0.0, 0.0, source.lens, frame(1).timeNs, matched = true)

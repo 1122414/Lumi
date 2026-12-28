@@ -79,14 +79,15 @@ internal class SubjectTracker private constructor(
     private var travel: Travel? = null
 
     private data class FaceSample(val observation: Observation, val face: TrackedFace, val scale: Double,
-        val offset: Uv, val referenceWidth: Double)
+        val offset: Uv, val referenceWidth: Double, val confirmedLook: SubjectAppearance? = null,
+        val lastAnchorNs: Long = observation.timeNs)
     private var recentFace: FaceSample? = null
 
     private data class Snapshot(val observation: Observation, val center: Uv, val scale: Double)
     private val history = ArrayDeque<Snapshot>().apply { add(Snapshot(source, center, 1.0)) }
 
     // A face detector can assign a new number across a short occlusion. Continue the
-    // outline only when a single, nearby face and the original outfit still agree.
+    // outline only when a single, nearby face and the outfit still agree.
     // This never changes the stored face ID, metering target or shutter authorization.
     fun followFace(current: Observation, image: SubjectPixels, anchor: SubjectPosition,
         faces: List<TrackedFace>, direct: TrackedShift?): TrackedShift? {
@@ -94,8 +95,10 @@ internal class SubjectTracker private constructor(
         if (direct?.faceConfirmed == true) {
             if (!direct.confirmed || direct.timeNs != current.timeNs || direct.lens != current.lens) return null
             val face = faces.singleOrNull { it.id == anchor.id } ?: return null
+            val confirmed = direct.directSubjectCenter?.let { liveBounds(current, it, direct.scale) }
             recentFace = FaceSample(current, face, direct.scale,
-                Uv(center.x - anchor.center.x, center.y - anchor.center.y), anchor.width)
+                Uv(center.x - anchor.center.x, center.y - anchor.center.y), anchor.width,
+                confirmed?.let { SubjectAppearance(image, it) })
             seed(direct)
             return direct
         }
@@ -126,6 +129,14 @@ internal class SubjectTracker private constructor(
         return estimate
     }
 
+    private fun liveBounds(current: Observation, at: Uv, scale: Double): FaceBox? {
+        val halfW = (outline.bounds.right - outline.bounds.left) * .5 * current.lens.fx / source.lens.fx * scale
+        val halfH = (outline.bounds.bottom - outline.bounds.top) * .5 * current.lens.fy / source.lens.fy * scale
+        return FaceBox(maxOf(0.0, at.x - halfW), maxOf(0.0, at.y - halfH),
+            minOf(1.0, at.x + halfW), minOf(1.0, at.y + halfH))
+            .takeIf { it.left < it.right && it.top < it.bottom }
+    }
+
     private fun continueWithFace(current: Observation, image: SubjectPixels, faces: List<TrackedFace>,
         allowIdChange: Boolean): TrackedShift? {
         val last = recentFace ?: return null
@@ -145,14 +156,25 @@ internal class SubjectTracker private constructor(
         val scale = last.scale + .35 * (ratio - last.scale)
         val x = next.box.center().x + last.offset.x * zoomX * scale
         val y = next.box.center().y + last.offset.y * zoomY * scale
-        val halfW = (outline.bounds.right - outline.bounds.left) * .5 * zoomX * scale
-        val halfH = (outline.bounds.bottom - outline.bounds.top) * .5 * zoomY * scale
-        val body = FaceBox(maxOf(0.0, x - halfW), maxOf(0.0, y - halfH),
-            minOf(1.0, x + halfW), minOf(1.0, y + halfH))
-        if (body.left >= body.right || body.top >= body.bottom ||
-            appearance.difference(image, body) > MAX_APPEARANCE_ERROR) return null
+        val body = liveBounds(current, Uv(x, y), scale) ?: return null
+        val error = appearance.difference(image, body)
+        val originalMatch = error <= MAX_APPEARANCE_ERROR
+        if (!originalMatch) {
+            // A change in light or a raised arm may hide part of the initial outfit.
+            // Only a confirmed ID can supply this second palette. A provisional match
+            // cannot refresh the palette or extend its own time limit.
+            val recent = last.confirmedLook ?: return null
+            if (faces.size != 1 || current.timeNs - last.lastAnchorNs !in 1L..FACE_BRIDGE_NS ||
+                w / oldWidth !in .80..1.25 || next.box.center().distance(predicted) > .35 * oldWidth ||
+                error > 1.5 * MAX_APPEARANCE_ERROR) return null
+            val recentError = recent.difference(image, body)
+            // Changing numbers requires agreement across both observations.
+            val combined = if (next.id == last.face.id) recentError else (error + recentError) * .5
+            if (combined > MAX_APPEARANCE_ERROR) return null
+        }
         val origin = RotationProjection(source, current).project(center) ?: return null
-        recentFace = last.copy(observation = current, face = next, scale = scale)
+        recentFace = last.copy(observation = current, face = next, scale = scale,
+            lastAnchorNs = if (originalMatch) current.timeNs else last.lastAnchorNs)
         return TrackedShift(x - origin.x, y - origin.y, current.lens, current.timeNs,
             matched = true, scale = scale, displayOnly = true).also(::seed)
     }
