@@ -45,6 +45,21 @@ class ModelSettingsSecurityTest {
         assertEquals("", form.key.text.toString())
     }
 
+    @Test fun magpiePresetKeepsOnlyASameOriginKeyAndRequiresADebugConnection() {
+        val form = ModelAddressField(config, debug = true)
+        form.change(WorkBuddyVision.USB_BASE)
+        assertEquals("", form.key.text.toString())
+        val local = ModelConfig(WorkBuddyVision.USB_BASE, WorkBuddyVision.MODEL, "demo-key")
+        assertNull(local.validationError(true))
+        assertNotNull(local.validationError(false))
+        val same = ModelAddressField(local.copy(address = local.address + "/chat/completions"), debug = true)
+        same.change(WorkBuddyVision.USB_BASE)
+        assertEquals(local.apiKey, same.key.text.toString())
+        assertTrue(WorkBuddyVision.isRedApple("红色苹果。"))
+        assertTrue(WorkBuddyVision.isRedApple("苹果红色"))
+        for (wrong in listOf("蓝色苹果", "苹果", "红色", "", "不清")) assertFalse(WorkBuddyVision.isRedApple(wrong))
+    }
+
     @Test fun legacyCiphertextLoadsAndTemporaryKeyFailurePreservesIt() {
         assertTrue(store.save(config))
         // Release 0.2.0 did not persist the alias.

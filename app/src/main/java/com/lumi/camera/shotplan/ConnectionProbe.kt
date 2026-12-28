@@ -32,7 +32,12 @@ internal suspend fun testConnection(config: ModelConfig, resources: Resources): 
             worker.execute {
                 val outcome = try {
                     val image = resources.openRawResource(R.raw.model_probe).use { it.readBytes() }
-                    Triple(ConnectionResult.fromReply(call.send(image)), null, null)
+                    if (WorkBuddyVision.supports(config.model)) {
+                        val reply = call.postJson(WorkBuddyVision.request(config.model, image, WorkBuddyVision.PROBE))
+                        val match = runCatching { WorkBuddyVision.matchesProbe(reply) }.getOrDefault(false)
+                        if (match) Triple(ConnectionResult.SUCCESS, null, null)
+                        else Triple(ConnectionResult.FORMAT, null, "已连通，但模型未认出测试图里的红苹果")
+                    } else Triple(ConnectionResult.fromReply(call.send(image)), null, null)
                 } catch (e: Exception) {
                     val mf = e as? ModelFailure
                     Triple(ConnectionResult.fromFailure(e), mf?.httpCode, mf?.notice)

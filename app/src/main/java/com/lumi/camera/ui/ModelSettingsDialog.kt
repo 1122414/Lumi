@@ -77,6 +77,16 @@ internal fun ModelSettingsDialog(current: ModelConfig, store: ModelConfigStore, 
             Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("模型设置", style = MaterialTheme.typography.titleLarge)
+                if (BuildConfig.DEBUG) {
+                    TextButton({
+                        focus.clearFocus()
+                        reveal = false
+                        service.change(WorkBuddyVision.USB_BASE)
+                        model = WorkBuddyVision.MODEL
+                    }, enabled = !testing && !saving) {
+                        Text("使用本机 Magpie · 混元 4.1 Flash")
+                    }
+                }
                 OutlinedTextField(service.address, { next ->
                     service.change(next)
                     if (service.key !== key) reveal = false
@@ -88,7 +98,9 @@ internal fun ModelSettingsDialog(current: ModelConfig, store: ModelConfigStore, 
                 OutlinedTextField(model, { model = it }, Modifier.fillMaxWidth(),
                     label = { Text("模型名") }, singleLine = true, enabled = !saving)
                 Text(
-                    "请填写支持看图（Vision）的模型，如 gemini-2.5-flash / qwen-vl-max / gpt-4o（纯文本 DeepSeek 不可用）。",
+                    if (BuildConfig.DEBUG && draft.address == WorkBuddyVision.USB_BASE && WorkBuddyVision.supports(draft.model))
+                        "用 USB 连接电脑并转发 3425 端口。测试只发送内置图片。"
+                    else "选择支持看图的模型。测试只发送内置图片。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

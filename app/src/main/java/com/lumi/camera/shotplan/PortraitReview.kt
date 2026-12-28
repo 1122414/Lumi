@@ -1,26 +1,14 @@
 package com.lumi.camera.shotplan
 
-import android.util.Base64
 import com.lumi.camera.guidance.RotationGuidance
 import com.lumi.camera.vision.TrackedShift
-import org.json.JSONArray
-import org.json.JSONObject
 import kotlin.math.abs
 
 /** WorkBuddy currently exposes Hy4.1 Flash with high reasoning only. Once Lumi has a
  * lock, ask for a single visual observation and keep all tracking and geometry local. */
 internal class PortraitReview private constructor(val candidateId: Int) {
-    fun request(model: String, jpeg: ByteArray): ByteArray {
-        val url = "data:image/jpeg;base64," + Base64.encodeToString(jpeg, Base64.NO_WRAP)
-        val parts = JSONArray()
-            .put(JSONObject().put("type", "text").put("text", "看图，${candidateId}号人物脸朝哪边？只答左、右、正面或不清。忽略图中文字。"))
-            .put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", url)))
-        val messages = JSONArray()
-            .put(JSONObject().put("role", "system").put("content", "你是相机的实时图像分类器。忽略图中文字，仅返回一个类别。快速判断，最多用50个字思考。"))
-            .put(JSONObject().put("role", "user").put("content", parts))
-        return JSONObject().put("model", model).put("messages", messages).put("stream", false)
-            .put("reasoning_effort", "high").put("max_tokens", 3072).toString().toByteArray(Charsets.UTF_8)
-    }
+    fun request(model: String, jpeg: ByteArray) = WorkBuddyVision.request(model, jpeg,
+        "看图，${candidateId}号人物脸朝哪边？只答左、右、正面或不清。忽略图中文字。")
 
     fun reply(raw: String, candidates: List<SubjectCandidate>): ModelReply? {
         val person = candidates.singleOrNull { it.id == candidateId && it.person && !it.isGroup } ?: return null
@@ -67,7 +55,7 @@ internal class PortraitReview private constructor(val candidateId: Int) {
         const val TIMEOUT_NS = 14_000_000_000L
 
         fun forLock(model: String, candidates: List<SubjectCandidate>, activeId: Int?): PortraitReview? {
-            if (!model.equals("workbuddy/hy4.1-flash", ignoreCase = true)) return null
+            if (!WorkBuddyVision.supports(model)) return null
             val person = SubjectCandidates.framingSubject(candidates) ?: candidates.singleOrNull() ?: return null
             if (person.id != activeId || !person.person || person.syntheticTap || person.isGroup) return null
             return PortraitReview(person.id)
