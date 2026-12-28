@@ -14,9 +14,12 @@ class ReleaseVersionTest {
             val file = dir.resolve("$abi/AndroidManifest.xml")
             val root = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file).documentElement
             val code = root.getAttribute("android:versionCode").toInt()
-            assertEquals("0.4.0", root.getAttribute("android:versionName"))
-            assertEquals(100 + offset, code)
-            assertTrue(code - offset > 93)
+            val version = root.getAttribute("android:versionName")
+            assertEquals("0.4.5", version)
+            assertTrue(AppUpdater.isNewerVersion("v$version", "0.4.0"))
+            assertFalse(AppUpdater.isNewerVersion("v$version", version))
+            assertEquals(110 + offset, code)
+            assertTrue(code - offset > 103)
             assertTrue(codes.add(code))
             val features = root.getElementsByTagName("uses-feature")
             val required = (0 until features.length).associate {

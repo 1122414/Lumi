@@ -63,8 +63,8 @@ android {
         applicationId = "com.lumi.camera"
         minSdk = 26
         targetSdk = 36
-        versionCode = 100
-        versionName = "0.4.0"
+        versionCode = 110
+        versionName = "0.4.5"
         modelSettings.forEach { buildConfigField("String", it, "\"\"") }
         gatewaySettings.forEach { buildConfigField("String", it, buildSetting(it)) }
     }
@@ -155,7 +155,7 @@ tasks.register("verifyReleaseArtifacts") {
         "build-tools/${android.buildToolsVersion}/aapt")
     doLast {
         check(hasReleaseSigning) { "Configure LUMI_SIGNING_STORE_FILE, STORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD for publication." }
-        check(base > 93 && base % 10 == 0) { "Reserve a new version-code block above the previous release." }
+        check(base > 103 && base % 10 == 0) { "Reserve a new version-code block above the previous release." }
         val signer = KeyStore.getInstance(file(releaseStoreFilePath), releaseStorePassword.toCharArray())
             .getCertificate(releaseKeyAlias) ?: error("Release signing alias has no certificate")
         val dir = output.get().asFile
