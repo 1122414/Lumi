@@ -41,6 +41,7 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -104,6 +105,7 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -930,13 +932,18 @@ private fun CameraScreen(
         displayedPoseSilhouette?.let { template -> anchors.map { template.layout(it, deviceBucketDeg) } }.orEmpty()
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(LumiColors.Obsidian),
     ) {
-        // Layer 1: Live Viewfinder Hero — true edge-to-edge full-bleed in FULL mode (0 black bars),
-        // or exact aspect container when 9:16 / 3:4 / 1:1 is chosen. CameraX ViewPort tracks size automatically.
+        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val topActions = 3 + (if (controlsState.hasFlash) 1 else 0) + (if (lens.canSwitch) 1 else 0)
+        val titleSpace = maxWidth - 48.dp * topActions - 16.dp
+        val shortTitle = titleSpace < (if (timerOption == TimerOption.OFF) 110.dp else 136.dp) * fontScale
+        val compactTools = bound && zoom.max > zoom.min &&
+            (zoom.keyRatios.size >= 3 || maxWidth < 340.dp * fontScale)
+
         val isFullBleed = controlsState.aspectRatio == CaptureAspectRatio.FULL
         val viewfinderModifier = when (controlsState.aspectRatio) {
             CaptureAspectRatio.FULL -> Modifier.fillMaxSize()
@@ -967,8 +974,8 @@ private fun CameraScreen(
 
         // Put the control scrims beneath the tracking marks in every aspect ratio.
         Spacer(Modifier.align(Alignment.TopCenter).fillMaxWidth()
-            .background(Brush.verticalGradient(listOf(Color(0xA809090B), Color(0x4E09090B), Color.Transparent)))
-            .statusBarsPadding().height(48.dp))
+            .background(Brush.verticalGradient(0f to Color(0xC609090B), .68f to Color(0x9609090B), 1f to Color.Transparent))
+            .statusBarsPadding().height(72.dp))
         Spacer(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
             .background(Brush.verticalGradient(
                 0f to Color.Transparent,
@@ -1253,20 +1260,22 @@ private fun CameraScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(46.dp)
-                    .padding(horizontal = 14.dp),
+                    .height(48.dp)
+                    .padding(horizontal = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
+                    modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (shortTitle) 0.dp else 4.dp),
                 ) {
                     val allowModelConfig = BuildConfig.DEBUG || !config.managedGateway
                     @OptIn(ExperimentalFoundationApi::class)
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))
+                            .semantics { contentDescription = "Lumi，云端视觉模型$modelStatusLabel" }
                             .combinedClickable(
                                 enabled = allowModelConfig || BuildConfig.DEBUG,
                                 role = Role.Button,
@@ -1277,14 +1286,15 @@ private fun CameraScreen(
                                     if (BuildConfig.DEBUG) debugTriageOpen = true
                                 },
                             )
-                            .padding(horizontal = 4.dp, vertical = 6.dp),
+                            .padding(horizontal = if (shortTitle) 1.dp else 4.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(if (shortTitle) 2.dp else 5.dp),
                     ) {
                         Text(
-                            text = "Lumi",
+                            text = if (shortTitle) "L" else "Lumi",
                             color = LumiColors.TextPrimary,
-                            fontSize = 19.sp,
+                            maxLines = 1,
+                            fontSize = if (shortTitle) 17.sp else 19.sp,
                             fontWeight = FontWeight.Medium,
                             letterSpacing = 0.4.sp,
                         )
@@ -1301,7 +1311,7 @@ private fun CameraScreen(
                         timerOption != TimerOption.OFF
                     val quickLabel = buildString {
                         append(controlsState.aspectRatio.label)
-                        if (timerOption != TimerOption.OFF) append("·${timerOption.label}")
+                        if (timerOption != TimerOption.OFF) append(if (shortTitle) "\n${timerOption.label}" else "·${timerOption.label}")
                     }
                     Surface(
                         onClick = { quickControlsOpen = !quickControlsOpen },
@@ -1317,14 +1327,14 @@ private fun CameraScreen(
                             color = if (quickBadgeActive) LumiColors.Ivory else LumiColors.TextSecondary,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            maxLines = if (shortTitle) 2 else 1,
+                            lineHeight = 13.sp,
+                            modifier = Modifier.padding(horizontal = if (shortTitle) 5.dp else 8.dp, vertical = 4.dp),
                         )
                     }
                 }
 
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (controlsState.hasFlash) {
@@ -1457,7 +1467,7 @@ private fun CameraScreen(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Box(Modifier.graphicsLayer { rotationZ = uiIconRotation }) {
-                                SettingsHexIcon(tint = LumiColors.TextPrimary)
+                                SettingsSlidersIcon(tint = LumiColors.TextPrimary)
                             }
                             if (availableUpdate != null) {
                                 Box(
@@ -1575,7 +1585,7 @@ private fun CameraScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp),
+                    .padding(horizontal = if (compactTools) 6.dp else 12.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1583,13 +1593,14 @@ private fun CameraScreen(
                 SlimToolChip(
                     label = if (filterState.isActive) filterState.badgeLabel else "滤镜",
                     active = filterActive,
+                    compact = compactTools,
                     onClick = {
                         activeTray = if (activeTray == BottomTray.FILTER) BottomTray.NONE else BottomTray.FILTER
                     },
                     icon = {
                         FilterRingsIcon(
                             tint = if (filterActive) LumiColors.Ivory else LumiColors.TextSecondary,
-                            size = 13.dp,
+                            size = if (compactTools) 17.dp else 15.dp,
                         )
                     },
                 )
@@ -1605,6 +1616,11 @@ private fun CameraScreen(
                 SlimToolChip(
                     label = "摆姿",
                     active = poseActive,
+                    compact = compactTools,
+                    icon = {
+                        PoseIcon(tint = if (poseActive) LumiColors.Ivory else LumiColors.TextSecondary,
+                            size = if (compactTools) 17.dp else 15.dp)
+                    },
                     onClick = {
                         activeTray = if (activeTray == BottomTray.POSE) BottomTray.NONE else BottomTray.POSE
                     },
@@ -1619,13 +1635,14 @@ private fun CameraScreen(
                 SlimToolChip(
                     label = expLabel,
                     active = exposureActive,
+                    compact = compactTools,
                     onClick = {
                         activeTray = if (activeTray == BottomTray.EXPOSURE) BottomTray.NONE else BottomTray.EXPOSURE
                     },
                     icon = {
                         ExposurePlusMinusIcon(
                             tint = if (exposureActive) LumiColors.Ivory else LumiColors.TextSecondary,
-                            size = 13.dp,
+                            size = if (compactTools) 17.dp else 15.dp,
                         )
                     },
                 )
@@ -1723,7 +1740,7 @@ private fun CameraScreen(
                 }
             }
 
-            // Compact 60dp Shutter Row: 42dp Circular Thumb | 60dp Tactile Shutter | 38dp AI Compose Pill
+            // Matching side slots keep the shutter centered even with a longer action label.
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1765,7 +1782,7 @@ private fun CameraScreen(
                     Surface(
                         onClick = session::recommend,
                         enabled = aiEnabled,
-                        shape = RoundedCornerShape(19.dp),
+                        shape = CircleShape,
                         color = when {
                             !aiEnabled -> Color(0x16FFFFFF)
                             aiBusy -> LumiColors.IvoryMuted
@@ -1779,10 +1796,10 @@ private fun CameraScreen(
                                 else -> LumiColors.Ivory
                             },
                         ),
-                        modifier = Modifier.height(38.dp),
+                        modifier = Modifier.height(48.dp).fillMaxWidth(),
                     ) {
                         Box(
-                            modifier = Modifier.padding(horizontal = 14.dp),
+                            modifier = Modifier.padding(horizontal = 6.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -1796,7 +1813,7 @@ private fun CameraScreen(
                                     aiBusy -> LumiColors.Ivory
                                     else -> LumiColors.IvoryInk
                                 },
-                                fontSize = 12.sp,
+                                fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                             )
@@ -2058,11 +2075,13 @@ private fun SlimToolChip(
     label: String,
     active: Boolean,
     onClick: () -> Unit,
-    icon: (@Composable () -> Unit)? = null,
+    compact: Boolean,
+    icon: @Composable () -> Unit,
 ) {
     Surface(
         onClick = onClick,
-        shape = RoundedCornerShape(14.dp),
+        modifier = if (compact) Modifier.semantics { contentDescription = label } else Modifier,
+        shape = CircleShape,
         color = if (active) LumiColors.IvoryMuted else Color(0x9209090B),
         border = BorderStroke(
             width = 1.dp,
@@ -2070,12 +2089,12 @@ private fun SlimToolChip(
         ),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+            modifier = Modifier.padding(horizontal = if (compact) 8.dp else 9.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            icon?.invoke()
-            Text(
+            icon()
+            if (!compact) Text(
                 text = label,
                 color = if (active) LumiColors.Ivory else LumiColors.TextSecondary,
                 fontSize = 11.sp,

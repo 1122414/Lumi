@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -431,7 +432,7 @@ internal fun TopIconButton(
 ) {
     Box(
         modifier = modifier
-            .size(38.dp)
+            .size(48.dp)
             .clip(CircleShape)
             .background(if (active) Color(0x1AF2E6C9) else Color.Transparent)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
@@ -475,8 +476,8 @@ internal fun MinimalPresetTabRow(
         modifier = modifier
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 14.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            .padding(horizontal = 6.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         CompositionPreset.entries.forEach { preset ->
@@ -490,9 +491,10 @@ internal fun MinimalPresetTabRow(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(3.dp),
                 modifier = Modifier
+                    .widthIn(min = 40.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .clickable(role = Role.RadioButton) { onSelect(preset) }
-                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                    .padding(horizontal = 4.dp, vertical = 4.dp),
             ) {
                 Text(
                     text = text,
@@ -640,7 +642,7 @@ internal fun LastPhotoThumbSlot(
                     .border(1.dp, LumiColors.Hairline, CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
-                ReferenceFrameIcon(tint = LumiColors.TextMuted, size = 16.dp)
+                GalleryIcon(tint = LumiColors.TextMuted, size = 16.dp)
             }
         } else {
             Surface(
@@ -665,7 +667,7 @@ internal fun LastPhotoThumbSlot(
                     )
                 } else {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        ReferenceFrameIcon(tint = LumiColors.Ivory, size = 16.dp)
+                        GalleryIcon(tint = LumiColors.Ivory, size = 16.dp)
                     }
                 }
             }

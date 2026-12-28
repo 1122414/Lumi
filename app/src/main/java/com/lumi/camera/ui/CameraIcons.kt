@@ -19,40 +19,52 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 @Composable
-internal fun LensFlipIcon(tint: Color, size: Dp = 20.dp) {
+internal fun LensFlipIcon(tint: Color, size: Dp = 22.dp) {
     Canvas(Modifier.size(size)) {
-        val w = this.size.width
-        val h = this.size.height
-        val sw = 1.6.dp.toPx()
+        val unit = this.size.width / 24f
+        val sw = 1.7f * unit
         val stroke = Stroke(sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        val inset = sw * 1.1f
-        val arcSize = Size(w - inset * 2f, h - inset * 2f)
-        val tl = Offset(inset, inset)
-        drawArc(tint, -145f, 125f, false, tl, arcSize, style = stroke)
-        drawPath(
-            Path().apply {
-                moveTo(w * 0.72f, h * 0.25f)
-                lineTo(w * 0.90f, h * 0.34f)
-                lineTo(w * 0.85f, h * 0.14f)
-            },
-            tint,
-            style = stroke,
-        )
-        drawArc(tint, 35f, 125f, false, tl, arcSize, style = stroke)
-        drawPath(
-            Path().apply {
-                moveTo(w * 0.28f, h * 0.75f)
-                lineTo(w * 0.10f, h * 0.66f)
-                lineTo(w * 0.15f, h * 0.86f)
-            },
-            tint,
-            style = stroke,
-        )
+        val arc = Size(18f * unit, 18f * unit)
+        val inset = Offset(3f * unit, 3f * unit)
+        drawArc(tint, 205f, 124f, false, inset, arc, style = stroke)
+        drawArc(tint, 25f, 124f, false, inset, arc, style = stroke)
+        for (sign in listOf(-1, 1)) {
+            val tip = Offset(center.x + sign * 8f * unit, center.y - sign * 4.5f * unit)
+            drawLine(tint, tip, tip - Offset(sign * 4.5f * unit, 0f), sw, StrokeCap.Round)
+            drawLine(tint, tip, tip - Offset(0f, sign * 4.5f * unit), sw, StrokeCap.Round)
+        }
+        drawCircle(tint, radius = 3.2f * unit, style = stroke)
     }
 }
 
 @Composable
-internal fun ReferenceFrameIcon(tint: Color, size: Dp = 20.dp) {
+internal fun ReferenceFrameIcon(tint: Color, size: Dp = 22.dp) {
+    Canvas(Modifier.size(size)) {
+        val u = this.size.width / 24f
+        val stroke = Stroke(1.6f * u, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val back = Path().apply {
+            moveTo(2f * u, 15f * u)
+            lineTo(2f * u, 5f * u)
+            quadraticTo(2f * u, 3f * u, 4f * u, 3f * u)
+            lineTo(16f * u, 3f * u)
+        }
+        drawPath(back, tint, style = stroke)
+        drawRoundRect(tint, Offset(6f * u, 7f * u), Size(16f * u, 14f * u),
+            CornerRadius(2.5f * u), style = stroke)
+        val ridge = Path().apply {
+            moveTo(7f * u, 19f * u)
+            lineTo(11f * u, 15f * u)
+            lineTo(14f * u, 17f * u)
+            lineTo(18f * u, 13f * u)
+            lineTo(22f * u, 17f * u)
+        }
+        drawPath(ridge, tint, style = stroke)
+        drawCircle(tint, 1.4f * u, Offset(11f * u, 11.4f * u))
+    }
+}
+
+@Composable
+internal fun GalleryIcon(tint: Color, size: Dp = 20.dp) {
     Canvas(Modifier.size(size)) {
         val w = this.size.width
         val h = this.size.height
@@ -103,20 +115,34 @@ internal fun AiModeReticleIcon(tint: Color, size: Dp = 20.dp) {
 }
 
 @Composable
-internal fun SettingsHexIcon(tint: Color, size: Dp = 20.dp) {
+internal fun SettingsSlidersIcon(tint: Color, size: Dp = 22.dp) {
     Canvas(Modifier.size(size)) {
-        val r = this.size.minDimension * 0.44f
-        val sw = 1.55.dp.toPx()
-        val path = Path()
-        for (i in 0 until 6) {
-            val angle = Math.toRadians((60 * i - 30).toDouble())
-            val x = center.x + (r * cos(angle)).toFloat()
-            val y = center.y + (r * sin(angle)).toFloat()
-            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        val u = this.size.width / 24f
+        val sw = 1.65f * u
+        fun slider(x: Float, y: Float) {
+            val at = Offset(x * u, y * u)
+            val gap = Offset(2.2f * u, 0f)
+            drawLine(tint, Offset(2f * u, at.y), at - gap, sw, StrokeCap.Round)
+            drawLine(tint, at + gap, Offset(22f * u, at.y), sw, StrokeCap.Round)
+            drawCircle(tint, gap.x, at, style = Stroke(sw))
         }
-        path.close()
-        drawPath(path, tint, style = Stroke(sw, join = StrokeJoin.Round))
-        drawCircle(tint, radius = r * 0.34f, center = center, style = Stroke(sw))
+        slider(8f, 5f)
+        slider(16f, 12f)
+        slider(10f, 19f)
+    }
+}
+
+@Composable
+internal fun PoseIcon(tint: Color, size: Dp = 15.dp) {
+    Canvas(Modifier.size(size)) {
+        val u = this.size.width / 20f
+        val stroke = Stroke(1.65f * u, cap = StrokeCap.Round)
+        drawCircle(tint, 3.3f * u, Offset(center.x, 5.8f * u), style = stroke)
+        val shoulders = Path().apply {
+            moveTo(2.7f * u, 17.2f * u)
+            cubicTo(2.7f * u, 9.9f * u, 17.3f * u, 9.9f * u, 17.3f * u, 17.2f * u)
+        }
+        drawPath(shoulders, tint, style = stroke)
     }
 }
 

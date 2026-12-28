@@ -5,16 +5,19 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Surface
@@ -42,6 +45,7 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun QuickControlsStrip(
     aspectRatio: CaptureAspectRatio,
@@ -56,12 +60,12 @@ internal fun QuickControlsStrip(
         border = BorderStroke(1.dp, LumiColors.HairlineStrong),
         modifier = modifier,
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        // Wrap the timer group before shrinking away its last option on a narrow preview.
+        FlowRow(
+            modifier = Modifier.padding(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            FlowRow(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.Center) {
                 CaptureAspectRatio.entries.forEach { ratio ->
                     val selected = ratio == aspectRatio
                     QuickOptionChip(
@@ -71,13 +75,7 @@ internal fun QuickControlsStrip(
                     )
                 }
             }
-            Box(
-                Modifier
-                    .width(1.dp)
-                    .height(16.dp)
-                    .background(LumiColors.HairlineStrong),
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            FlowRow(modifier = Modifier.selectableGroup(), horizontalArrangement = Arrangement.Center) {
                 TimerOption.entries.forEach { opt ->
                     val selected = opt == timer
                     QuickOptionChip(
@@ -99,10 +97,12 @@ private fun QuickOptionChip(
 ) {
     Box(
         modifier = Modifier
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+            .padding(3.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(if (selected) LumiColors.Ivory else Color.Transparent)
-            .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 4.dp),
+            .padding(horizontal = 7.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
