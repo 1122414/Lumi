@@ -3,6 +3,7 @@ package com.lumi.camera.vision
 import com.lumi.camera.guidance.Lens
 import com.lumi.camera.guidance.Observation
 import com.lumi.camera.guidance.Pose
+import com.lumi.camera.guidance.RotationGuidance
 import com.lumi.camera.guidance.SubjectPosition
 import com.lumi.camera.guidance.Uv
 import com.lumi.camera.shotplan.SelectedSubject
@@ -411,6 +412,32 @@ class MovingSubjectTest {
         assertTrue(turning(2, 24, interrupted = true).matched)
         assertFalse(turning(0, 22).matched)
         assertFalse(turning(2, 32).matched)
+    }
+
+    @Test fun firstFrameAfterAnAnalysisGapRechecksThePersonEvenIfThePreviousTemplateMatched() {
+        val track = tracker()
+        val at = frame(1)
+        assertTrue(track.track(at, scene(origin)).confirmed)
+        val deadline = at.timeNs + RotationGuidance.FRESH_NS
+        assertFalse(track.needsPortraitRecheck(deadline))
+        assertTrue(track.needsPortraitRecheck(deadline + 1))
+        assertFalse(tracker(person = false).needsPortraitRecheck(deadline + 1))
+        assertTrue(track.track(frame(9), scene(origin)).confirmed)
+        assertFalse(track.needsPortraitRecheck(frame(10).timeNs))
+    }
+
+    @Test fun aBodyFromBeforeAnAnalysisGapCannotExpireANewlyConfirmedPortrait() {
+        val track = tracker()
+        val before = frame(1)
+        val now = frame(9)
+        assertTrue(now.timeNs - before.timeNs in (RotationGuidance.FRESH_NS + 1)..SubjectTracker.RECHECK_WINDOW_NS)
+        track.track(before, scene(origin))
+        val fresh = track.track(now, scene(origin))
+        assertTrue(fresh.confirmed)
+        val body = DetectedObject(box(origin + 5), "person", "人物", true, .96f)
+        val corrected = track.reconfirmWithDetections(now, listOf(body), fresh, before.timeNs, scene(origin + 5))
+        assertSame(fresh, corrected)
+        assertFalse(track.needsPortraitRecheck(frame(10).timeNs))
     }
 
     private inner class OutfitScene {

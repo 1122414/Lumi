@@ -110,6 +110,51 @@ class DetectorLifecycleTest {
         }
     }
 
+    @Test fun asynchronousRecheckPairsOnlyTheSameCaptureRegardlessOfWhichDetectorFinishesFirst() {
+        for (faceFirst in listOf(false, true)) for (replaced in listOf(false, true)) {
+            val slot = SubjectTrackingSlot()
+            val executor = Executors.newSingleThreadExecutor()
+            val started = CountDownLatch(1)
+            val unblock = CountDownLatch(1)
+            val pixels = SubjectPixels(2, 2, IntArray(4))
+            val face = TrackedFace(42, FaceBox(.35, .1, .52, .3))
+            val person = DetectedObject(FaceBox(.2, .1, .6, .8), "person", "人物", true, .9f)
+            val capture = AsyncDetections(100L, Pose(1.0, 0.0, 0.0, 0.0),
+                Lens(1.0, 1.0, .5, .5), listOf(person), slot.current.generation, pixels)
+            try {
+                val faces = requireNotNull(slot.startRecheck(capture.generation, executor) {
+                    started.countDown()
+                    unblock.await(2, TimeUnit.SECONDS)
+                    capture
+                })
+                assertTrue(started.await(2, TimeUnit.SECONDS))
+                assertNull(slot.startRecheck(capture.generation, executor) { error("duplicate job") })
+                if (faceFirst) faces.complete(listOf(face)) else {
+                    unblock.countDown()
+                    executor.submit {}.get(2, TimeUnit.SECONDS)
+                }
+                assertNull(slot.take(capture.generation))
+                if (replaced) slot.replace()
+                unblock.countDown()
+                if (!faceFirst) faces.complete(listOf(face))
+                executor.submit {}.get(2, TimeUnit.SECONDS)
+                val result = slot.take(slot.current.generation)
+                if (replaced) {
+                    assertNull(result)
+                    assertNull(slot.startRecheck(capture.generation, executor) { error("retired lock") })
+                } else {
+                    assertEquals(capture.copy(faces = listOf(face)), result)
+                    assertTrue(result!!.appliesTo(100L, capture.pose, capture.lens))
+                    assertFalse(result.appliesTo(100L + SubjectTracker.RECHECK_WINDOW_NS + 1, capture.pose, capture.lens))
+                    assertNull(slot.take(capture.generation))
+                }
+            } finally {
+                unblock.countDown()
+                executor.shutdownNow()
+            }
+        }
+    }
+
     @Test fun replacingSubjectCancelsWorkAndRejectsALatePublish() {
         val slot = SubjectTrackingSlot()
         val obs = Observation(1L, Pose(1.0, 0.0, 0.0, 0.0), Lens(1.0, 1.0, 0.5, 0.5), null)

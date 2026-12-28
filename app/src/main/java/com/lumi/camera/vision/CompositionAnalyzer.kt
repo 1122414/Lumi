@@ -45,6 +45,8 @@ import com.lumi.camera.shotplan.SubjectCandidate
 import com.lumi.camera.shotplan.SubjectCandidates
 import com.lumi.camera.shotplan.PortraitContinuity
 
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -148,8 +150,23 @@ internal class SubjectTrackingSlot {
         future?.cancel(false)
         future = null
     }
-    @Synchronized fun schedule(generation: Long, submit: () -> Future<*>) {
-        if (generation == current.generation && future?.isDone != false) future = submit()
+    @Synchronized fun schedule(generation: Long, submit: () -> Future<*>): Boolean {
+        if (generation != current.generation || future?.isDone == false) return false
+        future = submit()
+        return true
+    }
+    // Pair the two results without making either worker wait on the other.
+    // The closure keeps this capture's faces even if a newer frame arrives.
+    fun startRecheck(generation: Long, executor: ExecutorService,
+        detect: () -> AsyncDetections): CompletableFuture<List<TrackedFace>>? {
+        val faces = CompletableFuture<List<TrackedFace>>()
+        val started = schedule(generation) {
+            executor.submit {
+                val result = detect()
+                faces.thenAccept { publish(result.copy(faces = it)) }
+            }
+        }
+        return faces.takeIf { started }
     }
     @Synchronized fun publish(result: AsyncDetections) {
         if (result.generation == current.generation) pending = result
@@ -376,6 +393,22 @@ internal class CompositionAnalyzer(
                     val mpFuture = if ((token != null || relocate) && pixels != null) {
                         runCatching { mpExecutor.submit<List<DetectedObject>> { mpObjectDetector.detect(pixels.rotated(axes)) } }.getOrNull()
                     } else null
+                    val uncertain = activeTracker?.needsPortraitRecheck(captured) == true &&
+                        tracking.target?.backgroundSource?.subject?.id != RememberedComposition.SINGLE_FACE_NO_ID
+                    val interval = if (uncertain) RELOCATION_INTERVAL_NS else DETECTOR_RECONFIRM_INTERVAL_NS
+                    val due = token == null && !needsDetection && activeTracker != null &&
+                        captured - lastDetectorReconfirmNs >= interval
+                    fun recheck(): CompletableFuture<List<TrackedFace>>? {
+                        if (!due || pixels == null) return null
+                        val job = trackingSlot.startRecheck(tracking.generation, mpExecutor) {
+                            val items = mpObjectDetector.detect(pixels.rotated(axes)).map { it.copy(box = axes.inverse.box(it.box)) }
+                            AsyncDetections(captured, pose, lens, items, tracking.generation, pixels)
+                        }
+                        if (job != null) lastDetectorReconfirmNs = captured
+                        return job
+                    }
+                    // Start early only while uncertain. A clear face lock usually skips the object detector.
+                    val early = if (uncertain) recheck() else null
                     val tap = tapMetering.get()
                     val objectPick = token?.selection?.picked?.takeUnless { it.person }
                     val needAnonymousObjects = token != null && (objectPick == null || objectPick.label == "物体")
@@ -460,6 +493,16 @@ internal class CompositionAnalyzer(
                             else -> null
                         }
                     } else null
+                    val recheckFaces = when {
+                        uncertain -> early
+                        faceShift == null -> recheck()
+                        else -> null
+                    }
+                    recheckFaces?.complete(trackedFaces)
+                    // Use the template search time for detection, then consume a ready
+                    // result on this frame. Late results keep their original timestamp.
+                    val firstPass = if (recheckFaces != null && faceShift == null && pixels != null)
+                        activeTracker?.track(observation, pixels) else null
                     val pending = trackingSlot.take(tracking.generation)?.takeIf {
                         token == null && it.appliesTo(captured, pose, lens, tracking.generation)
                     }
@@ -469,21 +512,6 @@ internal class CompositionAnalyzer(
                         // A detection-only track needs a dated box. Bound the wait to the current frame budget.
                         mpFuture?.awaitDetection(RELOCATION_WAIT_MS).orEmpty().map { it.copy(box = axes.inverse.box(it.box)) }
                     } else {
-                        // One outstanding request at most. While the template is uncertain, check
-                        // again before the last confirmed overlay expires, without blocking CameraX.
-                        val interval = if (activeTracker?.needsRecheck == true) RELOCATION_INTERVAL_NS
-                            else DETECTOR_RECONFIRM_INTERVAL_NS
-                        if (faceShift == null && !needsDetection && activeTracker != null && pixels != null &&
-                            captured - lastDetectorReconfirmNs >= interval) {
-                            trackingSlot.schedule(tracking.generation) {
-                                lastDetectorReconfirmNs = captured
-                                mpExecutor.submit {
-                                    val dets = mpObjectDetector.detect(pixels.rotated(axes)).map { it.copy(box = axes.inverse.box(it.box)) }
-                                    trackingSlot.publish(AsyncDetections(captured, pose, lens, dets,
-                                        tracking.generation, pixels, trackedFaces))
-                                }
-                            }
-                        }
                         pending?.items.orEmpty()
                     }
 
@@ -570,7 +598,8 @@ internal class CompositionAnalyzer(
                     val trackingDetections = if (token == null) mpObjects else mpObjects.map { it.copy(box = axes.inverse.box(it.box)) }
                     fun measure(tracker: SubjectTracker?): TrackedShift? {
                         if (tracker == null || pixels == null) return null
-                        val estimate = tracker.track(observation, pixels)
+                        val estimate = if (tracker === activeTracker && firstPass != null) firstPass
+                            else tracker.track(observation, pixels)
                         if (trackingDetections.isEmpty() && !(tracker.needsDetection && (relocate || token != null))) return estimate
                         val detectedNs = if (relocate || token != null) captured else pending?.capturedNs ?: captured
                         val detectedPixels = if (detectedNs == captured) pixels else pending?.pixels

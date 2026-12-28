@@ -69,8 +69,9 @@ internal class SubjectTracker private constructor(
     private var lastLensFy = source.lens.fy
     private var lastTimeNs = source.timeNs
     val needsDetection get() = samples.isEmpty()
-    var needsRecheck = false
-        private set
+    private var needsRecheck = false
+    fun needsPortraitRecheck(atNs: Long) = appearance != null && !needsDetection &&
+        (needsRecheck || atNs - lastTimeNs > RotationGuidance.FRESH_NS)
     private var wasMatched = !needsDetection
     private var lastDisplayOnly = false
     private var lastBodyDetectionNs: Long? = null
@@ -737,6 +738,10 @@ internal class SubjectTracker private constructor(
         if (detections.isEmpty() || targetCategoryZh == "合照" || current.timeNs - detectedNs !in 0..RECHECK_WINDOW_NS) return unconfirmed()
         // Never confirm a portrait against pixels from a later frame or the category alone.
         if (appearance != null && detectedPixels == null) return unconfirmed()
+        // A correction from before a stall keeps its capture time. Applying it
+        // to a fresh portrait would immediately expire the newly recovered lock.
+        if (appearance != null && !needsDetection && baseShift.confirmed &&
+            baseShift.timeNs - detectedNs > RotationGuidance.FRESH_NS) return baseShift
         if (needsDetection && lastBodyDetectionNs?.let { detectedNs <= it } == true) return baseShift
         val now = snapshot(current, baseShift) ?: return baseShift
         val past = if (detectedNs == current.timeNs) now else history.lastOrNull { it.observation.timeNs == detectedNs }
