@@ -198,11 +198,15 @@ internal class OnDeviceObjectDetector(private val context: Context) : AutoClosea
 /**
  * On-device MediaPipe PoseLandmarker (lite, 33 landmarks) for true body bounds
  * when a person is seen from back/profile or full-body framing.
- * Strictly on-demand — never runs continuously on idle preview.
+ * Load the model at camera bind. Run inference only when requested.
  */
 internal class OnDevicePoseDetector(private val context: Context) : AutoCloseable {
     private val engine = DetectorEngine(::task)
     private var unavailable = false
+
+    fun prepare() {
+        engine.useEngine { }
+    }
 
     private fun task(): PoseLandmarker? {
         if (unavailable) return null

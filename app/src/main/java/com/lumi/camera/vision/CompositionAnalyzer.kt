@@ -12,6 +12,7 @@ import java.util.concurrent.TimeoutException
 import java.util.concurrent.Future
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import androidx.core.graphics.createBitmap
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
@@ -229,8 +230,24 @@ internal class CompositionAnalyzer(
     val pendingFrame = PendingRecommendationFrame()
 
     init {
-        // Pre-warm MediaPipe ObjectDetector on background thread at camera bind time so first AI click never stalls.
-        runCatching { mpExecutor.execute { mpObjectDetector.prepare() } }
+        // Avoid cold model initialization between selecting someone and tracking
+        // their next frame. No preview image or detection result is used here.
+        mpExecutor.execute {
+            runCatching { warmMlKit() }
+            mpObjectDetector.prepare()
+            mpPoseDetector.prepare()
+        }
+    }
+
+    private fun warmMlKit() {
+        val blank = OwnedBitmap(createBitmap(96, 96))
+        try {
+            val input = InputImage.fromBitmap(blank.bitmap, 0)
+            blank.lease.retainUntilComplete(runCatching { detector?.process(input) }.getOrNull())
+            blank.lease.retainUntilComplete(runCatching { objectDetector?.process(input) }.getOrNull())
+        } finally {
+            blank.lease.release()
+        }
     }
 
     @Volatile var watchPerson = false
