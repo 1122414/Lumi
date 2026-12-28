@@ -415,7 +415,15 @@ internal class CompositionAnalyzer(
                         val objectBoxes = rawObjects.mapNotNull { obj -> captureFrame.visibleBox(obj.boundingBox, detectorRotation) }
                         val people = mpObjects.filter { it.isPerson }
                         val bodies = people.map { it.box }
-                        val tapPoint = token.tapUv?.let(axes::point)
+                        // The image claimed by CameraX can be one or two frames after
+                        // gesture recognition. Finish following the finger on this image.
+                        val tapPoint = token.tapUv?.let { origin ->
+                            val motion = pendingFrame.takeMotion(token)
+                            if (motion != null && motion.wantsFrame(captured, frame)) {
+                                motion.observe(captured, frame, SubjectPixels.read(image, frame, targetHeight = 128))
+                            }
+                            axes.point(motion?.resolve(captured, frame, origin) ?: origin)
+                        }
                         val roiBody = when {
                             token.selection != null && bodies.size > 1 -> {
                                 val choices = SubjectCandidates.build(captureFaces.map { it.box }, objectBoxes, detectedObjects = mpObjects,

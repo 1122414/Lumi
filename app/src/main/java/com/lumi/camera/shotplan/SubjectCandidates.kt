@@ -355,7 +355,19 @@ internal object SubjectCandidates {
                 val selectedSurface = surface != null && tap != null
                 val confirmed = if (mask != null && (selectedSurface || surface == null && areaOf(mask.bounds) <= 0.78)) {
                     val box = mask.bounds
-                    val compatible = hits.filter { it.associatedFace == null || mask.contains(centerOf(it.associatedFace)) }
+                    // A detector can trim a sleeve from the body box. Require a
+                    // single measured person inside this very same component.
+                    val shoulder = if (tap != null && hits.isEmpty() && !selectedSurface) {
+                        raw.singleOrNull { c ->
+                            c.trustedBody && !c.isGroup && mask.contains(c.seed) && mask.contains(centerOf(c.box))
+                        }?.takeIf { c ->
+                            val nearest = Uv(seed.x.coerceIn(c.box.left, c.box.right),
+                                seed.y.coerceIn(c.box.top, c.box.bottom))
+                            iou(c.box, box) >= .50 && seed.distance(nearest) <= .03
+                        }
+                    } else null
+                    val compatible = (shoulder?.let(::listOf) ?: hits)
+                        .filter { it.associatedFace == null || mask.contains(centerOf(it.associatedFace)) }
                     val ranked = compatible.map { it to iou(it.box, box) }.sortedByDescending { it.second }
                     val owner = ranked.firstOrNull()?.takeIf {
                         it.second >= 0.30 && it.second - (ranked.getOrNull(1)?.second ?: 0.0) >= 0.10

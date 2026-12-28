@@ -58,6 +58,22 @@ class RecognitionAccuracyTest {
         }
     }
 
+    @Test fun aShoulderJustOutsideAnInsetDetectorBoxNeedsOneMatchingBodyUnderTheMask() {
+        val tap = Uv(.462, .46)
+        val actor = body(FaceBox(.482, .356, .749, .777))
+        val other = body(FaceBox(.65, .366, .883, .778))
+        fun choose(bodies: List<DetectedObject>, extent: IntRange = 31..74, at: Uv = tap) =
+            SubjectCandidates.build(emptyList(), emptyList(), at, bodies) { seed ->
+                mask(seed) { x,y -> x in extent && y in 31..77 }
+            }.first()
+        val picked = choose(listOf(other, actor))
+        assertEquals(tap, picked.seed)
+        assertTrue(picked.userPicked && picked.person && !picked.isGroup)
+        assertFalse(choose(listOf(actor), 42..47).person)
+        assertFalse(choose(listOf(actor), at = Uv(.36, .46)).person)
+        assertFalse(choose(listOf(actor, body(FaceBox(.49, .32, .70, .78)))).person)
+    }
+
     @Test fun ambiguousTapUsesMaskExtentToDistinguishPhoneFromPerson() {
         val tap = Uv(.455, .425)
         val person = body(FaceBox(.2,.1,.7,.9))

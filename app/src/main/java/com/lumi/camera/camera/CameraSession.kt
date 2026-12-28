@@ -1937,7 +1937,7 @@ internal class CameraSession(
             handler.postDelayed(clearPendingTap, 900L)
             return
         }
-        recommend(tapUv, preview)
+        recommend(origin, preview, press = press)
     }
 
     fun setPoseCoachActive(active: Boolean) {
@@ -2067,7 +2067,8 @@ internal class CameraSession(
 
     fun recommend() = recommend(null, null, null)
 
-    private fun recommend(tapUv: Uv?, tapPreview: Point?, statusOverride: String? = null, picked: CandidateSelection? = null) {
+    private fun recommend(tapUv: Uv?, tapPreview: Point?, statusOverride: String? = null,
+        picked: CandidateSelection? = null, press: PressMotion? = null) {
         if (proactivityMode == ProactivityMode.QUIET) return
         if (binding == null || zoom.changing) return
         val now = SystemClock.elapsedRealtimeNanos()
@@ -2094,7 +2095,7 @@ internal class CameraSession(
         }
         DebugSampleStore.beginScene()
         val token = requests.begin(now, tapUv, selection = picked)
-        observer?.pendingFrame?.await(token)
+        observer?.pendingFrame?.await(token, press)
         onRecommendationStatus(statusOverride ?: if (tapUv != null) "正在确认点选主体…" else "正在取景…")
         handler.postDelayed(timeout, (token.deadlineNs - now) / 1_000_000L)
     }

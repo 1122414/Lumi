@@ -4,6 +4,8 @@ import com.lumi.camera.camera.Crop
 import com.lumi.camera.camera.Extent
 import com.lumi.camera.camera.FrameGeometry
 import com.lumi.camera.guidance.Uv
+import com.lumi.camera.shotplan.PendingRecommendationFrame
+import com.lumi.camera.shotplan.RecommendationRequests
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -46,6 +48,26 @@ class PressMotionTest {
         assertEquals(point, moving.resolve(at(800), frame, point))
         assertFalse(moving.wantsFrame(at(1300), frame))
         assertEquals(point, moving.resolve(at(200), frame, point))
+    }
+
+    @Test fun onlyTheClaimedCameraFrameCanFinishTheLongPressAndNeverASecondTap() {
+        val pending = PendingRecommendationFrame()
+        val requests = RecommendationRequests()
+        val first = requests.begin(at(500), point)
+        val second = requests.begin(at(520), point)
+        val motion = follow()
+        pending.await(first, motion)
+        assertNull(pending.takeMotion(first))
+        pending.await(second, motion)
+        assertTrue(pending.claim(second, at(560), at(585)))
+        assertNull(pending.takeMotion(first))
+        val claimed = pending.takeMotion(second)!!
+        claimed.observe(at(560), frame, scene(14))
+        assertEquals(point.x + 14.0 / 96, claimed.resolve(at(560), frame, point).x, .001)
+        assertNull(pending.takeMotion(second))
+        pending.await(first, motion)
+        pending.await(null)
+        assertNull(pending.takeMotion(first))
     }
 
     @Test fun aNewTouchCropOrOrientationCannotInheritTheEarlierMotion() {

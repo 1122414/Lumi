@@ -3,6 +3,7 @@ package com.lumi.camera.shotplan
 import com.lumi.camera.guidance.RotationGuidance
 import com.lumi.camera.guidance.Uv
 import com.lumi.camera.vision.RequestSegmentation
+import com.lumi.camera.vision.PressMotion
 
 internal data class RequestToken(val id: Long, val startedNs: Long, val deadlineNs: Long, val config: ModelConfig, val tapUv: Uv? = null, val selection: CandidateSelection? = null,
     val referenceVersion: Long = 0, val configVersion: Long = 0) {
@@ -15,7 +16,16 @@ internal data class RequestToken(val id: Long, val startedNs: Long, val deadline
 internal class PendingRecommendationFrame {
     private var waiting: RequestToken? = null
     private var claimed = false
-    @Synchronized fun await(token: RequestToken?) { waiting = token; claimed = false }
+    private var motion: PressMotion? = null
+    @Synchronized fun await(token: RequestToken?, press: PressMotion? = null) {
+        waiting = token
+        claimed = false
+        motion = press?.takeIf { token?.tapUv != null }
+    }
+    @Synchronized fun takeMotion(token: RequestToken): PressMotion? {
+        if (waiting != token || !claimed) return null
+        return motion.also { motion = null }
+    }
     @Synchronized fun retry(token: RequestToken) { if (waiting == token) claimed = false }
     @Synchronized fun forCapture(capturedNs: Long) = waiting?.takeIf { !claimed && capturedNs in it.startedNs until it.deadlineNs }
     @Synchronized fun claim(token: RequestToken, capturedNs: Long, nowNs: Long): Boolean {
