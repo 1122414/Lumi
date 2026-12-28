@@ -82,12 +82,14 @@ internal class SubjectTracker private constructor(
         val offset: Uv, val referenceWidth: Double, val confirmedLook: SubjectAppearance? = null,
         val lastAnchorNs: Long = observation.timeNs)
     private var recentFace: FaceSample? = null
+    private var priorFace: FaceSample? = null
     private var frontalFace: FaceSample? = null
 
     private data class Snapshot(val observation: Observation, val center: Uv, val scale: Double)
     private val history = ArrayDeque<Snapshot>().apply { add(Snapshot(source, center, 1.0)) }
 
     private fun rememberConfirmed(sample: FaceSample) {
+        priorFace = recentFace?.takeIf { it.face.id == sample.face.id }
         recentFace = sample
         if (abs(sample.face.headEulerAngleY ?: 90f) <= 15f) frontalFace = sample
     }
@@ -143,6 +145,21 @@ internal class SubjectTracker private constructor(
             .takeIf { it.left < it.right && it.top < it.bottom }
     }
 
+    // Search along a measured trajectory for a short gap. The extrapolated
+    // point only gates the search and is never displayed as an observation.
+    private fun travelHint(last: FaceSample, current: Observation, at: Uv, width: Double): Uv? {
+        val previous = priorFace ?: return null
+        val gap = current.timeNs - last.observation.timeNs
+        val dt = last.observation.timeNs - previous.observation.timeNs
+        if (gap !in 75_000_000L..RotationGuidance.FRESH_NS || dt !in 1..RotationGuidance.FRESH_NS ||
+            previous.observation.lens != current.lens) return null
+        val before = RotationProjection(previous.observation, current).project(previous.face.box.center) ?: return null
+        val distance = at.distance(before)
+        if (distance <= .01 * width || distance > .5 * width) return null
+        val scale = minOf(gap.toDouble() / dt, 4.0, .50 * width / distance)
+        return Uv(at.x + (at.x - before.x) * scale, at.y + (at.y - before.y) * scale)
+    }
+
     private fun continueWithFace(current: Observation, image: SubjectPixels, faces: List<TrackedFace>,
         allowIdChange: Boolean): TrackedShift? {
         val last = recentFace ?: return null
@@ -160,13 +177,18 @@ internal class SubjectTracker private constructor(
         }
         val fullWidth = frontal?.face?.box?.let { it.right - it.left }?.takeIf { oldWidth < .70 * it }
         fun radius(width: Double) = (width * .55).coerceIn(.03, .13)
+        val ahead = if (allowIdChange && fullWidth == null) travelHint(last, current, predicted, oldWidth) else null
         val next = faces.singleOrNull {
-            it.box.center().distance(predicted) < radius(fullWidth ?: oldWidth)
+            it.box.center.distance(predicted) < radius(fullWidth ?: oldWidth) ||
+                (ahead != null && it.box.center.distance(ahead) < .35 * oldWidth)
         }?.takeIf { it.id != null && (allowIdChange || it.id == last.face.id) } ?: return null
         val w = next.box.right - next.box.left
         val recovering = w / oldWidth !in .70..1.40 || next.box.center().distance(predicted) >= radius(oldWidth)
-        if (recovering && (fullWidth == null || (next.headEulerAngleY ?: 90f) !in -15f..15f ||
-                w / fullWidth !in .80..1.25)) return null
+        if (recovering) {
+            if (fullWidth == null && ahead == null) return null
+            if (fullWidth != null && (next.headEulerAngleY ?: 90f) !in -15f..15f) return null
+            if (w / (fullWidth ?: oldWidth) !in .80..1.25) return null
+        }
         val zoomX = current.lens.fx / source.lens.fx
         val zoomY = current.lens.fy / source.lens.fy
         val ratio = (w / (last.referenceWidth * zoomX)).coerceIn(MIN_SCALE, MAX_SCALE)
@@ -177,7 +199,7 @@ internal class SubjectTracker private constructor(
         val error = appearance.difference(image, body)
         val originalMatch = error <= MAX_APPEARANCE_ERROR
         if (recovering) {
-            val look = frontal?.confirmedLook ?: return null
+            val look = (if (fullWidth != null) frontal else last)?.confirmedLook ?: return null
             if (!originalMatch || look.difference(image, body) > MAX_APPEARANCE_ERROR) return null
         }
         if (!originalMatch) {
@@ -194,6 +216,7 @@ internal class SubjectTracker private constructor(
             if (combined > MAX_APPEARANCE_ERROR) return null
         }
         val origin = RotationProjection(source, current).project(center) ?: return null
+        priorFace = null
         recentFace = last.copy(observation = current, face = next, scale = scale,
             lastAnchorNs = if (originalMatch) current.timeNs else last.lastAnchorNs)
         return TrackedShift(x - origin.x, y - origin.y, current.lens, current.timeNs,
@@ -612,6 +635,7 @@ internal class SubjectTracker private constructor(
         baseShift: TrackedShift,
         detectedNs: Long = current.timeNs,
         detectedPixels: SubjectPixels? = null,
+        detectedFaces: List<TrackedFace> = emptyList(),
     ): TrackedShift {
         fun unconfirmed(): TrackedShift {
             if (!needsDetection) return baseShift
@@ -646,11 +670,17 @@ internal class SubjectTracker private constructor(
         val width = (outline.bounds.right - outline.bounds.left) * past.scale * past.observation.lens.fx / source.lens.fx
         val height = (outline.bounds.bottom - outline.bounds.top) * past.scale * past.observation.lens.fy / source.lens.fy
         val maxDist = width.coerceIn(0.10, 0.24)
+        val nearby = faceAtEstimate(past, detectedFaces)
         // A weak body can still explain the existing outfit and position better
         // than a bystander. Let it compete without granting it a measurement.
         val scoreFloor = if (appearance != null) .35f else .50f
         val ranked = matching.mapNotNull { det ->
             val distance = det.box.center().distance(past.center)
+            // A missing body is common when people overlap. A face from the
+            // same capture can veto a jump, never authorize a replacement.
+            if (nearby != null && distance > .10 &&
+                (abs(det.box.center().x - nearby.x) > .45 * (det.box.right - det.box.left) ||
+                    nearby.y !in det.box.top..det.box.bottom)) return@mapNotNull null
             val wr = (det.box.right - det.box.left) / width
             val hr = (det.box.bottom - det.box.top) / height
             if (distance !in 0.0..maxDist || wr !in 0.45..2.2 || hr !in 0.45..2.2 || det.score !in scoreFloor..1f) null
@@ -722,6 +752,19 @@ internal class SubjectTracker private constructor(
             snapshot(current, corrected)?.let { history[history.lastIndex] = it }
         }
         return corrected
+    }
+
+    private fun faceAtEstimate(past: Snapshot, faces: List<TrackedFace>): Uv? {
+        if (faces.isEmpty()) return null
+        val sample = recentFace?.takeIf { it.confirmedLook != null } ?: return null
+        val sx = past.scale * past.observation.lens.fx / source.lens.fx
+        val sy = past.scale * past.observation.lens.fy / source.lens.fy
+        val predicted = Uv(past.center.x - sample.offset.x * sx, past.center.y - sample.offset.y * sy)
+        val width = sample.referenceWidth * sx
+        return faces.singleOrNull {
+            (it.box.right - it.box.left) / width in .65..1.5 &&
+                it.box.center.distance(predicted) < (.55 * width).coerceIn(.03, .13)
+        }?.box?.center
     }
 
     companion object {

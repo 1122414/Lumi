@@ -173,6 +173,33 @@ class MovingSubjectTest {
         assertEquals(lead.box.center.x, outline.bounds.center.x + selectedLead.dx, .001)
     }
 
+    @Test fun facesAtDetectionTimePreventJumpingToAdjacentBodiesWhileTheLeadIsStillVisible() {
+        val pixels = SubjectPixels(width, height, IntArray(width * height) { 0x786396 })
+        val box = FaceBox(.07, .23, .79, .79)
+        val selected = SelectedSubject.fromBox("人物", true, box, box.center)
+        val outline = SubjectOutline.instantBox(source, selected, pixels)!!
+        val face = TrackedFace(3, FaceBox(.32, .26, .54, .44))
+        val lead = face.copy(id = 16, box = FaceBox(.35, .26, .57, .44))
+        val left = TrackedFace(12, FaceBox(.11, .33, .24, .43))
+        val right = TrackedFace(23, FaceBox(.77, .33, .89, .42))
+        val leftBody = DetectedObject(FaceBox(.02, .26, .36, .73), "person", "人物", true, .52f)
+        val rightBody = leftBody.copy(box = FaceBox(.50, .25, .95, .71), score = .63f)
+        fun update(faces: List<TrackedFace>, bodies: List<DetectedObject>): TrackedShift {
+            val t = SubjectTracker.forGuidance(outline, pixels, true, "人物", face)
+            t.track(frame(1), pixels)
+            val estimate = t.track(frame(3), pixels)
+            return t.reconfirmWithDetections(frame(3), bodies, estimate, frame(1).timeNs, pixels, faces)
+        }
+        val all = listOf(left, lead, right)
+        val sides = listOf(leftBody, rightBody)
+        assertTrue(update(emptyList(), sides).matched)
+        assertFalse(update(all, sides).matched)
+        val restored = update(all, sides + leftBody.copy(box = box, score = .64f))
+        assertTrue(restored.matched && restored.displayOnly)
+        assertEquals(box.center.x, outline.bounds.center.x + restored.dx, .001)
+        assertEquals(frame(1).timeNs, restored.timeNs)
+    }
+
     @Test fun aTurnCanRestoreTheGuideWithoutConfirmingTheShutterOrSwitchingPlans() {
         val track = tracker()
         val current = frame(1)
@@ -332,6 +359,22 @@ class MovingSubjectTest {
         assertNull(follow(original, 4, colour = 155))
         assertNull(follow(original, 4, faces = listOf(next, next.copy(id = 10))))
         assertNull(follow(original.copy(box = FaceBox(.6, .25, .7, .34)), 4))
+    }
+
+    @Test fun aFaceReturningAfterADroppedFrameMustAgreeWithPriorTravelAndBothOutfits() = with(OutfitScene()) {
+        fun at(x: Double) = original.copy(box = face.copy(left = face.left + x, right = face.right + x))
+        observe(1, 100, listOf(original), confirmed)
+        val moved = confirmed.copy(timeNs = frame(2).timeNs, dx = .008,
+            directSubjectCenter = Uv(box(origin).center.x + .008, .5))
+        observe(2, 100, listOf(at(.008)), moved)
+        val ahead = at(.048).copy(id = 12)
+        assertNull(observe(7, 100, listOf(at(-.032).copy(id = 13))))
+        assertNull(observe(7, 100, listOf(ahead, at(.007).copy(id = 13))))
+        assertNull(observe(7, 145, listOf(ahead)))
+        assertNull(observe(7, 100, listOf(ahead.copy(box = ahead.box.copy(right = ahead.box.right + .023)))))
+        val bridge = requireNotNull(observe(7, 100, listOf(ahead)))
+        assertEquals(.048, bridge.dx, .001)
+        assertTrue(bridge.displayOnly && !bridge.confirmed)
     }
 
     @Test fun aBriefProfileCannotSetTheWidthForTheNextFrontalFace() = with(OutfitScene()) {

@@ -52,7 +52,8 @@ import java.util.concurrent.atomic.AtomicReference
 internal data class FaceBox(val left: Double, val top: Double, val right: Double, val bottom: Double)
 internal data class TrackedFace(val id: Int?, val box: FaceBox, val headEulerAngleY: Float? = null, val headEulerAngleX: Float? = null)
 internal data class AsyncDetections(val capturedNs: Long, val pose: Pose, val lens: Lens,
-    val items: List<DetectedObject>, val generation: Long = 0, val pixels: SubjectPixels? = null) {
+    val items: List<DetectedObject>, val generation: Long = 0, val pixels: SubjectPixels? = null,
+    val faces: List<TrackedFace> = emptyList()) {
     fun appliesTo(frameNs: Long, framePose: Pose, frameLens: Lens, currentGeneration: Long = 0): Boolean =
         generation == currentGeneration && frameNs - capturedNs in 0L..SubjectTracker.RECHECK_WINDOW_NS && frameLens == lens && pose.degreesTo(framePose) <= 4.0
 }
@@ -419,7 +420,8 @@ internal class CompositionAnalyzer(
                                 lastDetectorReconfirmNs = captured
                                 mpExecutor.submit {
                                     val dets = mpObjectDetector.detect(pixels.rotated(axes)).map { it.copy(box = axes.inverse.box(it.box)) }
-                                    trackingSlot.publish(AsyncDetections(captured, pose, lens, dets, tracking.generation, pixels))
+                                    trackingSlot.publish(AsyncDetections(captured, pose, lens, dets,
+                                        tracking.generation, pixels, trackedFaces))
                                 }
                             }
                         }
@@ -522,7 +524,9 @@ internal class CompositionAnalyzer(
                         if (trackingDetections.isEmpty() && !(tracker.needsDetection && (relocate || token != null))) return estimate
                         val detectedNs = if (relocate || token != null) captured else pending?.capturedNs ?: captured
                         val detectedPixels = if (detectedNs == captured) pixels else pending?.pixels
-                        return tracker.reconfirmWithDetections(observation, trackingDetections, estimate, detectedNs, detectedPixels)
+                        val detectedFaces = if (detectedNs == captured) trackedFaces else pending?.faces.orEmpty()
+                        return tracker.reconfirmWithDetections(observation, trackingDetections, estimate,
+                            detectedNs, detectedPixels, detectedFaces)
                     }
                     val measured = faceShift ?: measure(activeTracker)
                     val shift = if (anchor?.id == RememberedComposition.BODY_OUTLINE_ID &&
