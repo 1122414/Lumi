@@ -104,33 +104,39 @@ def outline_continuity(events, clock, marks):
     start, stop = [round(ticks[i]["at"] * 1000) for i in (positive[0], positive[-1])]
     edges = []
     for line in events:
-        match = re.search(r"\bLumiGuidance\s*:\s*visible=(true|false) seq=(\d+)\b", line)
+        match = re.search(r"\bLumiGuidance\s*:\s*visible=(true|false) seq=(\d+)\b(?: reason=(\w{1,32})\b)?", line)
         if not match:
             continue
         at = round((float(line.split()[0]) - clock) * 1000)
         visible = match[1] == "true"
         if int(match[2]) != len(edges) + 1 or (edges and (edges[-1][0] > at or edges[-1][1] == visible)):
             return None
-        edges.append((at, visible))
+        edges.append((at, visible, match[3]))
     if not edges or edges[0][0] > start:
         return None
     gaps = []
+    reasons = []
+    first_visible = next((at for at, state, _ in edges if state), None)
     visible = False
+    reason = None
     previous = start
-    for at, state in edges:
+    for at, state, trigger in edges:
         if at <= start:
-            visible = state
+            visible, reason = state, trigger
             continue
         if at >= stop:
             break
         if not visible and at > previous:
             gaps.append([previous, at])
-        previous, visible = at, state
+            reasons.append(reason)
+        previous, visible, reason = at, state, trigger
     if not visible:
         gaps.append([previous, stop])
+        reasons.append(reason)
     durations = [b - a for a, b in gaps]
     return dict(windowMs=stop - start, visibleMs=stop - start - sum(durations),
-                longestGapMs=max(durations, default=0), gapsMs=gaps)
+                longestGapMs=max(durations, default=0), gapsMs=gaps,
+                firstVisibleMs=first_visible, gapStartReasons=reasons)
 
 
 def manual_previews(times, snapshot, press):

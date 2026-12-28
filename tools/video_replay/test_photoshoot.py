@@ -77,7 +77,8 @@ class PhotoshootTest(unittest.TestCase):
             (100, "false"), (106.7, "true"), (107.5, "false"), (107.58, "true"),
             (109.32, "false"), (110, "true")], 1)]
         expected = dict(windowMs=2900, visibleMs=2540, longestGapMs=180,
-                        gapsMs=[[6600, 6700], [7500, 7580], [9320, 9500]])
+                        gapsMs=[[6600, 6700], [7500, 7580], [9320, 9500]],
+                        firstVisibleMs=6700, gapStartReasons=[None, None, None])
         self.assertEqual(expected, outline_continuity(events, 100, marks))
         self.assertIsNone(outline_continuity(events[1:], 100, marks))
         self.assertIsNone(outline_continuity(events[:2] + events[3:], 100, marks))
@@ -87,6 +88,24 @@ class PhotoshootTest(unittest.TestCase):
         self.assertIsNone(outline_continuity(events, 100, [marks[-1]]))
         self.assertEqual(0, outline_continuity(events[:1], 100, marks)["visibleMs"])
         self.assertEqual(2900, outline_continuity(["105 D LumiGuidance: visible=true seq=1"], 100, marks)["visibleMs"])
+
+    def test_gap_reasons_distinguish_first_acquisition_from_losing_the_match(self):
+        marks = [dict(at=t, box=True) for t in (6.6, 9.5)]
+        events = [
+            "101 D LumiGuidance: visible=false seq=1 reason=idle",
+            "107 D LumiGuidance: visible=true seq=2 reason=visible",
+            "108 D LumiGuidance: visible=false seq=3 reason=staleMatch",
+            "108.45 D LumiGuidance: visible=true seq=4 reason=visible",
+            "109.1 D LumiGuidance: visible=false seq=5 reason=noPose",
+        ]
+        record = outline_continuity(events, 100, marks)
+        self.assertEqual(7000, record["firstVisibleMs"])
+        self.assertEqual(["idle", "staleMatch", "noPose"], record["gapStartReasons"])
+        self.assertEqual([[6600, 7000], [8000, 8450], [9100, 9500]], record["gapsMs"])
+        self.assertIsNone(outline_continuity(events[:1], 100, marks)["firstVisibleMs"])
+        late = outline_continuity(events, 100, [dict(at=t, box=True) for t in (8.2, 9)])
+        self.assertEqual(7000, late["firstVisibleMs"])
+        self.assertEqual(["staleMatch"], late["gapStartReasons"])
 
     def test_visible_dashes_follow_the_same_subject_in_each_viewport(self):
         for view in release_replay.VIEWPORTS.values():
