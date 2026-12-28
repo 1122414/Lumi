@@ -33,7 +33,7 @@ internal class VisionChat(
             Thread(task, "Lumi-model-deadline").apply { isDaemon = true }
         }.apply { removeOnCancelPolicy = true }
 
-        const val TIMEOUT_NOTICE = "云端响应超时（4.5 秒），已保持端侧构图或可重试。"
+        const val TIMEOUT_NOTICE = "云端响应超时，已保持端侧构图或可重试。"
 
         /**
          * Pre-warms DNS + TCP/TLS connection to the configured endpoint when the camera resumes,
@@ -172,8 +172,14 @@ internal class VisionChat(
         activeFilterPreset: FilterPreset? = null,
         sessionMemoryHint: String? = null,
         feasibleChoices: Set<CompositionChoice> = CompositionChoice.entries.toSet(),
+        review: PortraitReview? = null,
     ): ModelReply {
         remainingMs()
+        if (review != null) {
+            val body = postJson(review.request(config.model, jpeg))
+            return try { ChatProtocol.response(body, candidates, review = review) } catch (_: Exception) { null }
+                ?: throw ModelFailure(ConnectionResult.FORMAT, "未能确认人物朝向，继续使用当前构图。")
+        }
         val payload = ChatProtocol.request(
             config.model, jpeg, preset, candidates, zoomStops, currentZoom,
             preferencePrior, telemetrySummary, requestExposureAdvice, referenceRecipe, referenceJpeg,

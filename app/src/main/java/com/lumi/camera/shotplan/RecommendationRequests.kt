@@ -6,7 +6,7 @@ import com.lumi.camera.vision.RequestSegmentation
 import com.lumi.camera.vision.PressMotion
 
 internal data class RequestToken(val id: Long, val startedNs: Long, val deadlineNs: Long, val config: ModelConfig, val tapUv: Uv? = null, val selection: CandidateSelection? = null,
-    val referenceVersion: Long = 0, val configVersion: Long = 0) {
+    val referenceVersion: Long = 0, val configVersion: Long = 0, val portraitReview: PortraitReview? = null) {
     val segmentation = RequestSegmentation()
 
     fun waitMs(nowNs: Long, limitMs: Long): Long =
@@ -66,6 +66,14 @@ internal class RecommendationRequests(initialConfig: ModelConfig = ModelConfig()
         selection: CandidateSelection? = null,
     ) = RequestToken(++serial, nowNs, nowNs + timeoutNs, config, tapUv, selection, referenceVersion, configVersion).also { active = it }
     fun cancel() { active = null }
+
+    // The longer budget starts only after a usable local guide exists. A pending camera
+    // frame, a replacement request or a general cloud plan never inherits this window.
+    fun reviewPortrait(token: RequestToken, review: PortraitReview, nowNs: Long): RequestToken? {
+        if (active != token || token.portraitReview != null || nowNs !in token.startedNs until token.deadlineNs) return null
+        return token.copy(deadlineNs = token.startedNs + PortraitReview.TIMEOUT_NS, portraitReview = review)
+            .also { active = it }
+    }
 
     // Frame freshness was checked by the analyzer at claim. Its static advice remains
     // usable through the request deadline; capture readiness checks live evidence separately.

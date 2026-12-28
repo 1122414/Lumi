@@ -83,6 +83,7 @@ import com.lumi.camera.shotplan.ModelFailure
 import com.lumi.camera.shotplan.PhotoSceneKind
 import com.lumi.camera.shotplan.ShotScale
 import com.lumi.camera.shotplan.PortraitViewpoint
+import com.lumi.camera.shotplan.PortraitReview
 import com.lumi.camera.shotplan.FramingGeometry
 import com.lumi.camera.shotplan.closeupFallback
 import com.lumi.camera.shotplan.ModelReply
@@ -446,13 +447,15 @@ internal class CameraSession(
     private val requests = RecommendationRequests(initialConfig)
     private var call: VisionChat? = null
     private var requestGeometry: FrameGeometry? = null
+    private var pendingReview: Runnable? = null
     private val timeout = Runnable {
         if (requests.active != null) {
             val hadOfflineBaseline = run?.target?.isOfflineBaseline == true
             val missingFrame = requestGeometry == null
+            val reviewing = requests.active?.portraitReview != null
             if (call != null) onConnection(ConnectionResult.UNREACHABLE)
             cancelRecommendation()
-            showCompositionTimeout(hadOfflineBaseline, missingFrame)
+            if (!reviewing) showCompositionTimeout(hadOfflineBaseline, missingFrame)
         }
     }
     private val future = ProcessCameraProvider.getInstance(context)
@@ -1162,6 +1165,10 @@ internal class CameraSession(
             refreshFilterState()
         }
         render()
+        if (pendingReview != null && obs != null && trackerLostSinceNs == null &&
+            latestShift?.let { it.confirmed && it.timeNs == frame.capturedNs } == true) {
+            pendingReview?.run()
+        }
         if (modelNetworkEnabled && proactivityMode == ProactivityMode.PROACTIVE &&
             requests.config.validationError(BuildConfig.DEBUG) == null) {
             val trigger = proactiveTrigger.evaluate(
@@ -1240,6 +1247,7 @@ internal class CameraSession(
             active?.guidance?.resetHold()
             if (!subjectLostNotified) {
                 subjectLostNotified = true
+                if (requests.active?.portraitReview != null) cancelRecommendation()
                 invalidateFilterScene()
                 LumiTelemetry.recordTrackingLost()
                 onRecommendationStatus("未检测到主体，移回画面或长按重选")
@@ -1515,6 +1523,7 @@ internal class CameraSession(
     }
 
     fun selectPreset(preset: CompositionPreset) {
+        if (requests.active?.portraitReview != null) cancelRecommendation()
         installRefinement = null
         observer?.refinement = null
         val active = run
@@ -2229,12 +2238,6 @@ internal class CameraSession(
             render()
             return
         }
-        val task = VisionChat(token.config, token.deadlineNs)
-        call = task
-        requestGeometry = source.geometry
-        pendingCandidates = sample.candidates
-        pendingCandidateGeometry = source.geometry
-        render()
         val capturedZoomStops = if (lensFacing == CameraSelector.LENS_FACING_FRONT) emptyList() else zoom.keyRatios
         val capturedFront = lensFacing == CameraSelector.LENS_FACING_FRONT
         val capturedPreset = presetSelection.preset
@@ -2251,8 +2254,28 @@ internal class CameraSession(
         val capturedFilterPreset = filterController.manualPresetForPrompt
         val capturedRefRecipe = referenceController.currentRecipe
         val capturedRefJpeg = referenceController.compareJpeg
+        val review = if (hasBaseline && capturedPreset == CompositionPreset.AUTO &&
+            !requestExposureAdvice && !requestFilterAdvice && capturedRefRecipe == null && capturedRefJpeg == null) {
+            PortraitReview.forLock(token.config.model, candidates, activeCandidateId)
+        } else null
+        val request = if (review != null) {
+            val time = SystemClock.elapsedRealtimeNanos()
+            requests.reviewPortrait(token, review, time)?.also {
+                handler.removeCallbacks(timeout)
+                handler.postDelayed(timeout, (it.deadlineNs - time) / 1_000_000L)
+            } ?: run { sample.close(); return }
+        } else token
+        val task = VisionChat(request.config, request.deadlineNs)
+        call = task
+        requestGeometry = source.geometry
+        if (!hasBaseline) {
+            pendingCandidates = candidates
+            pendingCandidateGeometry = source.geometry
+        } else pendingTapPreview = null
+        render()
         onRecommendationStatus(
             when {
+                review != null -> null
                 hasBaseline && capturedRefJpeg != null -> "端侧已就绪 · 云端对照参考图精修中…"
                 hasBaseline -> "端侧已就绪 · 云端精修中…"
                 capturedRefJpeg != null && userTapped -> "正在对照参考图分析所选人物与超越方案…"
@@ -2287,7 +2310,7 @@ internal class CameraSession(
                             preferencePrior, telemetrySummary, requestExposureAdvice,
                             capturedRefRecipe, capturedRefJpeg,
                             requestFilterAdvice, capturedFilterPreset,
-                            sessionMemoryHint, FramingGeometry.feasibleChoices(source, candidates),
+                            sessionMemoryHint, FramingGeometry.feasibleChoices(source, candidates), review,
                         ).toPreview(source.axes, candidates)
                     )
                 } catch (t: Throwable) {
@@ -2296,7 +2319,7 @@ internal class CameraSession(
                 }
                 val times = RequestTimes(token.config, token.startedNs, sentNs ?: now, SystemClock.elapsedRealtimeNanos(), firstAdviceMs, source.axes)
                 main.execute select@{
-                    if (requests.active != token) return@select
+                    if (requests.active != request) return@select
                     call = null
                     if (sentNs != null) {
                         onConnection(result.fold(ConnectionResult::fromReply) {
@@ -2306,8 +2329,19 @@ internal class CameraSession(
                     val analyzer = observer
                     val reply = result.getOrNull()
                     val subject = reply?.subject?.takeIf { reply.decision is PlanResult.Accepted }
-                    if (analyzer == null || subject == null) {
-                        finishRecommendation(token, source, result, times, null, sentJpeg, capturedFront, capturedZoom, candidates.size, userTapped)
+                    if (review != null && subject != null) {
+                        // The network callback can land between camera observations. Verify once
+                        // on the next confirmed frame or discard after one freshness window.
+                        val verify = Runnable {
+                            pendingReview?.let(handler::removeCallbacks)
+                            pendingReview = null
+                            finishRecommendation(request, source, result, times, null, sentJpeg, capturedFront,
+                                capturedZoom, candidates.size, userTapped)
+                        }
+                        pendingReview = verify
+                        handler.postDelayed(verify, RotationGuidance.FRESH_NS / 1_000_000L)
+                    } else if (analyzer == null || subject == null) {
+                        finishRecommendation(request, source, result, times, null, sentJpeg, capturedFront, capturedZoom, candidates.size, userTapped)
                     } else {
                         val queued = runCatching {
                             worker.execute {
@@ -2319,12 +2353,12 @@ internal class CameraSession(
                                     OutlineAttempt(null, "SEGMENTER_ERROR")
                                 }
                                 main.execute {
-                                    finishRecommendation(token, source, result, times, attempt, sentJpeg, capturedFront, capturedZoom, candidates.size, userTapped)
+                                    finishRecommendation(request, source, result, times, attempt, sentJpeg, capturedFront, capturedZoom, candidates.size, userTapped)
                                 }
                             }
                         }.isSuccess
                         if (!queued) {
-                            finishRecommendation(token, source, result, times, OutlineAttempt(null, "SEGMENTER_EXECUTOR_CLOSED"), sentJpeg, capturedFront, capturedZoom, candidates.size, userTapped)
+                            finishRecommendation(request, source, result, times, OutlineAttempt(null, "SEGMENTER_EXECUTOR_CLOSED"), sentJpeg, capturedFront, capturedZoom, candidates.size, userTapped)
                         }
                     }
                 }
@@ -2333,6 +2367,39 @@ internal class CameraSession(
         if (!dispatched) {
             sample.close()
         }
+    }
+
+    private fun applyPortraitReview(review: PortraitReview, source: SceneFrame, reply: ModelReply, nowNs: Long): String {
+        val active = run ?: return "STALE_PORTRAIT"
+        if (active.shutter.framingCommitted) return "SHOT_COMMITTED"
+        val live = latest ?: return "STALE_PORTRAIT"
+        val observation = live.observation ?: return "STALE_PORTRAIT"
+        if (activeCandidateId != review.candidateId || lastCandidateFrame !== source ||
+            live.subjectGeneration != observer?.subject?.generation) return "LOCK_CHANGED"
+        if (presetSelection.preset != CompositionPreset.AUTO || !active.target.isOfflineBaseline ||
+            live.geometry != source.geometry || captureAxes() != source.axes || zoom.changing) return "VIEW_CHANGED"
+        if (subjectLostNotified || trackerLostSinceNs != null ||
+            nowNs - live.capturedNs !in 0..RotationGuidance.FRESH_NS) return "STALE_PORTRAIT"
+        val plan = (reply.decision as? PlanResult.Accepted)?.value ?: return "LOW_CONFIDENCE"
+        val face = lastFaceSample?.takeIf { it.subjectGeneration == live.subjectGeneration &&
+            nowNs - it.capturedNs in 0..RotationGuidance.FRESH_NS }?.let { frame ->
+            frame.observation?.let { active.target.meteringMembers(it, frame.trackedFaces).singleOrNull() }
+        }
+        val choice = plan.choice ?: return "LOW_CONFIDENCE"
+        review.rejection(choice, active.target.choice, latestShift, nowNs, face?.headEulerAngleY,
+            live.geometry.mirrored, lastReadyState)?.let { return it }
+        if (choice != active.target.choice) {
+            val framing = if (choice == CompositionChoice.CENTER) PresetSelection(CompositionPreset.SYMMETRY)
+                else PresetSelection(CompositionPreset.RULE_OF_THIRDS, choice)
+            // Keep the exact live tracker, outline, manual preset and shutter. Only move the aim.
+            val updated = active.target.withPreset(framing, observation.pose, observation.lens, latestShift)
+            if (updated.choice != choice) return "SUBJECT_CROPPED"
+            active.target = updated
+            active.reason = plan.caption
+            active.guidance.resetHold()
+            return "ACCEPTED"
+        }
+        return "AGREED"
     }
 
     private fun finishRecommendation(token: RequestToken, source: SceneFrame,
@@ -2347,6 +2414,26 @@ internal class CameraSession(
         pendingCandidates = emptyList()
         pendingCandidateGeometry = null
         pendingTapPreview = null
+        token.portraitReview?.let { review ->
+            val now = SystemClock.elapsedRealtimeNanos()
+            val reply = result.getOrNull()
+            val outcome = when {
+                completion == RecommendationRequests.Completion.EXPIRED -> "EXPIRED"
+                reply == null -> "REQUEST_FAILED"
+                now - times.replied !in 0..RotationGuidance.FRESH_NS -> "STALE_PORTRAIT"
+                else -> applyPortraitReview(review, source, reply, now)
+            }
+            val duration = (times.replied - times.sent).coerceAtLeast(0L) / 1_000_000L
+            LumiTelemetry.recordCloudOutcome(outcome == "ACCEPTED" || outcome == "AGREED", duration)
+            recordDecision(outcome, times, now)
+            if (BuildConfig.DEBUG) {
+                DebugSampleStore.saveAutoSample(context, sentJpeg, lastCandidates.map(source.axes::candidate),
+                    lastCandidates.firstOrNull { it.id == review.candidateId }?.toSelectedSubject()?.map(source.axes),
+                    reply?.rawContent, duration, times.firstAdviceMs)
+            }
+            render()
+            return
+        }
         val hadOfflineBaseline = run?.target?.isOfflineBaseline == true
         if (completion == RecommendationRequests.Completion.EXPIRED) {
             LumiTelemetry.recordCloudOutcome(succeeded = false)
@@ -2579,6 +2666,8 @@ internal class CameraSession(
     }
 
     private fun cancelRecommendation() {
+        pendingReview?.let(handler::removeCallbacks)
+        pendingReview = null
         installRefinement = null
         observer?.refinement = null
         pendingFilterRequest = null

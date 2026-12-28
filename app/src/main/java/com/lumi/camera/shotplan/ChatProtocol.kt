@@ -174,6 +174,7 @@ internal object ChatProtocol {
         candidates: List<SubjectCandidate> = emptyList(),
         zoomStops: List<Float> = emptyList(),
         currentZoom: Float = 1f,
+        review: PortraitReview? = null,
     ): ModelReply? {
         val choice = JSONObject(body).getJSONArray("choices").getJSONObject(0)
         val finish = choice.optString("finish_reason", "stop").trim().lowercase(Locale.ROOT)
@@ -182,6 +183,7 @@ internal object ChatProtocol {
         val refusal = if (message.isNull("refusal")) "" else message.optString("refusal", "")
         if (refusal.isNotBlank()) return null
         val raw = extractMessageText(message) ?: return null
+        if (review != null) return if (finish == "stop") review.reply(raw, candidates) else null
         val content = extractJsonPayload(raw)
         if (content.length > 8192) return null
         if (finish != "length" && Recommendation.hasJsonTokens(content)) {
