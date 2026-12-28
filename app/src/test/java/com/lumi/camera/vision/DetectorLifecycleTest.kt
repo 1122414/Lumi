@@ -6,6 +6,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.*
 import org.junit.Test
@@ -69,6 +70,44 @@ class DetectorLifecycleTest {
         assertEquals(0, recycled)
         bitmap.release() // ML completion listener
         assertEquals(1, recycled)
+    }
+
+    @Test fun discardObsoleteRequestsWithoutInterruptingAFileReadInsideTheDetector() {
+        for (replace in listOf(false, true)) {
+            val slot = SubjectTrackingSlot()
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val finished = CountDownLatch(1)
+            val interrupted = AtomicBoolean()
+            val worker = Executors.newSingleThreadExecutor()
+            try {
+                val task = worker.submit {
+                    started.countDown()
+                    try {
+                        release.await()
+                        interrupted.set(Thread.currentThread().isInterrupted)
+                    } catch (_: InterruptedException) {
+                        interrupted.set(true)
+                    } finally {
+                        finished.countDown()
+                    }
+                }
+                assertTrue(started.await(2, TimeUnit.SECONDS))
+                if (replace) {
+                    slot.schedule(slot.current.generation) { task }
+                    slot.replace()
+                } else {
+                    assertNull(task.awaitDetection(1L))
+                }
+                assertTrue(task.isCancelled)
+                release.countDown()
+                assertTrue(finished.await(2, TimeUnit.SECONDS))
+                assertFalse("replace=$replace", interrupted.get())
+            } finally {
+                release.countDown()
+                worker.shutdownNow()
+            }
+        }
     }
 
     @Test fun replacingSubjectCancelsWorkAndRejectsALatePublish() {

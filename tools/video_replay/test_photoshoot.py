@@ -1,5 +1,6 @@
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
 from threading import Event
 import unittest
@@ -26,6 +27,14 @@ class PhotoshootTest(unittest.TestCase):
         self.path = self.folder / "model.mp4"
         self.path.write_bytes(b"clip")
         self.entry = dict(seconds=8, videoSha256=sha256(self.path), point=[.3, .4], again=[9, .5, .6])
+
+    def test_a_native_exit_or_process_restart_invalidates_the_replay(self):
+        adb = mock.Mock(side_effect=[b"431\n", b"431", b"812", b"", subprocess.CalledProcessError(1, "pidof")])
+        started = replay.camera_pid(adb)
+        self.assertEqual("431", replay.camera_pid(adb, started))
+        for reason in ("restart", "empty result", "process gone"):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, "进程"):
+                replay.camera_pid(adb, started)
 
     def test_controls_share_the_exact_input_but_keep_separate_actions(self):
         for mode in ("smart", "manual", "select", "manualselect", "retarget", "refocus"):

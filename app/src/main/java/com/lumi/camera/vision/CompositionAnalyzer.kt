@@ -104,7 +104,9 @@ private fun <T> Task<T>.awaitResult(timeoutMs: Long): T? =
 internal fun <T> Future<T>.awaitDetection(timeoutMs: Long): T? = try {
     get(timeoutMs, TimeUnit.MILLISECONDS)
 } catch (_: TimeoutException) {
-    cancel(true)
+    // The result has expired. Interrupting a live model mapping closes its
+    // file channel and can leave the detector unavailable for this binding.
+    cancel(false)
     null
 } catch (_: java.util.concurrent.ExecutionException) {
     null
@@ -134,7 +136,7 @@ internal class SubjectTrackingSlot {
         target: RememberedComposition? = null) {
         current = TrackingSubject(current.generation + 1, tracker, step, target)
         pending = null
-        future?.cancel(true)
+        future?.cancel(false)
         future = null
     }
     @Synchronized fun schedule(generation: Long, submit: () -> Future<*>) {
@@ -230,14 +232,12 @@ internal class CompositionAnalyzer(
     private var reportedFailure = false
     val pendingFrame = PendingRecommendationFrame()
 
-    init {
-        // Avoid cold model initialization between selecting someone and tracking
-        // their next frame. No preview image or detection result is used here.
-        mpExecutor.execute {
-            runCatching { warmMlKit() }
-            mpObjectDetector.prepare()
-            mpPoseDetector.prepare()
-        }
+    // Avoid cold model initialization between selecting someone and tracking
+    // their next frame. No preview image or detection result is used here.
+    private val warmUp = mpExecutor.submit {
+        runCatching { warmMlKit() }
+        if (!mpExecutor.isShutdown) mpObjectDetector.prepare()
+        if (!mpExecutor.isShutdown) mpPoseDetector.prepare()
     }
 
     private fun warmMlKit() {
@@ -637,7 +637,8 @@ internal class CompositionAnalyzer(
         poseRequests.close()
         pendingFrame.await(null)
         trackingSlot.replace()
-        runCatching { mpExecutor.shutdownNow() }
+        warmUp.cancel(false)
+        mpExecutor.shutdown()
         runCatching { detector?.close() }
         if (portraitVerifier.isInitialized()) runCatching { portraitVerifier.value?.close() }
         runCatching { objectDetector?.close() }

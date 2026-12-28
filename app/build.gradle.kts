@@ -54,6 +54,11 @@ android {
     compileSdk = 36
     buildToolsVersion = "36.0.0"
 
+    // MediaPipe reads immutable slices of the APK using AssetManager.openFd().
+    androidResources {
+        noCompress += listOf("tflite", "task")
+    }
+
     defaultConfig {
         applicationId = "com.lumi.camera"
         minSdk = 26

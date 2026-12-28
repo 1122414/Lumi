@@ -156,10 +156,21 @@ def collect_sample(adb, folder, names, stem):
     return sample
 
 
+def camera_pid(adb, expected=None):
+    """A native crash can leave the launcher visible without a Java exception."""
+    try:
+        current = adb("shell", "pidof", PACKAGE).decode().strip()
+    except subprocess.CalledProcessError as error:
+        raise ValueError("未找到 Lumi 进程，请检查模拟器的崩溃记录") from error
+    if not current.isdecimal() or (expected is not None and current != expected):
+        raise ValueError("Lumi 进程中断或重启，请检查模拟器的崩溃记录")
+    return current
+
+
 def start_camera(adb) -> float:
     # Activity startup and the opening of the video camera can differ by seconds on a cold AVD.
     adb("shell", "am", "start", "-W", "-n", PACKAGE + "/.ui.MainActivity")
-    pid = adb("shell", "pidof", PACKAGE).decode().strip()
+    pid = camera_pid(adb)
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
         if b"ratio=" in adb("logcat", "-d", "--pid=" + pid, "-s", "LumiZoom:D"):
@@ -204,6 +215,7 @@ def run_scene(adb, name, video, folder, *, viewfinder_only=False):
     initial = gallery_photos(adb)
     previous = None if viewfinder_only else samples()
     start = start_camera(adb)
+    pid = camera_pid(adb)
     clock_start = time.monotonic()
     wall_time = int(adb("shell", "date", "+%s%3N").strip()) / 1000
     clock_end = time.monotonic()
@@ -268,7 +280,6 @@ def run_scene(adb, name, video, folder, *, viewfinder_only=False):
                             if node.get("text"))
     else:
         screenshot(14)
-    pid = adb("shell", "pidof", PACKAGE).decode().strip()
     current = sample = None
     if previous is not None:
         current = samples()
@@ -302,6 +313,7 @@ def run_scene(adb, name, video, folder, *, viewfinder_only=False):
     logs = adb("logcat", "-d", "--pid=" + pid, "-s", "LumiAuto:D", "LumiCamera:W").decode()
     checks = [v == "true" for v in re.findall(r"portrait accepted=(true|false)", logs)]
     staged = adb("shell", *RUN_AS, "ls", "-1", "cache").decode().splitlines()
+    camera_pid(adb, pid)
     adb("shell", "am", "force-stop", PACKAGE)
     result = dict(videoSha256=sha256(video), viewfinderOnly=viewfinder_only,
                   photoChecks=photo_checks, portraitChecks=checks,

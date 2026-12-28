@@ -284,7 +284,7 @@ def play(adb, port, movie, folder, case, entry, *, release=False, viewport=relea
             start, similarity = release_replay.start_camera(adb, movie, folder, viewport)
         else:
             start = replay.start_camera(adb)
-        pid = adb("shell", "pidof", replay.PACKAGE).decode().strip()
+        pid = replay.camera_pid(adb)
         clock = int(adb("shell", "date", "+%s%3N").strip()) / 1000 - stamp()
         if not manual:
             action(2, "menu", 565, 94)
@@ -330,6 +330,7 @@ def play(adb, port, movie, folder, case, entry, *, release=False, viewport=relea
         raise ValueError("回放期间已有相册照片丢失")
     photos = published_photos(adb, latest - gallery, clock, folder, viewport)
     staged = [] if release else adb("shell", *replay.RUN_AS, "ls", "-1", "cache").decode().splitlines()
+    replay.camera_pid(adb, pid)
     adb("shell", "am", "force-stop", replay.PACKAGE)
     # Guidance transitions are throttled in the app. Missing log entries do not prove absence.
     hits = [dict(at=round(float(l.split()[0]) - clock, 3), ready="ready=true" in l, outline="outline=true" in l)

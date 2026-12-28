@@ -9,7 +9,21 @@ import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
 import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
+import java.io.FileInputStream
+import java.nio.channels.FileChannel
 import java.util.Locale
+
+// Two camera bindings can initialize the same model concurrently. A relative
+// model path lets MediaPipe truncate the cache file still mapped by the first
+// graph (google-ai-edge/mediapipe#6369). Each graph gets its own read-only view.
+internal fun bundledModel(context: Context, name: String, delegate: Delegate = Delegate.CPU): BaseOptions {
+    val model = context.assets.openFd(name).use { asset ->
+        FileInputStream(asset.fileDescriptor).use { stream ->
+            stream.channel.map(FileChannel.MapMode.READ_ONLY, asset.startOffset, asset.declaredLength)
+        }
+    }
+    return BaseOptions.builder().setModelAssetBuffer(model).setDelegate(delegate).build()
+}
 
 internal data class DetectedObject(
     val box: FaceBox,
@@ -138,10 +152,7 @@ internal class OnDeviceObjectDetector(private val context: Context) : AutoClosea
     private fun task(): ObjectDetector? {
         if (unavailable) return null
         return runCatching {
-            val baseOptions = BaseOptions.builder()
-                .setModelAssetPath("efficientdet_lite0.tflite")
-                .setDelegate(Delegate.CPU)
-                .build()
+            val baseOptions = bundledModel(context, "efficientdet_lite0.tflite")
             val options = ObjectDetector.ObjectDetectorOptions.builder()
                 .setBaseOptions(baseOptions)
                 .setRunningMode(RunningMode.IMAGE)
@@ -211,10 +222,7 @@ internal class OnDevicePoseDetector(private val context: Context) : AutoCloseabl
     private fun task(): PoseLandmarker? {
         if (unavailable) return null
         return runCatching {
-            val baseOptions = BaseOptions.builder()
-                .setModelAssetPath("pose_landmarker_lite.task")
-                .setDelegate(Delegate.CPU)
-                .build()
+            val baseOptions = bundledModel(context, "pose_landmarker_lite.task")
             val options = PoseLandmarker.PoseLandmarkerOptions.builder()
                 .setBaseOptions(baseOptions)
                 .setRunningMode(RunningMode.IMAGE)

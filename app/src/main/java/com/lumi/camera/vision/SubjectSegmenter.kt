@@ -7,7 +7,6 @@ import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.framework.image.ByteBufferExtractor
 import com.google.mediapipe.framework.image.MPImage
 import com.google.mediapipe.tasks.components.containers.NormalizedKeypoint
-import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.imagesegmenter.ImageSegmenterResult
 import com.google.mediapipe.tasks.vision.interactivesegmenter.InteractiveSegmenter
@@ -28,7 +27,7 @@ internal class SubjectSegmenter(private val context: Context) : AutoCloseable {
 
     private fun task() = engine ?: InteractiveSegmenter.createFromOptions(context,
                 InteractiveSegmenter.InteractiveSegmenterOptions.builder().setBaseOptions(
-                    BaseOptions.builder().setModelAssetPath("magic_touch.tflite").setDelegate(delegate).build())
+                    bundledModel(context, "magic_touch.tflite", delegate))
                     .setOutputCategoryMask(true).setOutputConfidenceMasks(false).build()).also { engine = it }
     fun prepare() {
         if (unavailable) return
