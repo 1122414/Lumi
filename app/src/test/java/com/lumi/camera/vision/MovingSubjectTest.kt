@@ -147,6 +147,32 @@ class MovingSubjectTest {
         assertTrue(result.matched)
     }
 
+    @Test fun aWeakDetectionOnTheDancerCanVetoButNeverConfirmAJumpToTheNextDancer() {
+        val pixels = SubjectPixels(width, height, IntArray(width * height) { 0x786396 })
+        val box = FaceBox(.145, .21, .905, .77)
+        val selected = SelectedSubject.fromBox("人物", true, box, box.center)
+        val lead = DetectedObject(FaceBox(.12, .25, .76, .74), "person", "人物", true, .42f)
+        val right = lead.copy(box = FaceBox(.55, .28, .93, .73), score = .61f)
+        val left = lead.copy(box = FaceBox(.00, .28, .30, .73), score = .65f)
+        val outline = SubjectOutline.instantBox(source, selected, pixels)!!
+        fun check(vararg bodies: DetectedObject): TrackedShift {
+            val tracker = SubjectTracker.forGuidance(outline, pixels, true, "人物")
+            val estimate = tracker.track(frame(1), pixels)
+            return tracker.reconfirmWithDetections(frame(1), bodies.toList(), estimate, detectedPixels = pixels)
+        }
+        assertFalse(check(lead).matched)
+        for (result in listOf(check(left, right, lead), check(lead, right, left))) {
+            assertFalse(result.matched)
+            assertEquals(.0, result.dx, .001)
+            assertFalse(result.confirmed)
+        }
+        val alone = check(left, right)
+        assertTrue(alone.matched && alone.displayOnly)
+        assertEquals(right.box.center.x, outline.bounds.center.x + alone.dx, .001)
+        val selectedLead = check(right, lead.copy(score = .88f))
+        assertEquals(lead.box.center.x, outline.bounds.center.x + selectedLead.dx, .001)
+    }
+
     @Test fun aTurnCanRestoreTheGuideWithoutConfirmingTheShutterOrSwitchingPlans() {
         val track = tracker()
         val current = frame(1)
@@ -289,6 +315,32 @@ class MovingSubjectTest {
             tracker.followFace(frame(i), lighting(u), anchor, faces, proof)
         val confirmed = TrackedShift(.0, .0, source.lens, frame(1).timeNs, matched = true,
             faceConfirmed = true, directSubjectCenter = box(origin).center)
+    }
+
+    @Test fun aBriefProfileCannotSetTheWidthForTheNextFrontalFace() = with(OutfitScene()) {
+        val frontal = original.copy(headEulerAngleY = 5f)
+        val side = original.copy(box = face.copy(left = face.left + .014, right = face.right - .014),
+            headEulerAngleY = 31f)
+        val turned = next.copy(box = face.copy(left = face.left + .024, right = face.right + .024),
+            headEulerAngleY = -4f)
+        assertSame(confirmed, observe(1, 100, listOf(frontal), confirmed))
+        val sideProof = confirmed.copy(timeNs = frame(5).timeNs, scale = .78)
+        assertSame(sideProof, observe(5, 100, listOf(side), sideProof))
+        assertNull(observe(6, 100, listOf(turned, turned.copy(id = 10))))
+        assertNull(observe(7, 150, listOf(turned)))
+        assertNull(observe(8, 100, listOf(turned.copy(headEulerAngleY = 42f))))
+        val provisional = requireNotNull(observe(9, 100, listOf(turned)))
+        assertEquals(.024, provisional.dx, .001)
+        assertTrue(provisional.matched && provisional.displayOnly)
+        assertFalse(provisional.confirmed || provisional.faceConfirmed)
+    }
+
+    @Test fun aLongProfileCannotReuseAnExpiredFaceWidth() = with(OutfitScene()) {
+        observe(1, 100, listOf(original.copy(headEulerAngleY = 0f)), confirmed)
+        val side = original.copy(box = face.copy(left = face.left + .014, right = face.right - .014),
+            headEulerAngleY = 31f)
+        observe(17, 100, listOf(side), confirmed.copy(timeNs = frame(17).timeNs))
+        assertNull(observe(18, 100, listOf(next.copy(headEulerAngleY = 2f))))
     }
 
     @Test fun recentOutfitCanBridgeOneShortOcclusionWithoutTrainingOnProvisionalFrames() = with(OutfitScene()) {
