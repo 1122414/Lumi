@@ -236,21 +236,25 @@ internal fun subjectExpectedInView(tracked: Uv?, portraitAnchor: Uv?): Boolean =
 // A missing analysis result can briefly keep the projection steady. A new
 // observation without the locked face invalidates it immediately.
 internal fun TrackedShift.bridgeMissingObservation(observation: Observation?, nowNs: Long) =
-    observation == null && matched && faceConfirmed && nowNs - timeNs in 0..RotationGuidance.FRESH_NS
+    observation == null && confirmed && faceConfirmed && nowNs - timeNs in 0..RotationGuidance.FRESH_NS
 
-// A missing observation can interrupt drawing between two successful face samples.
-// Reuse only the sample that confirmed the current lock, never a new observation's empty result.
-internal fun SceneFrame.poseFrameForDisplay(
+// Only the exact face sample that confirmed the current lock may bridge a missing
+// observation. A new measurement, including an empty face list, ends that bridge.
+internal fun SceneFrame.confirmedFaceBeforeGap(
     previous: SceneFrame?, shift: TrackedShift?, generation: Long?, nowNs: Long,
 ): SceneFrame? {
-    if (observation != null) return this
     if (sampledFaces || shift == null || !shift.bridgeMissingObservation(observation, nowNs)) return null
     return previous?.takeIf {
-        it.sampledFaces && it.observation?.timeNs == shift.timeNs && it.capturedNs <= capturedNs &&
+        it.sampledFaces && it.observation?.timeNs == shift.timeNs && it.capturedNs == shift.timeNs &&
+            it.capturedNs <= capturedNs &&
             it.subjectGeneration == generation && subjectGeneration == generation &&
             it.geometry == geometry && it.axes == axes
     }
 }
+
+internal fun SceneFrame.poseFrameForDisplay(
+    previous: SceneFrame?, shift: TrackedShift?, generation: Long?, nowNs: Long,
+): SceneFrame? = if (observation != null) this else confirmedFaceBeforeGap(previous, shift, generation, nowNs)
 
 // Once lost, a face near the old position is insufficient. Anonymous faces require reselection.
 internal fun canResumeFaceLock(anchorId: Int?, visibleIds: List<Int?>, groupIds: Set<Int> = emptySet()): Boolean =
@@ -686,6 +690,7 @@ internal class CameraSession(
         }
     }
     private val expire = Runnable {
+        if (latest?.observation == null && run != null) clearSubjectMetering()
         latest = null
         invalidateFilterScene()
         render()
@@ -1170,7 +1175,13 @@ internal class CameraSession(
         if (active == null && focusTap?.id != null && focusTap.started == frame.meteringTapNs) {
             meterRegions = faceRegions(frame.trackedFaces.filter { it.id == focusTap.id })
         }
-        if (meterRegions.isEmpty()) clearSubjectMetering() else meterLiveRegions(frame, meterRegions)
+        if (meterRegions.isNotEmpty()) {
+            meterLiveRegions(frame, meterRegions)
+        } else if (frame.confirmedFaceBeforeGap(lastFaceSample, latestShift, observer?.subject?.generation, now) == null) {
+            // Cancelling and resubmitting AF/AE on every metadata gap can itself
+            // interrupt delivery of the next capture results.
+            clearSubjectMetering()
+        }
         if (active?.target?.stepDirection != null && frame.follower === activeOutline && frame.stepProgress != null) {
             latestStepProgress = frame.stepProgress
         }
@@ -1415,8 +1426,11 @@ internal class CameraSession(
         val anchor = active?.target?.backgroundSource?.subject
         val requiresFace = active?.target?.outline?.person != false && anchor != null && anchor.id != RememberedComposition.BODY_OUTLINE_ID
         val faceIdentityConfirmed = !requiresFace || latestShift?.let { it.faceConfirmed && it.timeNs == current?.timeNs } == true
-        val livePortrait = fresh?.takeIf {
-            activePersonOutline != null && faceIdentityConfirmed && latestShift?.displayOnly != true && !subjectLost && !viewpointDrifted &&
+        // A bridged pose frame retains its original timestamp for display only.
+        // Readiness below still requires a new observation and its own identity check.
+        val livePortrait = poseFrame?.takeIf {
+            activePersonOutline != null && (current == null || faceIdentityConfirmed) &&
+                latestShift?.displayOnly != true && !subjectLost && !viewpointDrifted &&
                 !zoom.changing && it.capturedNs >= zoomSinceNs && trackerLostSinceNs == null &&
                 it.subjectGeneration == observer?.subject?.generation && it.axes == active.target.framing.axes &&
                 (anchor?.id != RememberedComposition.GROUP_FACE_ID || active.target.groupFaceIds.size >= 2)
@@ -1424,17 +1438,17 @@ internal class CameraSession(
         val stabilizedLight = if (activePersonOutline != null)
             lightStabilizer.forPortrait(livePortrait, now, observer?.subject?.generation, poseMemberIds())
         else lightStabilizer.update(fresh?.lumaStats?.lightGuidance, now).takeIf { fresh != null }
-        val viewpoint = if (livePortrait != null && current != null && active != null &&
+        val viewpoint = if (livePortrait != null && poseObservation != null && active != null &&
             presetSelection.preset == CompositionPreset.AUTO && active.target.referenceGuidance == null &&
             !active.target.poseOnly && active.target.stepDirection == null && activeSuggestedZoom == null &&
             active.target.choice !in setOf(CompositionChoice.LOW_ANGLE_TALL, CompositionChoice.SCENIC_PORTRAIT)) {
             val scale = active.target.framing.anchors?.scale
             val body = if (scale == ShotScale.FULL_BODY) latestShift?.takeIf {
-                it.matched && it.timeNs == current.timeNs
-            }?.let { active.target.liveSubjectBounds(current.pose, current.lens, it) } else null
+                it.matched && it.timeNs == poseObservation.timeNs
+            }?.let { active.target.liveSubjectBounds(poseObservation.pose, poseObservation.lens, it) } else null
             val faces = if (poseMemberIds() == livePortrait.meteredMemberIds && livePortrait.sampledFaces)
                 livePortrait.meteredFaces else emptyList()
-            PortraitViewpoint.recommend(current, livePortrait.axes, scale, faces, body)
+            PortraitViewpoint.recommend(poseObservation, livePortrait.axes, scale, faces, body)
         } else null
         val headLine = fresh?.takeIf { it.subjectGeneration == observer?.subject?.generation }?.lumaStats?.headLine
         val readiness = captureReadiness(guide, now, evidenceNs, rawStep, activeSuggestedZoom,

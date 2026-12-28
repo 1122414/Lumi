@@ -60,7 +60,7 @@ class PhotoshootReplayTest {
         assertEquals(1, saved)
     }
 
-    @Test fun poseLinesMayBridgeOnlyAnUnobservedFrameOfTheSameConfirmedLock() {
+    @Test fun meteringAndPoseMayBridgeOnlyAnUnobservedFrameOfTheSameConfirmedLock() {
         val face = FaceBox(.3, .2, .6, .5)
         val obs = Observation(100L, Pose(1.0, .0, .0, .0), Lens(1.0, 1.0, .5, .5), null)
         val geometry = FrameGeometry(Extent(240, 320), Crop(0, 0, 240, 320), 0)
@@ -69,6 +69,12 @@ class PhotoshootReplayTest {
         val gap = SceneFrame(2, 200, geometry, null, null, null, subjectGeneration = 4)
         val confirmed = TrackedShift(.0, .0, obs.lens, 100, matched = true, faceConfirmed = true)
         val expiry = 100 + RotationGuidance.FRESH_NS
+        assertSame(seen, gap.confirmedFaceBeforeGap(seen, confirmed, 4, expiry))
+        assertNull(gap.confirmedFaceBeforeGap(seen, confirmed.copy(displayOnly = true), 4, 200))
+        assertNull(gap.confirmedFaceBeforeGap(seen.copy(capturedNs = 101), confirmed, 4, 200))
+        assertNull(gap.confirmedFaceBeforeGap(seen.copy(sampledFaces = false), confirmed, 4, 200))
+        assertNull(gap.copy(capturedNs = 99).confirmedFaceBeforeGap(seen, confirmed, 4, 200))
+        assertNull(gap.copy(capturedNs = expiry).confirmedFaceBeforeGap(seen, confirmed, 4, expiry + 1))
         assertSame(seen, gap.poseFrameForDisplay(seen, confirmed, 4, expiry))
         assertNull(gap.poseFrameForDisplay(seen, confirmed, 4, expiry + 1))
         assertNull(gap.poseFrameForDisplay(seen, confirmed.copy(faceConfirmed = false), 4, 200))
@@ -80,6 +86,8 @@ class PhotoshootReplayTest {
         assertNull(gap.copy(geometry = geometry.copy(mirrored = true)).poseFrameForDisplay(seen, confirmed, 4, 200))
         val empty = gap.copy(observation = obs.copy(timeNs = 200), sampledFaces = true)
         assertSame(empty, empty.poseFrameForDisplay(seen, confirmed, 4, 200))
+        assertNull(empty.confirmedFaceBeforeGap(seen, confirmed, 4, 200))
+        assertNull(empty.copy(sampledFaces = false).confirmedFaceBeforeGap(seen, confirmed, 4, 200))
         assertNull(gap.copy(sampledFaces = true).poseFrameForDisplay(seen, confirmed, 4, 200))
     }
 
