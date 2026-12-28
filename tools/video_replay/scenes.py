@@ -40,6 +40,7 @@ MARGIN_CROP = "crop=324:432:236:0,scale=540:720"
 WALK_CROP = "crop=324:432:326:0,scale=540:720"
 QUICK_EXIT = ("walk-out", "back-out", "manual-out")
 STANDING_REFERENCE = (*QUICK_EXIT, "back", "jacket", "dark")
+RESELECT_AT = 29
 SCENES = {
     "exit": Scene(HALL, 7, 17, leaves=True),
     "side": Scene(HALL, 7, 17, "crop=324:432:262:0,scale=540:720", trigger=4.5, leaves=True),
@@ -175,6 +176,26 @@ def measure(image, reference=None, *, preview_rows=slice(144, 1104), locate=Fals
     return result
 
 
+def separate_portrait_requests(result: dict) -> bool:
+    """Only the replace clip has two requests. Require evidence on both sides of the gap."""
+    sample = result.get("reselectedSampleAt")
+    timeline = result.get("photoTimeline", [])
+    if (result.get("viewfinderOnly") or result.get("reselected") is not True or
+            not isinstance(sample, (int, float)) or not timeline or len(timeline) != 2 or result.get("latePhotos") or
+            sum(result.get("portraitChecks", [])) != 2):
+        return False
+    if any(not item.get("file") or not all(isinstance(item.get(key), (int, float))
+                                          for key in ("submitted", "firstSeenBy")) for item in timeline):
+        return False
+    first, second = timeline
+    # All times are relative to camera startup. The sample is written on the
+    # device after the second selection. Publication alone may be delayed.
+    return (first["file"] != second["file"] and
+            {first["file"], second["file"]} == set(result["photos"]) and
+            SCENES["replace"].trigger <= first["submitted"] <= first["firstSeenBy"] < 12 and
+            RESELECT_AT <= sample < second["submitted"] <= second["firstSeenBy"])
+
+
 def failures(name: str, result: dict) -> list[str]:
     scene = SCENES[name]
     has_sample = not result.get("viewfinderOnly", False)
@@ -220,7 +241,8 @@ def failures(name: str, result: dict) -> list[str]:
                 f["at"] >= 30 and f["outlinePixels"] >= 100 for f in frames):
             errors.append("主动重新构图后未锁定新人")
     shots = len(result["photos"])
-    if shots > 1 or ((scene.manual or name == "back") and shots != 1) or (name == "empty" and shots):
+    repeated = shots > 1 and not (name == "replace" and shots == 2 and separate_portrait_requests(result))
+    if repeated or ((scene.manual or name == "back") and shots != 1) or (name == "empty" and shots):
         errors.append(f"快门次数异常，实际 {shots} 张")
     if name in STANDING_REFERENCE and shots and not scene.manual and not result.get("photoChecks"):
         errors.append("缺少自动成片对照")

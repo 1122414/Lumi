@@ -16,7 +16,8 @@ from xml.etree import ElementTree
 
 import cv2
 
-from scenes import QUICK_EXIT, SCENES, STANDING_REFERENCE, compare_photo, failures, measure, prepare, reference_at, sha256
+from scenes import (QUICK_EXIT, RESELECT_AT, SCENES, STANDING_REFERENCE, compare_photo, failures,
+                    measure, prepare, reference_at, sha256)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -285,17 +286,24 @@ def run_scene(adb, name, video, folder, *, viewfinder_only=False):
         current = samples()
         sample = collect_sample(adb, folder, current - previous, "detected")
     reselected = None
+    reselected_sample_at = None
     if name == "replace":
         screenshot(25)
         screenshot(28)
     late = scan_gallery() - early if scene.leaves else set()
     if name == "replace":
-        tap(29, 585, 1260)
+        tap(RESELECT_AT, 585, 1260)
         screenshot(31)
         screenshot(33)
         if current is not None:
             new = collect_sample(adb, folder, samples() - current, "reselected")
             reselected = (new.get("selected") or {}).get("person", False)
+            if isinstance(new.get("timestampMs"), int):
+                reselected_sample_at = round(new["timestampMs"] / 1000 - clock, 3)
+        # The second shutter can fire while the last screenshot is being read.
+        # Keep that scan, then allow the same save interval as the first request.
+        scan_gallery()
+        at(RESELECT_AT + (11.2 - scene.trigger))
     saved = scan_gallery() - initial
     published = adb("shell", "content", "query", "--uri", "content://media/external/images/media",
                     "--projection", "_display_name:is_pending:relative_path").decode().splitlines()
@@ -320,7 +328,8 @@ def run_scene(adb, name, video, folder, *, viewfinder_only=False):
                   stagedPhotos=sum(f.startswith("lumi_auto_") for f in staged),
                   captureFailure=capture_failed(logs), clockSampleSeconds=round(clock_end - clock_start, 3),
                   galleryScans=scans, photoTimeline=photo_timeline(saved, clock, scans),
-                  frames=frames, photos=sorted(saved), latePhotos=sorted(late), endText=end_text, reselected=reselected)
+                  frames=frames, photos=sorted(saved), latePhotos=sorted(late), endText=end_text, reselected=reselected,
+                  reselectedSampleAt=reselected_sample_at)
     if sample is not None:
         result.update(subject=(sample.get("selected") or {}).get("name"),
                       candidates=[c["label"] for c in sample["candidates"]],

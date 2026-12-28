@@ -118,6 +118,29 @@ class ReplayTest(unittest.TestCase):
         result["frames"][-2]["outlinePixels"] = 1300
         self.assertTrue(failures("replace", result))
 
+    def test_two_photos_need_distinct_verified_composition_requests(self):
+        first = dict(file="one.jpg", submitted=6.355, firstSeenBy=11.251)
+        second = dict(file="two.jpg", submitted=30.895, firstSeenBy=33.700)
+        result = dict(clear_exit(), reselected=True, reselectedSampleAt=29.187,
+                      photos=["one.jpg", "two.jpg"], photoTimeline=[first, second], portraitChecks=[True, True])
+        result["frames"] += [dict(at=28, elapsed=28, auto=True, emptyError=18, outlinePixels=0),
+                             dict(at=31, elapsed=31, auto=True, emptyError=19, outlinePixels=1700)]
+        self.assertEqual([], failures("replace", result))
+        for change in (
+                dict(reselected=False), dict(viewfinderOnly=True), dict(reselectedSampleAt=None),
+                dict(reselectedSampleAt=28), dict(reselectedSampleAt=31),
+                dict(photoTimeline=[]), dict(photoTimeline=[first, {}]),
+                dict(photoTimeline=[first, dict(second, file="one.jpg")]),
+                dict(photoTimeline=[first, dict(second, submitted=28.9)]),
+                dict(photoTimeline=[dict(first, firstSeenBy=29.8), second]),
+                dict(photoTimeline=[dict(first, submitted=30, firstSeenBy=31), second]),
+                dict(portraitChecks=[]), dict(portraitChecks=[True, False]),
+                dict(photos=["one.jpg", "two.jpg", "three.jpg"])):
+            with self.subTest(change=change):
+                self.assertTrue(failures("replace", dict(result, **change)))
+        self.assertIn("离场观察窗口中有新照片", failures("replace", dict(result, latePhotos=["two.jpg"])))
+        self.assertIn("快门次数异常，实际 2 张", failures("exit", result))
+
     def test_stale_frame_label_pose_card_or_unexpected_shutter_each_fails(self):
         result = clear_exit()
         result["frames"][-1]["outlinePixels"] = 1800
