@@ -2180,7 +2180,8 @@ internal class CameraSession(
             baseTarget.withPreset(presetSelection, obs.pose, obs.lens, null)
         }
         val rawCategoryLabel = candidates.firstOrNull { it.id == candidateId }?.label
-        val tracker = SubjectTracker.forGuidance(instantOutline, pixels, advice.subject.person, rawCategoryLabel)
+        val tracker = SubjectTracker.forGuidance(instantOutline, pixels, advice.subject.person, rawCategoryLabel,
+            source.trackedFaces.singleOrNull { it.id == baseTarget.backgroundSource.subject?.id })
         activeCandidateId = candidateId
         lastCandidates = candidates
         lastCandidateFrame = source
@@ -2548,7 +2549,8 @@ internal class CameraSession(
         }
         val rawCategoryLabel = plan.candidateId?.let { cid -> lastCandidates.firstOrNull { it.id == cid }?.label }
         val subjectTracker = if (outline != null && source.pixels != null) {
-            SubjectTracker.forGuidance(outline, source.pixels, plan.subject.person, rawCategoryLabel)
+            SubjectTracker.forGuidance(outline, source.pixels, plan.subject.person, rawCategoryLabel,
+                source.trackedFaces.singleOrNull { it.id == baseTarget.backgroundSource.subject?.id })
         } else null
         val stepDir = plan.stepDirection
         val step = if (stepDir != null && outline != null && source.pixels != null) {

@@ -317,6 +317,23 @@ class MovingSubjectTest {
             faceConfirmed = true, directSubjectCenter = box(origin).center)
     }
 
+    @Test fun theInitialSelectedFaceCanBridgeARenumberingBeforeTheFirstLiveMatch() = with(OutfitScene()) {
+        val outline = SubjectOutline.instantBox(source, selected, base)!!
+        fun follow(first: TrackedFace?, delay: Int, colour: Int = 100, faces: List<TrackedFace> = listOf(next)) =
+            SubjectTracker.forGuidance(outline, base, true, "人物", first)
+                .followFace(frame(delay), lighting(colour), anchor, faces, null)
+
+        val initial = requireNotNull(follow(original, 14))
+        assertTrue(initial.matched && initial.displayOnly)
+        assertFalse(initial.confirmed || initial.faceConfirmed)
+        assertNull(follow(original, 17))
+        assertNull(follow(null, 4))
+        assertNull(follow(original.copy(id = null), 4))
+        assertNull(follow(original, 4, colour = 155))
+        assertNull(follow(original, 4, faces = listOf(next, next.copy(id = 10))))
+        assertNull(follow(original.copy(box = FaceBox(.6, .25, .7, .34)), 4))
+    }
+
     @Test fun aBriefProfileCannotSetTheWidthForTheNextFrontalFace() = with(OutfitScene()) {
         val frontal = original.copy(headEulerAngleY = 5f)
         val side = original.copy(box = face.copy(left = face.left + .014, right = face.right - .014),

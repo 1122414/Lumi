@@ -87,6 +87,11 @@ internal class SubjectTracker private constructor(
     private data class Snapshot(val observation: Observation, val center: Uv, val scale: Double)
     private val history = ArrayDeque<Snapshot>().apply { add(Snapshot(source, center, 1.0)) }
 
+    private fun rememberConfirmed(sample: FaceSample) {
+        recentFace = sample
+        if (abs(sample.face.headEulerAngleY ?: 90f) <= 15f) frontalFace = sample
+    }
+
     // A face detector can assign a new number across a short occlusion. Continue the
     // outline only when a single, nearby face and the outfit still agree.
     // This never changes the stored face ID, metering target or shutter authorization.
@@ -97,11 +102,9 @@ internal class SubjectTracker private constructor(
             if (!direct.confirmed || direct.timeNs != current.timeNs || direct.lens != current.lens) return null
             val face = faces.singleOrNull { it.id == anchor.id } ?: return null
             val confirmed = direct.directSubjectCenter?.let { liveBounds(current, it, direct.scale) }
-            val sample = FaceSample(current, face, direct.scale,
+            rememberConfirmed(FaceSample(current, face, direct.scale,
                 Uv(center.x - anchor.center.x, center.y - anchor.center.y), anchor.width,
-                confirmed?.let { SubjectAppearance(image, it) })
-            recentFace = sample
-            if (abs(face.headEulerAngleY ?: 90f) <= 15f) frontalFace = sample
+                confirmed?.let { SubjectAppearance(image, it) }))
             seed(direct)
             return direct
         }
@@ -744,8 +747,20 @@ internal class SubjectTracker private constructor(
         }
 
         // Keep template rejection strict. A detection-only track starts without visual evidence.
-        fun forGuidance(outline: SubjectOutline, image: SubjectPixels, person: Boolean, category: String?): SubjectTracker =
-            from(outline, image, person, category) ?: SubjectTracker(outline, image, emptyList(), outline.bounds.center(), person, category)
+        fun forGuidance(outline: SubjectOutline, image: SubjectPixels, person: Boolean, category: String?,
+            capturedFace: TrackedFace? = null): SubjectTracker {
+            val tracker = from(outline, image, person, category)
+                ?: SubjectTracker(outline, image, emptyList(), outline.bounds.center(), person, category)
+            // The selected ID can disappear before the first live frame. Keep
+            // the original timestamp and outfit, without marking any live match.
+            val face = capturedFace?.takeIf { (it.id ?: -1) >= 0 && tracker.appearance != null &&
+                outline.containsAtCapture(it.box.center) } ?: return tracker
+            val point = face.box.center
+            tracker.rememberConfirmed(FaceSample(tracker.source, face, 1.0,
+                Uv(tracker.center.x - point.x, tracker.center.y - point.y),
+                face.box.right - face.box.left, tracker.appearance))
+            return tracker
+        }
 
         fun from(
             outline: SubjectOutline,
