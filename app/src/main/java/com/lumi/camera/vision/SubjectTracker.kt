@@ -682,7 +682,7 @@ internal class SubjectTracker private constructor(
         wasMatched = true
         pendingJumpDx = null
         pendingJumpDy = null
-        return TrackedShift(
+        val corrected = TrackedShift(
             dx = lastDx,
             dy = lastDy,
             lens = current.lens,
@@ -691,6 +691,12 @@ internal class SubjectTracker private constructor(
             scale = lastScale,
             displayOnly = lastDisplayOnly,
         )
+        // The next asynchronous detection may already be running on this frame.
+        // Compare it to the corrected position, not the pre-correction estimate.
+        if (history.lastOrNull()?.observation?.timeNs == current.timeNs) {
+            snapshot(current, corrected)?.let { history[history.lastIndex] = it }
+        }
+        return corrected
     }
 
     companion object {

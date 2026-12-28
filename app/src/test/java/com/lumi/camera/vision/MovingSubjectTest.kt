@@ -184,6 +184,39 @@ class MovingSubjectTest {
             captured.timeNs, scene(null, other = origin)))
     }
 
+    @Test fun consecutiveDelayedBodiesApplyTheSameDisplacementAndScaleOnlyOnce() {
+        val plain = SubjectPixels(width, height, IntArray(width * height) { 0x786396 })
+        val selected = SelectedSubject.fromBox("人物", true, box(origin), Uv(origin.toDouble() / width, .5))
+        // Blur removes a garment's texture but leaves its overall colour.
+        val textured = SubjectPixels(width, height, IntArray(width * height) { index ->
+            if ((index % width / 4 + index / width / 6) % 2 == 0) 0x566396 else 0x9a6396
+        })
+        fun detect(x: Int, scale: Double): DetectedObject {
+            val b = FaceBox((x - 8 * scale) / width, .5 - .25 * scale,
+                (x + 8 * scale) / width, .5 + .25 * scale)
+            return DetectedObject(b, "person", "人物", true, .9f)
+        }
+        for (initial in listOf(textured, plain)) {
+            val outline = SubjectOutline.instantBox(source, selected, initial)!!
+            val track = SubjectTracker.forGuidance(outline, initial, true, "人物")
+            assertEquals(initial === plain, track.needsDetection)
+            track.track(frame(1), plain)
+            // Frame N is already in flight when we receive the result from N-1.
+            for (i in 2..6) {
+                val x = origin + if (i < 4) 8 else 10
+                val scale = if (i < 4) .8 else .75
+                val estimate = track.track(frame(i), plain)
+                val previous = frame(i - 1).timeNs
+                val actual = track.reconfirmWithDetections(frame(i), listOf(detect(x, scale)), estimate, previous, plain)
+                assertEquals("frame $i", (x - origin).toDouble() / width, actual.dx, .001)
+                assertEquals("frame $i", scale, actual.scale, .001)
+                assertEquals(previous, actual.timeNs)
+                assertEquals(track.needsDetection && i > 2, actual.confirmed)
+                assertFalse(actual.faceConfirmed)
+            }
+        }
+    }
+
     @Test fun oneUnconfirmedJumpIsNeverShutterEvidence() {
         val track = tracker()
         val previous = track.track(frame(1), scene(origin))
