@@ -368,15 +368,7 @@ private fun CameraScreen(
         }
     }
     val initialAspectRatio = remember {
-        if (!uiPrefs.getBoolean("scheme2_full_default_v1", false)) {
-            uiPrefs.edit()
-                .putBoolean("scheme2_full_default_v1", true)
-                .putString("aspect_ratio", CaptureAspectRatio.FULL.wire)
-                .apply()
-            CaptureAspectRatio.FULL
-        } else {
-            CaptureAspectRatio.fromWire(uiPrefs.getString("aspect_ratio", null))
-        }
+        CaptureAspectRatio.fromWire(uiPrefs.getString("aspect_ratio", null))
     }
     var timerOption by remember {
         mutableStateOf(TimerOption.fromWire(uiPrefs.getString("timer_option", null)))
@@ -1320,7 +1312,7 @@ private fun CameraScreen(
                     }
 
                     val quickBadgeActive = quickControlsOpen ||
-                        controlsState.aspectRatio != CaptureAspectRatio.FULL ||
+                        controlsState.aspectRatio != CaptureAspectRatio.DEFAULT ||
                         timerOption != TimerOption.OFF
                     val quickLabel = buildString {
                         append(controlsState.aspectRatio.label)

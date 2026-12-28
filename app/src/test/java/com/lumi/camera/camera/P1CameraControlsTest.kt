@@ -10,6 +10,16 @@ import org.junit.Test
 class P1CameraControlsTest {
 
     @Test
+    fun useThreeFourOnlyWhenNoValidPictureRatioWasSaved() {
+        assertEquals(CaptureAspectRatio.RATIO_3_4, CaptureAspectRatio.fromWire(null))
+        assertEquals(CaptureAspectRatio.RATIO_3_4, CaptureAspectRatio.fromWire("unknown"))
+        assertEquals(CameraControlsUiState().aspectRatio, CaptureAspectRatio.fromWire(null))
+        for (saved in CaptureAspectRatio.entries) {
+            assertEquals(saved, CaptureAspectRatio.fromWire(saved.wire))
+        }
+    }
+
+    @Test
     fun `flash option cycles through four states and maps CameraX flags cleanly`() {
         assertEquals(FlashOption.AUTO, FlashOption.OFF.next())
         assertEquals(FlashOption.ON, FlashOption.AUTO.next())

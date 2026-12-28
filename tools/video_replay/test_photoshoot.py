@@ -357,6 +357,30 @@ class PhotoshootTest(unittest.TestCase):
         self.assertFalse(release_replay.selected_viewport(tree, phone))
         self.assertFalse(release_replay.selected_viewport(tree, release_replay.DEFAULT))
 
+    @mock.patch("release_replay.time.sleep")
+    def test_choose_full_screen_from_the_new_three_four_default_and_dismiss_hint(self, _):
+        def ui(*texts):
+            return ("<hierarchy>" + "".join(
+                f'<node package="{replay.PACKAGE}" text="{text}" bounds="[{20*i},{10+20*i}][{20*i+20},{30+20*i}]"/>'
+                for i, text in enumerate(texts)) + "</hierarchy>").encode()
+        screens = iter([ui("3:4", "关闭拍摄提示"), ui("3:4"), ui("3:4", "全屏", "3:4"),
+                        ui("全屏", "全屏", "3:4"), ui("全屏")])
+        clicks = []
+
+        def adb(*args):
+            if args[0] == "exec-out":
+                return next(screens)
+            if args[:3] == ("shell", "input", "tap"):
+                clicks.append(tuple(args[3:]))
+            return b"Status: ok"
+
+        release_replay.prepare(adb, release_replay.VIEWPORTS["full"])
+        self.assertEqual([("30", "40"), ("10", "20"), ("30", "40"), ("10", "20")], clicks)
+        clicks.clear()
+        screens = iter([ui("3:4", "关闭拍摄提示"), ui("3:4")])
+        release_replay.prepare(adb)
+        self.assertEqual([("30", "40")], clicks)
+
     def test_non_default_photos_must_match_the_selected_viewport(self):
         name = "Lumi_123456.jpg"
         row = f"{name}, is_pending=0, relative_path=Pictures/Lumi/".encode()

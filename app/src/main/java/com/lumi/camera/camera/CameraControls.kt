@@ -75,8 +75,10 @@ internal enum class CaptureAspectRatio(
     }
 
     companion object {
+        val DEFAULT = RATIO_3_4
+
         fun fromWire(raw: String?): CaptureAspectRatio =
-            entries.firstOrNull { it.wire == raw } ?: FULL
+            entries.firstOrNull { it.wire == raw } ?: DEFAULT
     }
 }
 
@@ -152,7 +154,7 @@ internal fun faceMeterRegions(members: List<TrackedFace>, maxAf: Int, maxAe: Int
 internal data class CameraControlsUiState(
     val flash: FlashOption = FlashOption.OFF,
     val hasFlash: Boolean = false,
-    val aspectRatio: CaptureAspectRatio = CaptureAspectRatio.RATIO_3_4,
+    val aspectRatio: CaptureAspectRatio = CaptureAspectRatio.DEFAULT,
     val quickEvSteps: Float = 0f,
     val minEvSteps: Float = -2f,
     val maxEvSteps: Float = 2f,

@@ -427,7 +427,7 @@ internal class CameraSession(
     initialFilterIntensity: Float = FilterAdjuster.DEFAULT_INTENSITY,
     initialFilterAiAdaptive: Boolean = true,
     initialFlash: FlashOption = FlashOption.OFF,
-    initialAspectRatio: CaptureAspectRatio = CaptureAspectRatio.FULL,
+    initialAspectRatio: CaptureAspectRatio = CaptureAspectRatio.DEFAULT,
 ) : DefaultLifecycleObserver, DisplayManager.DisplayListener {
     private data class Binding(
         val size: Extent,

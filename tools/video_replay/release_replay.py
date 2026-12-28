@@ -52,9 +52,6 @@ def prepare(adb, viewport=DEFAULT):
         time.sleep(.8)
         adb("shell", "uiautomator", "dump", "/sdcard/setup.xml")
         tree = ElementTree.fromstring(adb("exec-out", "cat", "/sdcard/setup.xml"))
-        if selected_viewport(tree, viewport):
-            adb("shell", "am", "force-stop", replay.PACKAGE)
-            return
         labels = {}
         for node in tree.iter("node"):
             if node.get("package") != replay.PACKAGE:
@@ -64,7 +61,12 @@ def prepare(adb, viewport=DEFAULT):
                 continue
             x, y, right, bottom = map(int, re.findall(r"\d+", node.get("bounds")))
             labels.setdefault(name, []).append(((x + right) // 2, (y + bottom) // 2))
-        target = next((t for t in ("同意并开始拍摄", "稍后再说", "跳过", viewport.label, "全屏") if t in labels), None)
+        target = next((t for t in ("同意并开始拍摄", "稍后再说", "跳过", "关闭拍摄提示") if t in labels), None)
+        if target is None:
+            if selected_viewport(tree, viewport):
+                adb("shell", "am", "force-stop", replay.PACKAGE)
+                return
+            target = next((t for t in (viewport.label, "3:4", "全屏", "9:16", "1:1") if t in labels), None)
         if target:
             x, y = min(labels[target], key=lambda p: p[1])
             adb("shell", "input", "tap", str(x), str(y))
