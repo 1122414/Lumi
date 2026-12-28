@@ -357,6 +357,52 @@ class RecognitionAccuracyTest {
         assertTrue(picked.legs!!.supportsFullBody)
     }
 
+    @Test fun aBackFacingWalkerKeepsTheDetectedCrownWhenTheSkeletonStartsBelowTheHat() {
+        fun FaceBox.mirror() = FaceBox(1 - right, top, 1 - left, bottom)
+        val hat = FaceBox(.29, .30, .77, .79)
+        val pose = FaceBox(.31, .34, .70, .81)
+        val neighbour = FaceBox(.66, .37, .90, .77)
+        for (mirror in listOf(false, true)) {
+            fun view(box: FaceBox) = if (mirror) box.mirror() else box
+            val picked = SubjectCandidates.build(emptyList(), emptyList(), tapUv = Uv(.5, .46),
+                detectedObjects = listOf(body(view(hat)), body(view(neighbour))),
+                poseBodyBox = view(pose), legs = LowerBodyEvidence(false, false, .11))
+            assertEquals(view(pose.copy(top = hat.top)), picked.single { it.userPicked }.box)
+            assertEquals(view(neighbour), picked.single { !it.isGroup && !it.userPicked }.box)
+        }
+    }
+
+    @Test fun aNarrowSkeletonDoesNotDropTheSideOfTheSelectedBackOrWidenTowardsTheNextWalker() {
+        val owner = body(FaceBox(.30, .31, .77, .79))
+        val pose = FaceBox(.48, .36, .75, .78)
+        val companion = body(FaceBox(.65, .37, .89, .77))
+        fun select(other: DetectedObject) = SubjectCandidates.build(emptyList(), emptyList(), Uv(.5, .46),
+            detectedObjects = listOf(owner, other), poseBodyBox = pose).single { it.userPicked }
+        val selected = select(companion)
+        assertEquals(FaceBox(.30, .31, .75, .78), selected.box)
+        assertEquals(Uv(.5, .46), selected.seed)
+        assertEquals(pose, select(body(FaceBox(.20, .35, .38, .65))).box)
+        val reversed = SubjectCandidates.build(emptyList(), emptyList(), Uv(.5, .46),
+            detectedObjects = listOf(body(FaceBox(.23, .31, .70, .79)), body(FaceBox(.11, .37, .35, .77))),
+            poseBodyBox = FaceBox(.25, .36, .52, .78))
+        assertEquals(FaceBox(.25, .31, .70, .78), reversed.single { it.userPicked }.box)
+    }
+
+    @Test fun uncertainBodiesFullBodiesAndAnOverlappingHeadDoNotExtendThePose() {
+        val measured = FaceBox(.29, .30, .77, .79)
+        val pose = FaceBox(.31, .34, .70, .81)
+        fun pick(person: DetectedObject, legs: LowerBodyEvidence? = null, other: DetectedObject? = null) =
+            SubjectCandidates.build(emptyList(), emptyList(), tapUv = Uv(.50, .48),
+                detectedObjects = listOfNotNull(person, other), poseBodyBox = pose, legs = legs)
+                .single { it.userPicked }.box
+        assertEquals(pose, pick(body(measured, .54f)))
+        assertEquals(pose, pick(body(measured), LowerBodyEvidence(true, true, .1)))
+        assertEquals(pose, pick(body(measured.copy(top = .16))))
+        assertEquals(pose, pick(body(FaceBox(.08, .30, .92, .89))))
+        assertEquals(pose, pick(body(measured), other = body(FaceBox(.58, .18, .75, .39))))
+        assertEquals(pose, pick(body(measured.copy(top = .36))))
+    }
+
     @Test fun oneSkeletonAndItsFeetBelongOnlyToBestMatchingBody() {
         val left = body(FaceBox(.2,.16,.57,.88))
         val right = body(FaceBox(.30,.15,.67,.89))

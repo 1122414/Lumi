@@ -241,7 +241,23 @@ internal object SubjectCandidates {
     private fun portraitPoseBounds(
         people: List<SubjectCandidate>, owner: SubjectCandidate, pose: FaceBox, legs: LowerBodyEvidence?,
     ): FaceBox {
-        val face = owner.associatedFace ?: return pose
+        val face = owner.associatedFace
+        if (face == null) {
+            // The landmarks of a person seen from behind can start below the crown
+            // and omit one shoulder. Keep the measured top and only the missing side.
+            val body = owner.box
+            if (!owner.trustedBody || legs?.supportsFullBody == true || body.top >= pose.top ||
+                pose.top - body.top > .2 * (pose.bottom - pose.top) || iou(body, pose) < .45) return pose
+            val mid = centerOf(body).x
+            val quarter = (pose.right - pose.left) * .25
+            val restored = when {
+                mid < pose.left + quarter -> pose.copy(top = body.top, left = minOf(body.left, pose.left))
+                mid > pose.right - quarter -> pose.copy(top = body.top, right = maxOf(body.right, pose.right))
+                else -> pose.copy(top = body.top)
+            }
+            if (people.any { it !== owner && intersection(restored, it.box) > intersection(pose, it.box) }) return pose
+            return restored
+        }
         if (face.right - face.left >= .50 || legs?.supportsFullBody == true || areaOf(owner.box) >= .78) return pose
         if (areaOf(pose) >= .72 * areaOf(owner.box) && intersection(pose, face) >= .95 * areaOf(face)) return pose
         // Hands can hide the shoulders and leave a pose starting below the forehead.
