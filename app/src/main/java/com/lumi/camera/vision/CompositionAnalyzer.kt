@@ -114,6 +114,15 @@ internal fun <T> Future<T>.awaitDetection(timeoutMs: Long): T? = try {
     null
 }
 
+// A region-specific result may identify the tapped face in this frame, never a new live ID.
+internal fun verifyTapFace(
+    faces: List<TrackedFace>, point: Uv?, verify: (Uv) -> List<TrackedFace>,
+): List<TrackedFace> {
+    if (faces.isNotEmpty() || point == null || point.x !in 0.0..<1.0 || point.y !in 0.0..<1.0) return faces
+    val hit = verify(point).singleOrNull { point.x in it.box.left..it.box.right && point.y in it.box.top..it.box.bottom }
+    return listOfNotNull(hit?.copy(id = null))
+}
+
 internal data class TapMetering(val seed: Uv, val started: Long, val id: Int? = null) {
     fun match(now: Long, faces: List<TrackedFace>): TrackedFace? {
         if (id != null) return faces.singleOrNull { it.id == id }
@@ -287,6 +296,31 @@ internal class CompositionAnalyzer(
             source.segmentation ?: RequestSegmentation())
     }
 
+    private fun facesNearTap(source: Bitmap, frame: FrameGeometry, point: Uv, token: RequestToken): List<TrackedFace> {
+        if (token.waitMs(SystemClock.elapsedRealtimeNanos(), 160L) == 0L) return emptyList()
+        val verifier = portraitVerifier.value ?: return emptyList()
+        val region = DetectionRegion.atTap(frame, point)
+        val crop = region.frame.crop
+        // createBitmap may return its source for a full crop. Keep ownership separate.
+        if (crop.width == source.width && crop.height == source.height) return emptyList()
+        val bitmap = OwnedBitmap(Bitmap.createBitmap(source, crop.left, crop.top, crop.width, crop.height))
+        try {
+            val wait = token.waitMs(SystemClock.elapsedRealtimeNanos(), 160L)
+            if (wait == 0L) return emptyList()
+            val input = InputImage.fromBitmap(bitmap.bitmap, frame.rotation)
+            val faces = bitmap.lease.retainUntilComplete(runCatching { verifier.process(input) }.getOrNull())
+                ?.awaitResult(wait).orEmpty()
+            val local = region.bitmapFrame
+            return faces.mapNotNull { face ->
+                local.visibleBox(face.boundingBox, frame.rotation, requireCenter = true)?.let {
+                    TrackedFace(null, region.toViewport(it), face.headEulerAngleY, face.headEulerAngleX)
+                }
+            }
+        } finally {
+            bitmap.lease.release()
+        }
+    }
+
     override fun analyze(image: ImageProxy) {
         val analyzeStartNs = SystemClock.elapsedRealtimeNanos()
         val tracking = subject
@@ -357,6 +391,15 @@ internal class CompositionAnalyzer(
                     val objectTask = if (needAnonymousObjects && input != null) {
                         owned.lease.retainUntilComplete(runCatching { objectDetector?.process(input) }.getOrNull())
                     } else null
+                    // The image claimed by CameraX can be one or two frames after
+                    // gesture recognition. Finish following the finger on this image.
+                    val tapPoint = token?.tapUv?.let { origin ->
+                        val motion = pendingFrame.takeMotion(token)
+                        if (motion != null && motion.wantsFrame(captured, frame)) {
+                            motion.observe(captured, frame, SubjectPixels.read(image, frame, targetHeight = 128))
+                        }
+                        axes.point(motion?.resolve(captured, frame, origin) ?: origin)
+                    }
                     val faceResult = faceTask?.awaitResult(token?.waitMs(SystemClock.elapsedRealtimeNanos(), 900L) ?: 900L)
                     val rawFaces = faceResult.orEmpty()
                     val rawObjects = objectTask?.awaitResult(token?.waitMs(SystemClock.elapsedRealtimeNanos(), 900L) ?: 900L).orEmpty()
@@ -364,8 +407,12 @@ internal class CompositionAnalyzer(
                         lastFilterPreviewNs = captured
                         latestFilterPreview = pixels
                     }
-                    val captureFaces = rawFaces.mapNotNull { f ->
+                    val visibleFaces = rawFaces.mapNotNull { f ->
                         captureFrame.visibleBox(f.boundingBox, detectorRotation, requireCenter = true)?.let { b -> TrackedFace(f.trackingId, b, f.headEulerAngleY, f.headEulerAngleX) }
+                    }
+                    val captureFaces = verifyTapFace(visibleFaces, tapPoint) { point ->
+                        if (token == null || token.selection != null || owned == null) emptyList()
+                        else facesNearTap(owned.bitmap, captureFrame, point, token)
                     }
                     val established = if (sampleFaces) portraitContinuity.observe(captureFrame, captured, captureFaces)
                         else emptySet()
@@ -435,15 +482,6 @@ internal class CompositionAnalyzer(
                         val objectBoxes = rawObjects.mapNotNull { obj -> captureFrame.visibleBox(obj.boundingBox, detectorRotation) }
                         val people = mpObjects.filter { it.isPerson }
                         val bodies = people.map { it.box }
-                        // The image claimed by CameraX can be one or two frames after
-                        // gesture recognition. Finish following the finger on this image.
-                        val tapPoint = token.tapUv?.let { origin ->
-                            val motion = pendingFrame.takeMotion(token)
-                            if (motion != null && motion.wantsFrame(captured, frame)) {
-                                motion.observe(captured, frame, SubjectPixels.read(image, frame, targetHeight = 128))
-                            }
-                            axes.point(motion?.resolve(captured, frame, origin) ?: origin)
-                        }
                         val roiBody = when {
                             token.selection != null && bodies.size > 1 -> {
                                 val choices = SubjectCandidates.build(captureFaces.map { it.box }, objectBoxes, detectedObjects = mpObjects,
@@ -457,7 +495,7 @@ internal class CompositionAnalyzer(
                         }
                         val poseBounds = if (objectPick == null && (people.isNotEmpty() || faceBoxes.isNotEmpty()) &&
                             SystemClock.elapsedRealtimeNanos() < token.deadlineNs) {
-                            val region = roiBody?.let { PoseRegion.around(captureFrame, it) }?.takeIf { it.frame.crop != frame.crop }
+                            val region = roiBody?.let { DetectionRegion.around(captureFrame, it) }?.takeIf { it.frame.crop != frame.crop }
                             val poseInput = region?.let { SubjectPixels.readRequest(image, it.frame) } ?: pixels.rotated(axes)
                             val future = mpExecutor.submit<PoseBounds?> { mpPoseDetector.estimateBodyBox(poseInput) }
                             val local = future.awaitDetection(token.waitMs(SystemClock.elapsedRealtimeNanos(), MP_REQUEST_TIMEOUT_MS))

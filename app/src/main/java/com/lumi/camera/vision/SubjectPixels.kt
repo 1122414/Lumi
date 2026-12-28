@@ -7,6 +7,7 @@ import androidx.camera.core.ImageProxy
 import com.lumi.camera.camera.Crop
 import com.lumi.camera.camera.Extent
 import com.lumi.camera.camera.FrameGeometry
+import com.lumi.camera.guidance.Uv
 import kotlin.math.ceil
 import kotlin.math.roundToInt
 
@@ -162,7 +163,12 @@ internal class SubjectPixels(val width: Int, val height: Int, private val pixels
 }
 
 // The ROI and its inverse share integer source-pixel edges, including for front cameras.
-internal class PoseRegion private constructor(val frame: FrameGeometry, val bounds: FaceBox) {
+internal class DetectionRegion private constructor(val frame: FrameGeometry, val bounds: FaceBox) {
+    // A cropped bitmap starts at (0, 0) in sensor axes. ML Kit rotates it before returning boxes.
+    val bitmapFrame: FrameGeometry get() = with(frame.crop) {
+        FrameGeometry(Extent(width, height), Crop(0, 0, width, height), frame.rotation, frame.mirrored)
+    }
+
     fun toViewport(box: FaceBox): FaceBox {
         val w = bounds.right - bounds.left
         val h = bounds.bottom - bounds.top
@@ -171,7 +177,16 @@ internal class PoseRegion private constructor(val frame: FrameGeometry, val boun
     }
 
     companion object {
-        fun around(frame: FrameGeometry, body: FaceBox): PoseRegion {
+        fun atTap(frame: FrameGeometry, tap: Uv): DetectionRegion {
+            val ref = frame.referenceSize
+            val width = (ref.width * .75).roundToInt()
+            val height = (ref.height * .75).roundToInt()
+            val l = (tap.x * ref.width - width * .5).roundToInt().coerceIn(0, ref.width - width)
+            val t = (tap.y * ref.height - height * .5).roundToInt().coerceIn(0, ref.height - height)
+            return region(frame, l, t, l + width, t + height)
+        }
+
+        fun around(frame: FrameGeometry, body: FaceBox): DetectionRegion {
             val ref = frame.referenceSize
             val padX = (body.right - body.left) * 0.25
             val padY = (body.bottom - body.top) * 0.20
@@ -179,11 +194,16 @@ internal class PoseRegion private constructor(val frame: FrameGeometry, val boun
             val t = ((body.top - padY) * ref.height).toInt().coerceIn(0, ref.height - 1)
             val r = ceil((body.right + padX) * ref.width).toInt().coerceIn(l + 1, ref.width)
             val b = ceil((body.bottom + padY) * ref.height).toInt().coerceIn(t + 1, ref.height)
+            return region(frame, l, t, r, b)
+        }
+
+        private fun region(frame: FrameGeometry, l: Int, t: Int, r: Int, b: Int): DetectionRegion {
+            val ref = frame.referenceSize
             val a = frame.referenceToAnalysis(l.toFloat(), t.toFloat())
             val z = frame.referenceToAnalysis(r.toFloat(), b.toFloat())
             val crop = Crop(minOf(a.x, z.x).toInt(), minOf(a.y, z.y).toInt(),
                 maxOf(a.x, z.x).toInt(), maxOf(a.y, z.y).toInt())
-            return PoseRegion(frame.copy(crop = crop), FaceBox(l.toDouble() / ref.width, t.toDouble() / ref.height,
+            return DetectionRegion(frame.copy(crop = crop), FaceBox(l.toDouble() / ref.width, t.toDouble() / ref.height,
                 r.toDouble() / ref.width, b.toDouble() / ref.height))
         }
     }

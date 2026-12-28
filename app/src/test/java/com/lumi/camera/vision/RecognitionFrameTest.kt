@@ -52,7 +52,7 @@ class RecognitionFrameTest {
         for (rotation in listOf(0,90,180,270)) for (mirror in listOf(false,true)) {
             val frame = FrameGeometry(Extent(672,512), Crop(13,97,653,385), rotation, mirror)
             val map = FrameMapping(frame, frame.referenceSize)
-            val region = PoseRegion.around(frame, FaceBox(.25,.21,.61,.64))
+            val region = DetectionRegion.around(frame, FaceBox(.25,.21,.61,.64))
             for (roi in listOf(null, region)) {
                 val output = SubjectPixels.readRequest(image, roi?.frame ?: frame)
                 if (roi == null) {
@@ -78,6 +78,55 @@ class RecognitionFrameTest {
             }
             assertEquals(128, SubjectPixels.read(image, frame, 128).height)
         }
+    }
+
+    @Test fun originalBitmapTapRegionMapsToExactlyThePressedFaceInEveryOrientation() {
+        for (rotation in listOf(0, 90, 180, 270)) for (mirror in listOf(false, true)) {
+            val frame = FrameGeometry(Extent(672, 512), Crop(13, 97, 652, 386), rotation, mirror)
+            for (tap in listOf(Uv(.825, .26), Uv(.19, .72), Uv(.5, .5), Uv(.999, .002))) {
+                val region = DetectionRegion.atTap(frame, tap)
+                val crop = region.frame.crop
+                assertTrue(crop.left >= frame.crop.left && crop.right <= frame.crop.right)
+                assertTrue(crop.top >= frame.crop.top && crop.bottom <= frame.crop.bottom)
+                assertEquals(frame.crop.width * .75, crop.width.toDouble(), 1.0)
+                assertEquals(frame.crop.height * .75, crop.height.toDouble(), 1.0)
+                // Model boxes use upright coordinates in an unmirrored bitmap cut from the sensor.
+                val raw = frame.referenceToAnalysis((tap.x * frame.referenceSize.width).toFloat(),
+                    (tap.y * frame.referenceSize.height).toFloat())
+                val local = region.bitmapFrame
+                val p = FrameMapping(local.copy(mirrored = false), local.referenceSize)
+                    .toReference(Point(raw.x - crop.left, raw.y - crop.top))
+                val face = local.visibleBox(p.x - 16, p.y - 18, p.x + 16, p.y + 18, requireCenter = true)!!
+                val box = region.toViewport(face)
+                assertTrue(tap.x in box.left..box.right && tap.y in box.top..box.bottom)
+                assertEquals(maxOf(0.0, tap.x - 16.0 / frame.referenceSize.width), box.left, 1e-6)
+                assertEquals(minOf(1.0, tap.y + 18.0 / frame.referenceSize.height), box.bottom, 1e-6)
+            }
+        }
+    }
+
+    @Test fun localVerificationRequiresAnUnambiguousFaceUnderTheFingerAndNeverClaimsATrackingId() {
+        val person = TrackedFace(null, FaceBox(.77, .20, .89, .32), 14f)
+        val tap = Uv(.825, .26)
+        val wheel = Uv(.455, .407)
+        val neighbor = person.copy(box = FaceBox(.14, .25, .22, .34))
+        fun recover(point: Uv, vararg faces: TrackedFace) =
+            verifyTapFace(emptyList(), point) { faces.toList() }
+        assertTrue(recover(wheel, person).isEmpty())
+        assertTrue(recover(tap).isEmpty())
+        assertTrue(recover(tap, person, person.copy(box = FaceBox(.81, .2, .92, .36))).isEmpty())
+        val original = listOf(person.copy(id = 7))
+        assertSame(original, verifyTapFace(original, tap) { error("Already identified") })
+        assertTrue(verifyTapFace(emptyList(), null) { error("No tap") }.isEmpty())
+        val recovered = recover(tap, person.copy(id = 13), neighbor)
+        assertEquals(listOf(person), recovered)
+        val car = DetectedObject(FaceBox(.08, .03, .89, .98), "car", "汽车", false, .54f)
+        val picked = SubjectCandidates.build(recovered.map { it.box }, emptyList(), tap,
+            detectedObjects = listOf(car), trackedFaces = recovered).first()
+        assertTrue(picked.userPicked && picked.person && !picked.syntheticTap)
+        assertEquals(person.box, picked.associatedFace)
+        assertEquals(14f, picked.headEulerAngleY)
+        assertNull(picked.associatedTrackingId)
     }
 
     private fun image(width: Int = 120, height: Int = 160, value: (Int, Int) -> Int) =
