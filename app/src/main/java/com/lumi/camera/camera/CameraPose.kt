@@ -20,6 +20,8 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageProxy
 import com.lumi.camera.guidance.Lens
 import com.lumi.camera.guidance.Pose
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -174,9 +176,7 @@ internal class CameraOptics(info: CameraInfo, private val readings: FocalReading
 // CameraX's buffer transform describes the bound stream. HAL zoom changes the
 // field of view within that stream, including across physical-lens switches.
 internal class FocalReadings : CameraCaptureSession.CaptureCallback() {
-    private data class Reading(val mm: Float?, val zoom: Float?, val crop: Rect?)
-    private val values = LinkedHashMap<Long, Reading>()
-    private var unitFocal: Float? = null
+    private val focals = FrameFocals()
     @Volatile private var latestExposure = ExposureBaseline()
     @Volatile private var lastAutoExposure = ExposureBaseline()
 
@@ -192,8 +192,7 @@ internal class FocalReadings : CameraCaptureSession.CaptureCallback() {
     @Synchronized fun reset() {
         lensKey = null
         meteredWhiteBalance = MeteredWhiteBalance(meteredWhiteBalance.lensGeneration + 1)
-        values.clear()
-        unitFocal = null
+        focals.reset()
         latestExposure = ExposureBaseline()
         lastAutoExposure = ExposureBaseline()
     }
@@ -205,8 +204,6 @@ internal class FocalReadings : CameraCaptureSession.CaptureCallback() {
         result: TotalCaptureResult) {
         val time = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
         val ratio = if (Build.VERSION.SDK_INT >= 30) result.get(CaptureResult.CONTROL_ZOOM_RATIO) else null
-        values[time] = Reading(result.get(CaptureResult.LENS_FOCAL_LENGTH), ratio, result.get(CaptureResult.SCALER_CROP_REGION))
-        if (values.size > 32) values.remove(values.keys.first())
         val physicalId = if (Build.VERSION.SDK_INT >= 29) result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) else null
         val key = physicalId to result.get(CaptureResult.LENS_FOCAL_LENGTH)
         if (lensKey != key) {
@@ -238,15 +235,55 @@ internal class FocalReadings : CameraCaptureSession.CaptureCallback() {
         if (aeMode != null && aeMode != CaptureResult.CONTROL_AE_MODE_OFF && iso != null && shutterNs != null) {
             lastAutoExposure = current
         }
+        focals.record(time, key.second, ratio, result.get(CaptureResult.SCALER_CROP_REGION))
     }
 
-    @Synchronized fun effectiveFocal(time: Long, requested: Float, active: Rect, ratioControl: Boolean, singleFocal: Float?): Float? {
+    fun effectiveFocal(time: Long, requested: Float, active: Rect, ratioControl: Boolean, singleFocal: Float?): Float? =
+        focals.effectiveFocal(time, requested, active.width(), active.height(), ratioControl, singleFocal)
+}
+
+// CameraX can deliver a buffer just ahead of its capture result. Only the
+// analysis worker waits. An adjacent frame may have different optics or zoom.
+internal class FrameFocals(private val waitNs: Long = 6_000_000L) {
+    private data class Reading(val mm: Float?, val zoom: Float?, val crop: Rect?)
+    private val lock = ReentrantLock()
+    private val arrived = lock.newCondition()
+    private val values = LinkedHashMap<Long, Reading>()
+    private var unitFocal: Float? = null
+    private var generation = 0L
+
+    fun reset() = lock.withLock {
+        values.clear()
+        unitFocal = null
+        generation++
+        arrived.signalAll()
+    }
+
+    fun record(time: Long, mm: Float?, zoom: Float?, crop: Rect?) = lock.withLock {
+        values[time] = Reading(mm, zoom, crop)
+        if (values.size > 32) values.remove(values.keys.first())
+        arrived.signalAll()
+    }
+
+    fun effectiveFocal(time: Long, requested: Float, width: Int, height: Int,
+        ratioControl: Boolean, singleFocal: Float?): Float? = lock.withLock {
+        val binding = generation
+        var remaining = waitNs
+        while (time !in values && remaining > 0L) {
+            try {
+                remaining = arrived.awaitNanos(remaining)
+                if (generation != binding) return null
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+        }
         val frame = values[time] ?: return null
         val applied = frame.zoom?.takeIf { ratioControl } ?: frame.crop?.let { crop ->
-            minOf(active.width().toFloat()/crop.width(), active.height().toFloat()/crop.height())
+            minOf(width.toFloat()/crop.width(), height.toFloat()/crop.height())
         } ?: 1f
         if (abs(applied-1f) < 0.01f && frame.mm != null) unitFocal = frame.mm
-        return zoomedFocal(unitFocal ?: singleFocal, applied, requested)
+        zoomedFocal(unitFocal ?: singleFocal, applied, requested)
     }
 }
 

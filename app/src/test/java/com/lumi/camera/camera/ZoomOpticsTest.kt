@@ -3,6 +3,8 @@ package com.lumi.camera.camera
 import com.lumi.camera.guidance.*
 import com.lumi.camera.ui.dragWheel
 import com.lumi.camera.ui.wheelStop
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.tan
@@ -61,6 +63,63 @@ class ZoomOpticsTest {
         assertNull(zoomedFocal(null, 2f, 2f))
         assertNull(zoomedFocal(5f, Float.NaN, 2f))
         assertNull(zoomedFocal(5f, 2f, Float.NaN))
+    }
+
+    private fun pendingFocalReading(action: (FrameFocals, Thread) -> Unit): Pair<Float?, Boolean> {
+        val focals = FrameFocals(waitNs = TimeUnit.SECONDS.toNanos(5))
+        val lookup = FutureTask {
+            val reading = focals.effectiveFocal(100L, 2f, 640, 480, true, 5f)
+            reading to Thread.currentThread().isInterrupted
+        }
+        val worker = Thread(lookup).apply { start() }
+        try {
+            val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (worker.state != Thread.State.TIMED_WAITING && !lookup.isDone && System.nanoTime() < until) {
+                Thread.sleep(1)
+            }
+            assertEquals(Thread.State.TIMED_WAITING, worker.state)
+            action(focals, worker)
+            return lookup.get(2, TimeUnit.SECONDS)
+        } finally {
+            worker.interrupt()
+            worker.join(2000)
+        }
+    }
+
+    @Test fun aDelayedFocalReadingOnlyUnblocksTheIdenticalCameraTimestamp() {
+        val result = pendingFocalReading { focals, _ ->
+            focals.record(101L, 9f, 1f, null)
+            focals.record(100L, 5f, 2f, null)
+        }
+        assertEquals(10f to false, result)
+    }
+
+    @Test fun resetAndInterruptionCancelPendingFramesEvenIfTheNextCameraReusesTheirTimestamp() {
+        val reset = pendingFocalReading { focals, _ ->
+            focals.reset()
+            focals.record(100L, 5f, 2f, null)
+        }
+        assertEquals(null to false, reset)
+        val interrupted = pendingFocalReading { _, worker -> worker.interrupt() }
+        assertEquals(null to true, interrupted)
+    }
+
+    @Test fun missingOrMismatchedOpticsExpireWithoutBorrowingAnAdjacentFrame() {
+        val focals = FrameFocals()
+        fun read(ts: Long, requested: Float = 1f) = focals.effectiveFocal(ts, requested, 640, 480, true, null)
+        focals.record(5, 5f, 1f, null)
+        assertEquals(5f, read(5)!!, .0001f)
+        assertNull(read(6))
+        assertNull(read(5, 2f))
+        focals.record(7, 10f, 2f, null)
+        assertEquals(10f, read(7, 2f)!!, .0001f)
+        focals.reset()
+        assertNull(read(7, 2f))
+        focals.record(8, 10f, 2f, null)
+        assertNull(read(8, 2f))
+        for (t in 9L..41L) focals.record(t, 5f, 1f, null)
+        assertNull(read(9))
+        assertEquals(5f, read(10)!!, .0001f)
     }
 
     @Test fun theSameRotationMovesTheRingTwiceAsFarAtDoubleZoom() {

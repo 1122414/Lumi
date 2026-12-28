@@ -311,9 +311,10 @@ internal class CompositionAnalyzer(
             val result = try {
                 val pose = poses.at(captured)
                 val lens = optics.lens(image, frame, expectedZoom)
-                if (pose == null || lens == null || analyzeStartNs - captured !in 0..RotationGuidance.FRESH_NS) empty else {
+                val pairedNs = SystemClock.elapsedRealtimeNanos()
+                if (pose == null || lens == null || pairedNs - captured !in 0..RotationGuidance.FRESH_NS) empty else {
                     val token = pendingFrame.forCapture(captured)?.takeIf {
-                        pendingFrame.claim(it, captured, analyzeStartNs)
+                        pendingFrame.claim(it, captured, pairedNs)
                     }
                     request = token
                     if (token != null) copyImage()
