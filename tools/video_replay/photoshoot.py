@@ -95,6 +95,44 @@ def check_locks(screens, marks):
     return results
 
 
+def outline_continuity(events, clock, marks):
+    """Measure app visibility only. Independent screenshots still judge identity and bounds."""
+    ticks = sorted(marks, key=lambda t: t["at"])
+    positive = [i for i, t in enumerate(ticks) if t["box"] is not None]
+    if len(positive) < 2 or positive[-1] - positive[0] + 1 != len(positive):
+        return None
+    start, stop = [round(ticks[i]["at"] * 1000) for i in (positive[0], positive[-1])]
+    edges = []
+    for line in events:
+        match = re.search(r"\bLumiGuidance\s*:\s*visible=(true|false) seq=(\d+)\b", line)
+        if not match:
+            continue
+        at = round((float(line.split()[0]) - clock) * 1000)
+        visible = match[1] == "true"
+        if int(match[2]) != len(edges) + 1 or (edges and (edges[-1][0] > at or edges[-1][1] == visible)):
+            return None
+        edges.append((at, visible))
+    if not edges or edges[0][0] > start:
+        return None
+    gaps = []
+    visible = False
+    previous = start
+    for at, state in edges:
+        if at <= start:
+            visible = state
+            continue
+        if at >= stop:
+            break
+        if not visible and at > previous:
+            gaps.append([previous, at])
+        previous, visible = at, state
+    if not visible:
+        gaps.append([previous, stop])
+    durations = [b - a for a, b in gaps]
+    return dict(windowMs=stop - start, visibleMs=stop - start - sum(durations),
+                longestGapMs=max(durations, default=0), gapsMs=gaps)
+
+
 def manual_previews(times, snapshot, press):
     # A slow first PNG must not postpone the second request or the shutter.
     with ThreadPoolExecutor(max_workers=2) as workers:
@@ -295,11 +333,12 @@ def play(adb, port, movie, folder, case, entry, *, release=False, viewport=relea
     adb("shell", "am", "force-stop", replay.PACKAGE)
     # Guidance transitions are throttled in the app. Missing log entries do not prove absence.
     hits = [dict(at=round(float(l.split()[0]) - clock, 3), ready="ready=true" in l, outline="outline=true" in l)
-            for l in events if "LumiGuidance" in l]
+            for l in events if "LumiGuidance" in l and "outline=" in l]
     warnings = release_replay.vision_warnings(logs) if release else []
     result = dict(key=key, mode=mode, sourceSha256=entry.get("sourceSha256"), videoSha256=sha256(movie),
                 action=actions, lead=LEAD, end=round(end, 3), clock=clock, screens=screens, guide=hits,
                 lockChecks=check_locks(screens, entry.get("lockChecks", [])),
+                outlineContinuity=None if release else outline_continuity(events, clock, entry.get("lockChecks", [])),
                 ready=any(h["ready"] for h in hits), **capture_checks(logs),
                 staged=sum(s.startswith("lumi_auto_") for s in staged),
                 **log_failures(logs, warnings), sampleCount=len(after - before),

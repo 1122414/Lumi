@@ -512,7 +512,20 @@ internal class CameraSession(
     var poseSelection = PoseSelection()
         private set
 
-    private fun publishViewfinder(frame: Viewfinder) {
+    private var loggedVisible: Boolean? = null
+    private var visibleSequence = 0
+
+    private fun publishViewfinder(frame: Viewfinder, hiddenReason: String = "idle") {
+        if (BuildConfig.DEBUG) {
+            // Run.trace throttles readiness chatter. Preserve every outline transition,
+            // including gaps shorter than 500 ms and frames published with no active run.
+            val visible = !frame.subjectLost && frame.outline.any { it != null }
+            if (visible != loggedVisible) {
+                loggedVisible = visible
+                val reason = if (visible) "visible" else hiddenReason
+                Log.d("LumiGuidance", "visible=$visible seq=${++visibleSequence} reason=$reason")
+            }
+        }
         val ids = poseMemberIds()
         val trackedGeneration = observer?.subject?.takeIf { ids.isEmpty() &&
             run?.target?.outline?.person == true }?.generation
@@ -1508,7 +1521,16 @@ internal class CameraSession(
             poseGender = active?.target?.poseGender,
             poseOptions = active?.target?.poseOptions.orEmpty(),
             subjectLabel = active?.subjectName ?: identified?.name,
-        ))
+        ), hiddenReason = if (!BuildConfig.DEBUG) "" else when {
+            outlineSource == null -> "noOutline"
+            lostInView -> "lost"
+            stalePortrait -> "staleObservation"
+            staleMatch -> "staleMatch"
+            hideOutline -> "unconfirmed"
+            pose == null -> "noPose"
+            lens == null -> "noLens"
+            else -> "projection"
+        })
     }
 
     private fun startGuide(target: RememberedComposition, reason: String? = null, subjectName: String? = null,

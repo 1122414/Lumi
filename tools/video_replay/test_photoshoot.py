@@ -10,7 +10,8 @@ import cv2
 import numpy as np
 
 from photoshoot import (
-    capture_checks, check_locks, failures, log_failures, manual_previews, published_photos, read_case, save_preview, timeline,
+    capture_checks, check_locks, failures, log_failures, manual_previews, outline_continuity,
+    published_photos, read_case, save_preview, timeline,
 )
 import release_replay
 import replay
@@ -60,6 +61,23 @@ class PhotoshootTest(unittest.TestCase):
                 read_case(self.folder, "model", dict(self.entry, lockChecks=marks))
         with self.assertRaises(ValueError):
             check_locks([], [valid])
+
+    def test_continuity_measures_short_gaps_clipped_to_the_annotated_window(self):
+        marks = [dict(at=t, box=True) for t in (6.6, 8, 9.5)] + [dict(at=11, box=None)]
+        events = [f"{t} 1 1 D LumiGuidance: visible={state} seq={i}" for i, (t, state) in enumerate([
+            (100, "false"), (106.7, "true"), (107.5, "false"), (107.58, "true"),
+            (109.32, "false"), (110, "true")], 1)]
+        expected = dict(windowMs=2900, visibleMs=2540, longestGapMs=180,
+                        gapsMs=[[6600, 6700], [7500, 7580], [9320, 9500]])
+        self.assertEqual(expected, outline_continuity(events, 100, marks))
+        self.assertIsNone(outline_continuity(events[1:], 100, marks))
+        self.assertIsNone(outline_continuity(events[:2] + events[3:], 100, marks))
+        self.assertIsNone(outline_continuity([events[0], events[1], events[2].replace("107.5", "104")], 100, marks))
+        self.assertIsNone(outline_continuity(["105 D LumiGuidance: outline=true"], 100, marks))
+        self.assertIsNone(outline_continuity(events, 100, marks + [dict(at=12.5, box=True)]))
+        self.assertIsNone(outline_continuity(events, 100, [marks[-1]]))
+        self.assertEqual(0, outline_continuity(events[:1], 100, marks)["visibleMs"])
+        self.assertEqual(2900, outline_continuity(["105 D LumiGuidance: visible=true seq=1"], 100, marks)["visibleMs"])
 
     def test_visible_dashes_follow_the_same_subject_in_each_viewport(self):
         for view in release_replay.VIEWPORTS.values():
