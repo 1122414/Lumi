@@ -1211,7 +1211,7 @@ private fun CameraScreen(
                                 )
                             }
                         }
-                        displayedBanner != null -> ViewfinderGuidancePill(banner = displayedBanner)
+                        displayedBanner != null -> ViewfinderGuidancePill(displayedBanner, frame.guideId)
                         onboardingFlow.step == OnboardingStep.WELCOME && bound && !anyDialogOpen &&
                             !aiMenuOpen && !quickControlsOpen && activeTray == BottomTray.NONE &&
                             !frame.hasTarget && countdownRemaining == 0 && !referenceState.hasReference &&

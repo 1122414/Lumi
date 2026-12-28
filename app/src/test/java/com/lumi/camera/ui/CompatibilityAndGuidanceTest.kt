@@ -267,8 +267,11 @@ class CompatibilityAndGuidanceTest {
             mode: ProactivityMode = ProactivityMode.MANUAL) = resolveGuidanceBanner(
                 frame, true, front, null, false, false, mode, 1000f, 1000f, preset)
         assertEquals(tip.tip, show(manual)?.subtitle)
+        assertEquals("机位建议", show(manual)?.optionalTip)
+        assertEquals("可以拍", show(manual)?.text)
         assertEquals(true, show(manual)?.ready)
         assertEquals(tip.hint, show(manual.copy(ready = false))?.subtitle)
+        assertNull(show(manual.copy(ready = false))?.optionalTip)
         assertNull(show(manual, front = true)?.subtitle)
         assertNull(show(manual, preset = CompositionPreset.LOW_ANGLE)?.subtitle)
         assertNull(show(manual, mode = ProactivityMode.QUIET)?.subtitle)
@@ -283,11 +286,29 @@ class CompatibilityAndGuidanceTest {
         val frame = Viewfinder(hasTarget = true, ring = Point(500f,500f), ready = true,
             portraitCount = 1, lightGuidance = light)
         assertEquals(light.photographerTip, stepBanner(frame, fired = true)?.subtitle)
+        assertEquals("用光建议", stepBanner(frame, fired = true)?.optionalTip)
+        assertNull(stepBanner(frame)?.optionalTip)
+        val refining = stepBanner(frame.copy(isOfflineBaseline = true), "正在云端精修构图…", fired = true)
+        assertNull(refining?.optionalTip)
+        assertEquals("云端精修中…", refining?.subtitle)
         assertNull(stepBanner(frame)?.subtitle)
         assertNull(stepBanner(frame.copy(autoShotPending = true))?.subtitle)
         assertNull(stepBanner(frame.copy(subjectLost = true), fired = true)?.subtitle)
         assertNull(stepBanner(frame.copy(ready = false, ring = Point(130f,500f)))?.subtitle)
         assertNull(stepBanner(frame.copy(incompleteGroup = true), fired = true)?.subtitle)
+    }
+
+    @Test fun optionalAdviceDisappearsWhenTheMeteringSampleIsMissingAndReturnsOnTheNextReading() {
+        val light = LightFinder.analyze(LightSample(160,160,160,160,160, -70, hasFace = true))
+        val frame = Viewfinder(hasTarget = true, ring = Point(500f,500f), ready = true, portraitCount = 1)
+        val plain = stepBanner(frame, fired = true)
+        val advice = stepBanner(frame.copy(lightGuidance = light), fired = true)
+        val stable = GuidanceBannerStabilizer()
+        assertEquals(advice, stable.update(advice, 0))
+        assertEquals(plain, stable.update(plain, 100))
+        assertEquals(advice, stable.update(advice, 200))
+        assertEquals(plain, stable.update(plain, 300))
+        assertEquals("构图就绪 · 稳住自动拍", stable.update(stepBanner(frame), 400)?.text)
     }
 
     @Test fun oneInstructionAtATimeAndStopTurningAsSoonAsTheTargetIsReached() {

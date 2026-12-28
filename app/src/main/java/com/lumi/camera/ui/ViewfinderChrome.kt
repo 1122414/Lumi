@@ -59,6 +59,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -116,6 +117,7 @@ internal data class GuidanceBanner(
     val subtle: Boolean = false,
     val action: GuideAction? = null,
     val arrowDegrees: Float? = null,
+    val optionalTip: String? = null,
 )
 
 /**
@@ -162,7 +164,8 @@ internal class GuidanceBannerStabilizer {
     }
 
     private fun isUrgentTransition(prev: GuidanceBanner, candidate: GuidanceBanner): Boolean {
-        return candidate.ready != prev.ready || candidate.action != prev.action ||
+        // The directional hold must not retain expired advice or hide a switch to auto-shoot.
+        return candidate.ready || prev.ready || candidate.action != prev.action ||
             prev.subtle ||
             candidate.subtle ||
             isStatusText(prev.text) ||
@@ -332,8 +335,11 @@ internal fun resolveGuidanceBanner(
         )
         recommendationStatus != null -> GuidanceBanner(recommendationStatus)
         frame.ready && autoShoot && !autoShotFired -> GuidanceBanner("构图就绪 · 稳住自动拍", ready = true)
-        frame.ready -> GuidanceBanner(if (canGuide && liveTip != null) "构图已齐 · 可以拍" else "稳住 · 可以拍",
-            subtitle = liveTip.takeIf { canGuide }, ready = true)
+        frame.ready && canGuide && liveTip != null -> GuidanceBanner(
+            "可以拍", subtitle = liveTip, ready = true,
+            optionalTip = if (!preferLight && viewpoint != null) "机位建议" else "用光建议",
+        )
+        frame.ready -> GuidanceBanner("稳住 · 可以拍", ready = true)
         frame.viewpointDrifted -> GuidanceBanner("回到刚才的拍摄角度")
         frame.evidence == GuideEvidence.RETURN_DIRECTION -> GuidanceBanner("转回推荐构图方向")
         frame.hasTarget && frame.ring == null -> GuidanceBanner("正在找回主体")
@@ -351,15 +357,27 @@ internal fun resolveGuidanceBanner(
 }
 
 @Composable
-internal fun ViewfinderGuidancePill(banner: GuidanceBanner) {
+internal fun ViewfinderGuidancePill(banner: GuidanceBanner, guideId: Long) {
     val borderColor = when {
         banner.ready -> LumiColors.Emerald.copy(alpha = 0.72f)
         banner.subtle -> LumiColors.Hairline
         else -> LumiColors.HairlineStrong
     }
     val dotColor = if (banner.ready) LumiColors.Emerald else LumiColors.Ivory
+    val topic = banner.optionalTip
+    // A frame without a metered face has no tip. Keep only the user's choice,
+    // so a fresh tip for this guide can reopen without replaying old advice.
+    var expandedTopic by remember(guideId) { mutableStateOf<String?>(null) }
+    val expanded = topic != null && expandedTopic == topic
+    val shape = RoundedCornerShape(20.dp)
+    val interaction = if (topic == null) Modifier else Modifier.clip(shape)
+        .semantics { stateDescription = if (expanded) "已展开" else "已收起" }
+        .clickable(role = Role.Button, onClickLabel = if (expanded) "收起$topic" else "展开$topic") {
+            expandedTopic = if (expanded) null else topic
+        }
     Surface(
-        shape = RoundedCornerShape(20.dp),
+        modifier = interaction,
+        shape = shape,
         color = LumiColors.GlassDark,
         border = BorderStroke(1.dp, borderColor),
     ) {
@@ -399,24 +417,42 @@ internal fun ViewfinderGuidancePill(banner: GuidanceBanner) {
                 }
             }
             Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                Text(
-                    text = banner.text,
-                    color = LumiColors.TextPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                banner.subtitle?.let { sub ->
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Text(
+                        text = banner.text,
+                        color = LumiColors.TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (topic != null) {
+                        Text(topic, color = LumiColors.Ivory, fontSize = 11.sp, maxLines = 1)
+                        DisclosureChevron(expanded)
+                    }
+                }
+                banner.subtitle?.takeIf { topic == null || expanded }?.let { sub ->
                     Text(
                         text = sub,
                         color = LumiColors.Ivory.copy(alpha = 0.88f),
-                        fontSize = 10.sp,
-                        maxLines = 1,
+                        fontSize = if (topic == null) 10.sp else 12.sp,
+                        maxLines = if (topic == null) 1 else 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DisclosureChevron(expanded: Boolean) {
+    Canvas(Modifier.size(10.dp)) {
+        rotate(if (expanded) 180f else 0f) {
+            val tip = Offset(center.x, size.height * .72f)
+            val stroke = 1.5.dp.toPx()
+            drawLine(LumiColors.TextPrimary, Offset(.1f * size.width, size.height * .32f), tip, stroke, StrokeCap.Round)
+            drawLine(LumiColors.TextPrimary, Offset(.9f * size.width, size.height * .32f), tip, stroke, StrokeCap.Round)
         }
     }
 }
@@ -726,12 +762,7 @@ internal fun SubjectPicker(
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text("换主角", color = LumiColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                Canvas(Modifier.size(10.dp)) {
-                    val tip = Offset(center.x, size.height * .72f)
-                    val stroke = 1.5.dp.toPx()
-                    drawLine(LumiColors.TextPrimary, Offset(.1f * size.width, size.height * .32f), tip, stroke, StrokeCap.Round)
-                    drawLine(LumiColors.TextPrimary, Offset(.9f * size.width, size.height * .32f), tip, stroke, StrokeCap.Round)
-                }
+                DisclosureChevron(expanded)
             }
         }
         DropdownMenu(
