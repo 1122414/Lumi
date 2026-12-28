@@ -941,7 +941,9 @@ private fun CameraScreen(
         val compactTools = bound && zoom.max > zoom.min &&
             (zoom.keyRatios.size >= 3 || maxWidth < 340.dp * fontScale)
 
-        val isFullBleed = controlsState.aspectRatio == CaptureAspectRatio.FULL
+        val available = constraints
+        val behindToolbar = controlsState.aspectRatio == CaptureAspectRatio.FULL ||
+            controlsState.aspectRatio == CaptureAspectRatio.RATIO_9_16
         val viewfinderModifier = when (controlsState.aspectRatio) {
             CaptureAspectRatio.FULL -> Modifier.fillMaxSize()
             CaptureAspectRatio.RATIO_9_16 -> Modifier
@@ -1157,9 +1159,9 @@ private fun CameraScreen(
             Column(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .then(if (isFullBleed) Modifier.statusBarsPadding() else Modifier)
+                    .then(if (behindToolbar) Modifier.statusBarsPadding() else Modifier)
                     .padding(
-                        top = if (isFullBleed) 50.dp else 12.dp,
+                        top = if (behindToolbar) 50.dp else 12.dp,
                         start = 16.dp,
                         end = if (referenceState.hasReference) 74.dp else 16.dp,
                     ),
@@ -1172,7 +1174,7 @@ private fun CameraScreen(
                         timer = timerOption,
                         onSelectAspectRatio = { nextRatio ->
                             uiPrefs.edit().putString("aspect_ratio", nextRatio.wire).apply()
-                            session.setAspectRatio(nextRatio)
+                            session.setAspectRatio(nextRatio, available.maxWidth, available.maxHeight)
                         },
                         onSelectTimer = { nextTimer ->
                             timerOption = nextTimer
@@ -1249,8 +1251,8 @@ private fun CameraScreen(
                     onOpenSheet = { referenceDialogOpen = true },
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .then(if (isFullBleed) Modifier.statusBarsPadding() else Modifier)
-                        .padding(end = 10.dp, top = if (isFullBleed) 50.dp else 10.dp),
+                        .then(if (behindToolbar) Modifier.statusBarsPadding() else Modifier)
+                        .padding(end = 10.dp, top = if (behindToolbar) 50.dp else 10.dp),
                 )
             }
         }

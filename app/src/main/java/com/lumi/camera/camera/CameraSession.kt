@@ -1893,13 +1893,16 @@ internal class CameraSession(
         return flashOption
     }
 
-    fun setAspectRatio(next: CaptureAspectRatio) {
+    fun setAspectRatio(next: CaptureAspectRatio, availableWidth: Int, availableHeight: Int) {
         if (aspectRatio == next) return
         releaseBinding()
         aspectRatio = next
         publishControlsState()
-        // The next layout supplies the new viewport. Also handle modes with equal dimensions.
-        view.postOnAnimation { if (!disposed) bind() }
+        // FULL has no fixed ratio for bind() to validate. Let the layout listener
+        // bind it at the new size, unless the previous preview already fills it.
+        if (next == CaptureAspectRatio.FULL &&
+            (view.width != availableWidth || view.height != availableHeight)) return
+        view.postOnAnimation { if (!disposed && binding == null) bind() }
     }
 
     private fun captureAxes(rotation: Int = binding?.rotation ?: 0) =
