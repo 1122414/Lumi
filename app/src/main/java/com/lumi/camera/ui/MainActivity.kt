@@ -91,8 +91,6 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
@@ -156,8 +154,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.offset
-import androidx.compose.ui.unit.IntOffset
 import com.lumi.camera.observability.DebugSampleStore
 import com.lumi.camera.observability.DiscomfortTag
 import com.lumi.camera.observability.LumiTelemetry
@@ -345,7 +341,7 @@ private fun CameraScreen(
     var diagnosticOpen by remember { mutableStateOf(false) }
     var quickControlsOpen by remember { mutableStateOf(false) }
     var activeTray by remember { mutableStateOf(BottomTray.NONE) }
-    var showGrid by remember { mutableStateOf(uiPrefs.getBoolean("show_grid", true)) }
+    var showGrid by remember { mutableStateOf(uiPrefs.getBoolean("show_grid", false)) }
     var showPoseSilhouette by remember { mutableStateOf(uiPrefs.getBoolean("show_pose_silhouette", true)) }
     var preferredSinglePoseGroup by remember {
         mutableStateOf(PoseSubjectGroup.parse(uiPrefs.getString("pose_group", null)) ?: PoseSubjectGroup.FEMALE)
@@ -499,7 +495,8 @@ private fun CameraScreen(
             owner,
             { next ->
                 frame = next
-                if (next.ring != null || !next.hasTarget) paintRing = next.ring
+                if (next.subjectLost || next.subjectTentative || !next.hasTarget) paintRing = null
+                else if (next.ring != null) paintRing = next.ring
             },
             { available ->
                 bound = available
@@ -795,7 +792,7 @@ private fun CameraScreen(
             settled = true
         }
     }
-    val showRing = frame.ring != null && !(frame.merged && settled)
+    val showRing = !frame.subjectLost && !frame.subjectTentative && frame.ring != null && !(frame.merged && settled)
     val ringAlpha by animateFloatAsState(
         if (showRing) 1f else 0f,
         if (showRing) snap() else tween(120),
@@ -913,17 +910,15 @@ private fun CameraScreen(
             poseIndex += 1
         }
     }
-    val hasPortraitContext = frame.liveFaceCount > 0 ||
-        lens.front ||
-        frame.poseSilhouette != null ||
-        !frame.referenceGuidance?.poseCue.isNullOrBlank() ||
-        activeAiOptions.isNotEmpty() ||
-        activeTray == BottomTray.POSE
-    val displayedPoseSilhouette = if (!showPoseSilhouette || frame.subjectLost) {
+    val poseRequested = activeTray == BottomTray.POSE || poseIndex > 0 || manualPoseGroup != null ||
+        manualPoseScene != null || selectedAiOption != null || !frame.referenceGuidance?.poseCue.isNullOrBlank()
+    val hasPortraitContext = poseRequested && (frame.liveFaceCount > 0 || lens.front ||
+        frame.poseSilhouette != null || cloudPoseCue != null || activeTray == BottomTray.POSE)
+    val displayedPoseSilhouette = if (!hasPortraitContext || !showPoseSilhouette || frame.subjectLost || frame.subjectTentative) {
         null
     } else if (selectedAiOption != null) {
         selectedAiOption.silhouette
-    } else if (activeTray == BottomTray.POSE || poseIndex > 0 || manualPoseScene != null) {
+    } else if (activeTray == BottomTray.POSE || poseIndex > 0 || manualPoseGroup != null || manualPoseScene != null) {
         activeCatalogPose.silhouette
     } else {
         frame.poseSilhouette
@@ -968,11 +963,35 @@ private fun CameraScreen(
                 state = referenceState,
                 modifier = Modifier.matchParentSize(),
             )
+        }
 
+        // Put the control scrims beneath the tracking marks in every aspect ratio.
+        Spacer(Modifier.align(Alignment.TopCenter).fillMaxWidth()
+            .background(Brush.verticalGradient(listOf(Color(0xA809090B), Color(0x4E09090B), Color.Transparent)))
+            .statusBarsPadding().height(48.dp))
+        Spacer(Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+            .background(Brush.verticalGradient(
+                0f to Color.Transparent,
+                .22f to Color(0x6609090B),
+                .60f to Color(0xB409090B),
+                1f to Color(0xD809090B),
+            ))
+            .navigationBarsPadding().height(188.dp))
+
+        Box(viewfinderModifier) {
             Canvas(
                 Modifier
                     .matchParentSize()
                     .clipToBounds()
+                    .semantics {
+                        contentDescription = when {
+                            frame.subjectLost -> "未检测到主体"
+                            frame.subjectTentative -> "正在确认主体"
+                            frame.outline.any { it != null } -> "已锁定${frame.subjectLabel ?: "主体"}"
+                            proactivityMode == ProactivityMode.QUIET -> "安静模式，轻点对焦"
+                            else -> "取景器，轻点对焦，长按选择主体"
+                        }
+                    }
                     .pointerInput(session) {
                         detectTapGestures(
                             onPress = { offset ->
@@ -1023,32 +1042,11 @@ private fun CameraScreen(
                 drawCloseupFrames(frame.closeups)
                 drawCandidateBrackets(frame.candidates)
                 frame.tapPoint?.let { tap -> drawTapReticle(tap) }
-                val points = frame.outline
-                if (points.isNotEmpty()) {
-                    val path = Path()
-                    val gap = points.indexOf(null)
-                    var drawing = false
-                    for (i in points.indices) {
-                        val p = points[(i + gap + 1) % points.size]
-                        if (p == null) drawing = false
-                        else if (drawing) path.lineTo(p.x, p.y)
-                        else {
-                            path.moveTo(p.x, p.y)
-                            drawing = true
-                        }
-                    }
-                    if (gap == -1) path.close()
-                    drawPath(
-                        path,
-                        Color(0xFF46A9FF),
-                        style = Stroke(
-                            width = 2.dp.toPx(),
-                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx())),
-                        ),
-                    )
-                }
+                if (!frame.subjectLost) drawSubjectLock(frame.outline, frame.measuredContour)
                 val mid = center
-                frame.rollDeg?.let { roll ->
+                frame.rollDeg?.takeIf { !frame.subjectLost && !frame.subjectTentative &&
+                    (showGrid || showRing || proactivityMode == ProactivityMode.QUIET ||
+                        abs(it) > PoseGuidance.READY_MAX_ROLL_DEG) }?.let { roll ->
                     rotate(DeviceOrientationHelper.toUiIconRotation(deviceBucketDeg), mid) { drawHorizonLevel(mid, roll) }
                 }
                 paintRing?.takeIf { ringAlpha > 0f }?.let {
@@ -1064,33 +1062,7 @@ private fun CameraScreen(
                     drawLine(green, mid, ring, 1.4.dp.toPx(), alpha = ringAlpha)
                     drawCircle(green, radius, ring, alpha = ringAlpha, style = Stroke(2.2.dp.toPx()))
                 }
-                drawCircle(Color.White.copy(alpha = 0.9f), 2.5.dp.toPx(), mid)
-            }
-
-            // Phase 3.1: Transparent subject tag anchored at the top-left of the active outline
-            // so the user immediately sees which subject & category Lumi locked onto.
-            val subjectLabel = frame.subjectLabel?.takeIf { it.isNotBlank() }
-            if (subjectLabel != null && frame.outline.isNotEmpty() && viewfinderWidthPx > 0 && viewfinderHeightPx > 0) {
-                val nonNullPts = frame.outline.filterNotNull()
-                if (nonNullPts.isNotEmpty()) {
-                    val anchorX = nonNullPts.minOf { it.x }.coerceIn(12f, (viewfinderWidthPx - 120f).coerceAtLeast(12f))
-                    val anchorY = (nonNullPts.minOf { it.y } - 34f).coerceIn(72f, (viewfinderHeightPx - 80f).coerceAtLeast(72f))
-                    Surface(
-                        modifier = Modifier.offset { IntOffset(anchorX.toInt(), anchorY.toInt()) },
-                        shape = RoundedCornerShape(8.dp),
-                        color = Color(0xB809090B),
-                        border = BorderStroke(1.dp, Color(0xAA46A9FF)),
-                    ) {
-                        Text(
-                            text = "主角 · $subjectLabel",
-                            color = Color(0xFFEAF4FF),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
-                    }
-                }
+                if (showRing) drawCircle(Color.White.copy(alpha = 0.9f), 2.5.dp.toPx(), mid)
             }
 
             focusTap?.let { activeFocus ->
@@ -1238,7 +1210,7 @@ private fun CameraScreen(
                 }
                 val beyondTip = frame.referenceGuidance?.beyondTip
                 when {
-                    displayedBanner?.action != null || frame.autoShotPending -> Unit
+                    displayedBanner?.action != null || frame.autoShotPending || frame.subjectLost || frame.subjectTentative -> Unit
                     frame.confirmBackground -> {
                         androidx.compose.material3.TextButton(onClick = { session.confirmBackground(frame.guideId) }) {
                             Text("已检查背景", color = LumiColors.Ivory)
@@ -1276,15 +1248,6 @@ private fun CameraScreen(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        listOf(
-                            Color(0xA809090B),
-                            Color(0x4E09090B),
-                            Color.Transparent,
-                        ),
-                    ),
-                )
                 .statusBarsPadding(),
         ) {
             Row(
@@ -1511,19 +1474,11 @@ private fun CameraScreen(
             }
         }
 
-        // Layer 3: Scheme 2 Seamless Translucent Gradient Bottom Control Deck (floats directly on full-bleed preview)
+        // Controls float above the live view and its tracking marks.
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .background(
-                    Brush.verticalGradient(
-                        0.0f to Color.Transparent,
-                        0.22f to Color(0x6609090B),
-                        0.60f to Color(0xB409090B),
-                        1.0f to Color(0xD809090B),
-                    ),
-                )
                 .navigationBarsPadding()
                 .padding(top = 18.dp, bottom = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -1567,11 +1522,12 @@ private fun CameraScreen(
                             }
                         }
                     }
-                    frame.subjectChoices.size >= 2 -> {
-                        SubjectChoiceStrip(
+                    frame.subjectChoices.size >= 2 && !frame.subjectLost -> {
+                        SubjectPicker(
+                            guideId = frame.guideId,
                             choices = frame.subjectChoices,
                             onSelect = session::selectSubjectCandidate,
-                            modifier = Modifier.padding(horizontal = 14.dp),
+                            modifier = Modifier.align(Alignment.End).padding(end = 14.dp),
                         )
                     }
                     frame.closeups.isNotEmpty() -> {
@@ -1598,7 +1554,7 @@ private fun CameraScreen(
                             }
                         }
                     }
-                    hasPortraitContext && !frame.subjectLost -> {
+                    hasPortraitContext && !frame.subjectLost && !frame.subjectTentative -> {
                         PoseCoachPill(
                             group = activePoseGroup,
                             cue = effectivePoseCue,
@@ -1647,7 +1603,7 @@ private fun CameraScreen(
 
                 val poseActive = activeTray == BottomTray.POSE
                 SlimToolChip(
-                    label = "摆姿·${activePoseGroup.shortLabel}",
+                    label = "摆姿",
                     active = poseActive,
                     onClick = {
                         activeTray = if (activeTray == BottomTray.POSE) BottomTray.NONE else BottomTray.POSE
@@ -2107,7 +2063,7 @@ private fun SlimToolChip(
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(14.dp),
-        color = if (active) LumiColors.IvoryMuted else Color(0x2809090B),
+        color = if (active) LumiColors.IvoryMuted else Color(0x9209090B),
         border = BorderStroke(
             width = 1.dp,
             color = if (active) LumiColors.Ivory.copy(alpha = 0.65f) else LumiColors.Hairline,

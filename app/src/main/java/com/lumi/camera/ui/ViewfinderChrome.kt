@@ -31,12 +31,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,6 +52,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -93,12 +98,23 @@ internal fun Viewfinder.poseGroupForTarget(preferredSingle: PoseSubjectGroup): P
 
 internal enum class GuideAction { PAN, HEIGHT, STEADY, STEP, ZOOM }
 
+internal enum class CameraMove(val cue: String, val degrees: Float?) {
+    LEFT("镜头向左转一点", 180f),
+    RIGHT("镜头向右转一点", 0f),
+    UP("镜头向上抬一点", -90f),
+    DOWN("镜头向下压一点", 90f),
+    ALIGN("微调对准绿环", null);
+
+    fun previewAngle(axes: CaptureAxes) = degrees?.let { (it + 90f * axes.turns + 360f) % 360f }
+}
+
 internal data class GuidanceBanner(
     val text: String,
     val subtitle: String? = null,
     val ready: Boolean = false,
     val subtle: Boolean = false,
     val action: GuideAction? = null,
+    val arrowDegrees: Float? = null,
 )
 
 /**
@@ -176,28 +192,32 @@ internal class GuidanceBannerStabilizer {
     }
 }
 
-internal fun directionalMoveCue(
+internal fun cameraMove(
     ring: Point?,
     viewWidthPx: Float,
     viewHeightPx: Float,
     axes: CaptureAxes = CaptureAxes(),
-): String? {
-    if (ring == null || viewWidthPx <= 0f || viewHeightPx <= 0f) return null
+): CameraMove? {
+    if (ring == null || !ring.x.isFinite() || !ring.y.isFinite() ||
+        !viewWidthPx.isFinite() || !viewHeightPx.isFinite() || viewWidthPx <= 0f || viewHeightPx <= 0f) return null
     val photo = axes.point(Uv(ring.x.toDouble() / viewWidthPx, ring.y.toDouble() / viewHeightPx))
     val dx = photo.x - 0.5
     val dy = photo.y - 0.5
     val absX = abs(dx)
     val absY = abs(dy)
-    if (absX < 0.045f && absY < 0.045f) return "微调对准绿环"
+    if (absX < 0.045f && absY < 0.045f) return CameraMove.ALIGN
     return if (absX >= absY) {
-        if (dx > 0f) "镜头向右转一点" else "镜头向左转一点"
+        if (dx > 0f) CameraMove.RIGHT else CameraMove.LEFT
     } else {
-        if (dy < 0f) "镜头向上抬一点" else "镜头向下压一点"
+        if (dy < 0f) CameraMove.UP else CameraMove.DOWN
     }
 }
 
+internal fun directionalMoveCue(ring: Point?, viewWidthPx: Float, viewHeightPx: Float, axes: CaptureAxes = CaptureAxes()) =
+    cameraMove(ring, viewWidthPx, viewHeightPx, axes)?.cue
+
 internal fun Viewfinder.guidanceStep(): StepProgress? {
-    if (!hasTarget || ring == null || autoShotPending || subjectLost || viewpointDrifted ||
+    if (!hasTarget || ring == null || autoShotPending || subjectLost || subjectTentative || viewpointDrifted ||
         evidence == GuideEvidence.RETURN_DIRECTION || suggestedZoom != null || confirmBackground
     ) return null
     return stepProgress
@@ -261,7 +281,8 @@ internal fun resolveGuidanceBanner(
             else -> null
         }
     }
-    val moveCue = directionalMoveCue(frame.ring, viewWidthPx, viewHeightPx, frame.axes)
+    val move = cameraMove(frame.ring, viewWidthPx, viewHeightPx, frame.axes)
+    val moveCue = move?.cue
     val step = frame.guidanceStep()?.takeUnless { it.satisfied }
     val cloudRefining = recommendationStatus != null &&
         (recommendationStatus.contains("正在") || recommendationStatus.contains("构图…") || recommendationStatus.contains("精修中"))
@@ -271,6 +292,10 @@ internal fun resolveGuidanceBanner(
         !bound -> GuidanceBanner(if (front) "正在打开前置相机" else "正在打开后置相机", subtle = true)
         frame.autoShotPending && !frame.subjectLost && (recommendationStatus == null || cloudRefining) ->
             GuidanceBanner("正在拍摄 · 请稳住")
+        frame.hasTarget && frame.subjectLost ->
+            GuidanceBanner(recommendationStatus?.takeUnless { cloudRefining } ?: "正在找回主体")
+        frame.hasTarget && frame.subjectTentative ->
+            GuidanceBanner("正在确认主体", subtitle = if (autoShoot && !autoShotFired) "自动拍已暂停" else null, subtle = true)
         // Missing IDs at selection cannot become a complete group by holding still.
         frame.hasTarget && frame.incompleteGroup && autoShoot && !autoShotFired &&
             !frame.subjectLost && recommendationStatus == null && frame.ring != null -> GuidanceBanner(
@@ -302,6 +327,7 @@ internal fun resolveGuidanceBanner(
             subtitle = if (front) null else "云端精修中…",
             ready = frame.ready,
             action = if (!frame.ready && moveCue != null) GuideAction.PAN else null,
+            arrowDegrees = if (frame.ready) null else move?.previewAngle(frame.axes),
         )
         recommendationStatus != null -> GuidanceBanner(recommendationStatus)
         frame.ready && autoShoot && !autoShotFired -> GuidanceBanner("构图就绪 · 稳住自动拍", ready = true)
@@ -309,9 +335,9 @@ internal fun resolveGuidanceBanner(
             subtitle = liveTip.takeIf { canGuide }, ready = true)
         frame.viewpointDrifted -> GuidanceBanner("回到刚才的拍摄角度")
         frame.evidence == GuideEvidence.RETURN_DIRECTION -> GuidanceBanner("转回推荐构图方向")
-        frame.hasTarget && (frame.subjectLost || frame.ring == null) -> GuidanceBanner("正在找回主体")
-        frame.hasTarget && moveCue != null -> GuidanceBanner(moveCue, subtitle = viewpoint?.hint
-            ?.takeIf { !preferLight && canGuide }, action = GuideAction.PAN)
+        frame.hasTarget && frame.ring == null -> GuidanceBanner("正在找回主体")
+        frame.hasTarget && move != null -> GuidanceBanner(move.cue, subtitle = viewpoint?.hint
+            ?.takeIf { !preferLight && canGuide }, action = GuideAction.PAN, arrowDegrees = move.previewAngle(frame.axes))
         frame.reason != null -> GuidanceBanner(
             text = frame.reason,
             subtitle = secondaryTip,
@@ -343,6 +369,19 @@ internal fun ViewfinderGuidancePill(banner: GuidanceBanner) {
         ) {
             if (banner.ready) {
                 Text("✓", color = LumiColors.Emerald, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            } else if (banner.arrowDegrees != null) {
+                Canvas(Modifier.size(18.dp)) {
+                    rotate(banner.arrowDegrees) {
+                        val tip = Offset(size.width * .88f, center.y)
+                        val shaft = Offset(size.width * .12f, center.y)
+                        val sw = 1.8.dp.toPx()
+                        drawLine(dotColor, shaft, tip, sw, StrokeCap.Round)
+                        for (side in listOf(-1, 1)) {
+                            drawLine(dotColor, Offset(center.x + size.width * .06f, center.y + side * size.height * .31f),
+                                tip, sw, StrokeCap.Round)
+                        }
+                    }
+                }
             } else {
                 Box(
                     modifier = Modifier
@@ -662,50 +701,53 @@ private fun ProcessingSpinnerRing() {
 }
 
 @Composable
-internal fun SubjectChoiceStrip(
+internal fun SubjectPicker(
+    guideId: Long,
     choices: List<SubjectChoiceChip>,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     if (choices.size < 2) return
-    Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = LumiColors.GlassDark,
-        border = BorderStroke(1.dp, LumiColors.Hairline),
-        modifier = modifier,
-    ) {
-        Row(
-            modifier = Modifier
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-            verticalAlignment = Alignment.CenterVertically,
+    var expanded by remember(guideId, choices) { mutableStateOf(false) }
+    val selected = choices.singleOrNull { it.selected }
+    Box(modifier) {
+        Surface(
+            onClick = { expanded = true },
+            shape = CircleShape,
+            color = LumiColors.GlassDark,
+            border = BorderStroke(1.dp, LumiColors.Hairline),
+            modifier = Modifier.semantics {
+                contentDescription = selected?.let { "换主角，当前为${it.label}" } ?: "换主角"
+            },
         ) {
-            Text(
-                text = "主角",
-                color = LumiColors.TextMuted,
-                fontSize = 10.sp,
-                modifier = Modifier.padding(start = 2.dp, end = 1.dp),
-            )
-            choices.forEach { chip ->
-                Surface(
-                    onClick = { onSelect(chip.id) },
-                    shape = RoundedCornerShape(13.dp),
-                    color = if (chip.selected) LumiColors.Ivory else Color(0x16FFFFFF),
-                    border = BorderStroke(
-                        1.dp,
-                        if (chip.selected) LumiColors.Ivory else LumiColors.Hairline,
-                    ),
-                ) {
-                    Text(
-                        text = "${chip.id} ${chip.label}",
-                        color = if (chip.selected) LumiColors.IvoryInk else LumiColors.TextPrimary,
-                        fontSize = 11.sp,
-                        fontWeight = if (chip.selected) FontWeight.SemiBold else FontWeight.Normal,
-                        maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                    )
+            Row(Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("换主角", color = LumiColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Canvas(Modifier.size(10.dp)) {
+                    val tip = Offset(center.x, size.height * .72f)
+                    val stroke = 1.5.dp.toPx()
+                    drawLine(LumiColors.TextPrimary, Offset(.1f * size.width, size.height * .32f), tip, stroke, StrokeCap.Round)
+                    drawLine(LumiColors.TextPrimary, Offset(.9f * size.width, size.height * .32f), tip, stroke, StrokeCap.Round)
                 }
+            }
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            containerColor = LumiColors.SurfaceDark,
+        ) {
+            choices.forEach { chip ->
+                DropdownMenuItem(
+                    text = {
+                        Text("${chip.id}  ${chip.label}", color = if (chip.selected) LumiColors.Ivory else LumiColors.TextPrimary)
+                    },
+                    trailingIcon = { if (chip.selected) Text("✓", color = LumiColors.Emerald) },
+                    onClick = {
+                        expanded = false
+                        if (!chip.selected) onSelect(chip.id)
+                    },
+                )
             }
         }
     }

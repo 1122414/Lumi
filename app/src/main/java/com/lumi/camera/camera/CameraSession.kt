@@ -262,6 +262,8 @@ internal data class Viewfinder(
     val canRemember: Boolean = false,
     val hasTarget: Boolean = false,
     val subjectLost: Boolean = false,
+    val subjectTentative: Boolean = false,
+    val measuredContour: Boolean = false,
     val ring: Point? = null,
     val ready: Boolean = false,
     val merged: Boolean = false,
@@ -1465,6 +1467,9 @@ internal class CameraSession(
             canRemember = current != null,
             hasTarget = active != null,
             subjectLost = subjectLost,
+            subjectTentative = !subjectLost && active != null &&
+                (trackerLostSinceNs != null || latestShift?.displayOnly == true),
+            measuredContour = outlineSource?.hasFullCaptureContour == true,
             ring = guide.ring?.let(::preview),
             ready = displayReady,
             merged = displayReady,
