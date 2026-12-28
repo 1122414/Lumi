@@ -7,6 +7,36 @@ import org.junit.Test
 
 class OnboardingFlowTest {
 
+    @Test fun firstLockDismissesOnlyTheWelcomeHint() {
+        val first = OnboardingFlow.initial(completedOrSkipped = false, firstShotCelebrated = false)
+        assertFalse(first.blocksCamera)
+        assertEquals(first.onPhotoCaptured(), first.onViewfinderUsed())
+        val tour = first.startGuide()
+        assertTrue(tour.blocksCamera)
+        assertEquals(tour, tour.onViewfinderUsed())
+        val ready = tour.next().next().next().next()
+        assertFalse(ready.blocksCamera)
+        assertEquals(ready, ready.onViewfinderUsed())
+        val celebration = ready.onPhotoCaptured()
+        assertTrue(celebration.blocksCamera)
+        assertEquals(celebration, celebration.onViewfinderUsed())
+        assertTrue(first.onViewfinderUsed().replay().startGuide().blocksCamera)
+    }
+
+    @Test fun directShootingRetiresTheHintWithoutEnrollingInTheTour() {
+        val first = OnboardingFlow.initial(completedOrSkipped = false, firstShotCelebrated = false)
+        val used = first.onPhotoCaptured()
+        assertEquals(OnboardingStep.NONE, used.step)
+        assertTrue(used.completedOrSkipped)
+        assertFalse(used.explicitlySkipped)
+        assertFalse(used.awaitingFirstShot)
+        assertEquals(used, used.onPhotoCaptured())
+        val disk = com.lumi.camera.TestPreferences()
+        OnboardingStore.save(disk.prefs, used)
+        disk.restart()
+        assertEquals(used, OnboardingStore.load(disk.prefs))
+    }
+
     @Test fun persistedFlowRestoresCompletedSkippedAndCelebratedSeparately() {
         val disk = com.lumi.camera.TestPreferences()
         fun restart(flow: OnboardingFlow): OnboardingFlow {
@@ -33,7 +63,8 @@ class OnboardingFlowTest {
         assertTrue(calls.isEmpty())
         enter(false)
         assertEquals(listOf("model", "github"), calls)
-        for (trigger in listOf("手动点击 AI 构图", "主动模式", "停稳", "载入参考图", "看现场", "拍后点击 AI 点评")) {
+        for (trigger in listOf("手动点击 AI 构图", "长按选主体", "换主角", "主动模式", "停稳",
+            "载入参考图", "参考图可随取景帧一并发送", "看现场", "拍后点击 AI 点评")) {
             assertTrue(CLOUD_PHOTO_DISCLOSURE.contains(trigger))
         }
     }

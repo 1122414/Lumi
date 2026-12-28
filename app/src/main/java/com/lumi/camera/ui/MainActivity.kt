@@ -656,7 +656,12 @@ private fun CameraScreen(
         onDispose { owner.lifecycle.removeObserver(lifecycleObserver); listener.disable() }
     }
 
-    val onboardingVisible = !firstLaunchConsentOpen && onboardingFlow.isOverlayVisible
+    val onboardingVisible = !firstLaunchConsentOpen && onboardingFlow.blocksCamera
+    LaunchedEffect(frame.hasTarget, firstLaunchConsentOpen) {
+        if (!firstLaunchConsentOpen && frame.hasTarget && onboardingFlow.step == OnboardingStep.WELCOME) {
+            updateOnboarding(onboardingFlow.onViewfinderUsed())
+        }
+    }
     LaunchedEffect(onboardingFlow.step) {
         if (onboardingFlow.step == OnboardingStep.COMPOSITION_MODES) {
             activeTray = BottomTray.NONE
@@ -1213,6 +1218,14 @@ private fun CameraScreen(
                             }
                         }
                         displayedBanner != null -> ViewfinderGuidancePill(banner = displayedBanner)
+                        onboardingFlow.step == OnboardingStep.WELCOME && bound && !anyDialogOpen &&
+                            !aiMenuOpen && !quickControlsOpen && activeTray == BottomTray.NONE &&
+                            !frame.hasTarget && countdownRemaining == 0 && !referenceState.hasReference &&
+                            proactivityMode == ProactivityMode.MANUAL -> WelcomeTip(
+                                configured = configured,
+                                onStartGuide = { updateOnboarding(onboardingFlow.startGuide()) },
+                                onSkip = { updateOnboarding(onboardingFlow.skip()) },
+                            )
                     }
                 }
                 val beyondTip = frame.referenceGuidance?.beyondTip
@@ -1828,7 +1841,6 @@ private fun CameraScreen(
                 flow = onboardingFlow,
                 anchorsInRoot = onboardingAnchors,
                 firstShotReview = lastReview,
-                onStartGuide = { updateOnboarding(onboardingFlow.startGuide()) },
                 onNext = { updateOnboarding(onboardingFlow.next()) },
                 onPrevious = { updateOnboarding(onboardingFlow.previous()) },
                 onSkip = { updateOnboarding(onboardingFlow.skip()) },
@@ -1868,7 +1880,7 @@ private fun CameraScreen(
             onOpenPrivacyHealth = { privacyHealthOpen = true },
             onReplayOnboarding = {
                 activeTray = BottomTray.NONE
-                updateOnboarding(onboardingFlow.replay())
+                updateOnboarding(onboardingFlow.replay().startGuide())
             },
             onResetPreferences = session::resetPreferences,
             onRememberComposition = session::rememberComposition,

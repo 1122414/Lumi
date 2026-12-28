@@ -36,10 +36,10 @@ import com.lumi.camera.observability.LumiCrashGuard
 import com.lumi.camera.observability.LumiTelemetry
 
 internal const val CLOUD_PHOTO_DISCLOSURE =
-    "启用云端模型后，以下功能会向配置的模型服务发送一张压缩图像：\n" +
-    "• 手动点击 AI 构图，发送当前取景单帧。\n" +
+    "开启云端模型后，以下操作会向所选服务发送压缩图像。\n" +
+    "• 手动点击 AI 构图、长按选主体或用「换主角」重选，会发送一帧取景画面。\n" +
     "• 主动模式需由你开启。取景停稳并满足分析条件时，会自动发送取景单帧。\n" +
-    "• 载入参考图分析时，发送所选参考图的压缩副本。\n" +
+    "• 载入参考图分析时发送参考图。对照构图时，参考图可随取景帧一并发送。\n" +
     "• 点击 AI 摆姿的「看现场」，发送当前取景单帧以推荐摆姿。\n" +
     "• 拍后点击 AI 点评，发送所选照片的压缩预览。"
 
@@ -115,7 +115,8 @@ internal fun PrivacyAndHealthDialog(
                     Text(
                         text = "实时取景、端侧离线构图、滤镜与相册管理在本地完成。\n" +
                             CLOUD_PHOTO_DISCLOSURE + "\n同意后，Lumi 会向 GitHub 检查应用更新，并预连接已配置的模型端点。以上两项均不发送图像。\n" +
-                            "异常日志与性能打点均自动脱敏。",
+                            "异常日志与性能打点均自动脱敏。" +
+                            if (BuildConfig.DEBUG) "\n本调试版会在应用私有目录保留近期构图样本，包括取景图、检测结果及可能的模型回复。" else "",
                         color = LumiColors.TextSecondary,
                         fontSize = 12.sp,
                         lineHeight = 18.sp,

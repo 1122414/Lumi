@@ -43,6 +43,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -69,7 +71,6 @@ internal fun OnboardingOverlay(
     flow: OnboardingFlow,
     anchorsInRoot: Map<OnboardingTarget, Rect>,
     firstShotReview: PostShotReview?,
-    onStartGuide: () -> Unit,
     onNext: () -> Unit,
     onPrevious: () -> Unit,
     onSkip: () -> Unit,
@@ -77,7 +78,7 @@ internal fun OnboardingOverlay(
     onDismissFirstShot: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (!flow.isOverlayVisible) return
+    if (!flow.blocksCamera) return
     val density = LocalDensity.current
     var overlayOrigin by remember { mutableStateOf(Offset.Zero) }
 
@@ -116,7 +117,6 @@ internal fun OnboardingOverlay(
 
         // Spotlight scrim: leaves live viewfinder visible, dims non-target zones gently
         val scrimAlpha = when (flow.step) {
-            OnboardingStep.WELCOME -> 0.44f
             OnboardingStep.FIRST_SHOT_COMPLETE -> 0.56f
             else -> 0.64f
         }
@@ -154,20 +154,6 @@ internal fun OnboardingOverlay(
         }
 
         when (flow.step) {
-            OnboardingStep.WELCOME -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 20.dp, vertical = 28.dp),
-                    contentAlignment = Alignment.BottomCenter,
-                ) {
-                    WelcomeCard(
-                        onStartGuide = onStartGuide,
-                        onSkip = onSkip,
-                    )
-                }
-            }
-
             OnboardingStep.FIRST_SHOT_COMPLETE -> {
                 Box(
                     modifier = Modifier
@@ -231,95 +217,45 @@ internal fun OnboardingOverlay(
                 }
             }
 
-            OnboardingStep.NONE -> Unit
+            OnboardingStep.WELCOME, OnboardingStep.NONE -> Unit
         }
     }
 }
 
 @Composable
-private fun WelcomeCard(
+internal fun WelcomeTip(
+    configured: Boolean,
     onStartGuide: () -> Unit,
     onSkip: () -> Unit,
 ) {
     Surface(
-        shape = RoundedCornerShape(22.dp),
-        color = LumiColors.SurfaceDark.copy(alpha = 0.94f),
-        border = BorderStroke(1.dp, LumiColors.HairlineStrong),
-        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = LumiColors.GlassDark,
+        border = BorderStroke(1.dp, LumiColors.Hairline),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 22.dp, vertical = 22.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+        Row(
+            modifier = Modifier.padding(start = 14.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(LumiColors.Emerald),
-                )
+            Column(Modifier.weight(1f, fill = false)) {
                 Text(
-                    text = "LUMI · AI 摄影助手",
-                    color = LumiColors.Ivory,
-                    fontSize = 11.sp,
+                    text = if (configured) "点「AI 构图」自动选人" else "点「离线构图」自动选人",
+                    color = LumiColors.TextPrimary,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
                     fontWeight = FontWeight.Medium,
-                    letterSpacing = 1.1.sp,
                 )
+                Text("也可以长按要拍的人或物", color = LumiColors.TextSecondary,
+                    fontSize = 12.sp, lineHeight = 17.sp)
             }
-
-            Text(
-                text = "让每一张照片，都拍得更好。",
-                color = LumiColors.TextPrimary,
-                fontSize = 21.sp,
-                fontWeight = FontWeight.SemiBold,
-                lineHeight = 28.sp,
-            )
-
-            Text(
-                text = "Lumi 是你的 AI 摄影助手。实时分析取景画面，告诉你如何调整位置、角度和构图，让拍照变得更简单。",
-                color = LumiColors.TextSecondary,
-                fontSize = 13.sp,
-                lineHeight = 20.sp,
-            )
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            TextButton(onClick = onStartGuide) {
+                Text("看引导", color = LumiColors.Ivory, fontSize = 13.sp)
+            }
+            androidx.compose.material3.IconButton(
+                onClick = onSkip,
+                modifier = Modifier.semantics { contentDescription = "关闭拍摄提示" },
             ) {
-                TextButton(
-                    onClick = onSkip,
-                    modifier = Modifier.weight(0.85f),
-                ) {
-                    Text(
-                        text = "稍后再说",
-                        color = LumiColors.TextSecondary,
-                        fontSize = 13.sp,
-                    )
-                }
-                Button(
-                    onClick = onStartGuide,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = LumiColors.Ivory,
-                        contentColor = LumiColors.IvoryInk,
-                    ),
-                    modifier = Modifier.weight(1.35f),
-                ) {
-                    Text(
-                        text = "开始体验",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
+                Text("×", color = LumiColors.TextPrimary, fontSize = 21.sp)
             }
         }
     }

@@ -41,6 +41,13 @@ internal data class OnboardingFlow(
     val isOverlayVisible: Boolean
         get() = step != OnboardingStep.NONE
 
+    val blocksCamera: Boolean
+        get() = isTourStep || step == OnboardingStep.FIRST_SHOT_COMPLETE
+
+    fun onViewfinderUsed(): OnboardingFlow = if (step == OnboardingStep.WELCOME) {
+        copy(step = OnboardingStep.NONE, completedOrSkipped = true, awaitingFirstShot = false)
+    } else this
+
     val isTourStep: Boolean
         get() = step.stepIndex != null
 
@@ -77,6 +84,7 @@ internal data class OnboardingFlow(
     )
 
     fun onPhotoCaptured(): OnboardingFlow {
+        if (step == OnboardingStep.WELCOME) return onViewfinderUsed()
         if (!awaitingFirstShot || firstShotCelebrated || step != OnboardingStep.NONE) {
             return this
         }
