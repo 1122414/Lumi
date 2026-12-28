@@ -238,6 +238,32 @@ internal object SubjectCandidates {
         )
     }
 
+    private fun portraitPoseBounds(
+        people: List<SubjectCandidate>, owner: SubjectCandidate, pose: FaceBox, legs: LowerBodyEvidence?,
+    ): FaceBox {
+        val face = owner.associatedFace ?: return pose
+        if (face.right - face.left >= .50 || legs?.supportsFullBody == true || areaOf(owner.box) >= .78) return pose
+        if (areaOf(pose) >= .72 * areaOf(owner.box) && intersection(pose, face) >= .95 * areaOf(face)) return pose
+        // Hands can hide the shoulders and leave a pose starting below the forehead.
+        if (people.size == 1) return unionOf(listOf(owner.box, pose)) ?: pose
+        if (!owner.detectedBody) return pose
+
+        // Only extend an unambiguous foreground portrait. Keep the original face/body
+        // assignment and score. An adjacent face limits how far a shoulder may extend.
+        var box = unionOf(listOf(owner.box, face, pose)) ?: return pose
+        for (person in people) {
+            if (person === owner) continue
+            val other = person.associatedFace ?: return pose
+            if (areaOf(face) < 3.0 * areaOf(other) || contains(pose, centerOf(other))) return pose
+            box = when {
+                other.right <= face.left -> box.copy(left = maxOf(box.left, minOf(pose.left, other.right)))
+                other.left >= face.right -> box.copy(right = minOf(box.right, maxOf(pose.right, other.left)))
+                else -> return pose
+            }
+        }
+        return box
+    }
+
     fun build(
         faces: List<FaceBox>,
         objects: List<FaceBox>,
@@ -283,13 +309,7 @@ internal object SubjectCandidates {
             val owner = owners.firstOrNull()
             if (owner != null && owner.second - (owners.getOrNull(1)?.second ?: -1.0) > 0.015) {
                 val c = people[owner.first]
-                val face = c.associatedFace
-                // Occlusion can leave just a few visible landmarks. Preserve the
-                // single-person framing when a partial skeleton cuts into it.
-                val partial = people.size == 1 && face != null && face.right - face.left < .50 &&
-                    legs?.supportsFullBody != true && areaOf(c.box) < .78 &&
-                    (areaOf(poseBodyBox) < .72 * areaOf(c.box) || intersection(poseBodyBox, face) < .95 * areaOf(face))
-                val box = if (partial) unionOf(listOf(c.box, poseBodyBox)) ?: poseBodyBox else poseBodyBox
+                val box = portraitPoseBounds(people, c, poseBodyBox, legs)
                 people[owner.first] = c.copy(box = box, seed = clampSeed(c.seed, box),
                     detectedBody = true, legs = legs)
             }

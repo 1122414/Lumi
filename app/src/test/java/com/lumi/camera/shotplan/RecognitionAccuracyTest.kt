@@ -285,6 +285,49 @@ class RecognitionAccuracyTest {
         }
     }
 
+    @Test fun incompleteForegroundPoseKeepsItsFaceAndShouldersClearOfTheNextDancer() {
+        val lead = FaceBox(.347, .223, .652, .450)
+        val left = FaceBox(.081, .417, .235, .532)
+        val right = FaceBox(.722, .435, .854, .534)
+        val faces = listOf(left, lead, right)
+        val detections = listOf(body(FaceBox(.0, .371, .316, .734), .59f),
+            body(FaceBox(.183, .250, .879, .743), .48f), body(FaceBox(.712, .425, .958, .728), .45f))
+        for (order in listOf(faces, faces.reversed())) {
+            val subjects = SubjectCandidates.build(order, emptyList(), Uv(.47, .37), detections,
+                FaceBox(.278, .285, .772, .704), LowerBodyEvidence(false, false, .0))
+            val person = subjects.single { it.userPicked }
+            assertEquals(lead, person.associatedFace)
+            assertTrue(person.box.top <= lead.top)
+            assertTrue(person.box.bottom >= .74)
+            assertTrue(person.box.left < .25)
+            assertTrue(person.box.left > left.center.x && person.box.right < right.center.x)
+            assertFalse(person.trustedBody)
+            assertEquals(3, subjects.single { it.isGroup }.members.size)
+        }
+    }
+
+    @Test fun partialPoseDoesNotInventASharedBodyOrOverrideFullLegEvidence() {
+        val owner = FaceBox(.35, .25, .56, .40)
+        val other = FaceBox(.66, .32, .78, .44)
+        val shoulder = FaceBox(.31, .24, .62, .67)
+        val combined = body(FaceBox(.22, .19, .84, .76))
+        val neighbour = body(FaceBox(.62, .29, .83, .69))
+        val overlapping = SubjectCandidates.build(listOf(owner, other), emptyList(),
+            detectedObjects = listOf(combined, neighbour), poseBodyBox = shoulder,
+            legs = LowerBodyEvidence(false, false, .0))
+        assertEquals(shoulder, overlapping.single { it.associatedFace == owner }.box)
+        assertEquals(neighbour.box, overlapping.single { it.associatedFace == other }.box)
+
+        val body = body(FaceBox(.28, .18, .64, .92))
+        val full = FaceBox(.34, .21, .57, .89)
+        val legs = LowerBodyEvidence(true, true, .11)
+        val withLegs = SubjectCandidates.build(listOf(owner, other), emptyList(),
+            detectedObjects = listOf(body, neighbour), poseBodyBox = full, legs = legs)
+        val picked = withLegs.single { it.associatedFace == owner }
+        assertEquals(full, picked.box)
+        assertTrue(picked.legs!!.supportsFullBody)
+    }
+
     @Test fun oneSkeletonAndItsFeetBelongOnlyToBestMatchingBody() {
         val left = body(FaceBox(.2,.16,.57,.88))
         val right = body(FaceBox(.30,.15,.67,.89))
