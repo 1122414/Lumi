@@ -425,7 +425,34 @@ internal object SubjectCandidates {
             if (!duplicate) ranked += c
             if (!forReconfirmation && ranked.size == MAX_CANDIDATES) break
         }
-        return ranked.mapIndexed { index, c -> c.copy(id = index + 1) }
+        return ranked.mapIndexed { index, c ->
+            // Repair the selected portrait only after hit testing and deduplication.
+            val box = if (poseBodyBox == null && c.userPicked && c.foregroundPortrait && c.detectedBody) {
+                pickedPortraitBounds(c, people)
+            } else c.box
+            c.copy(id = index + 1, box = box)
+        }
+    }
+
+    private fun pickedPortraitBounds(owner: SubjectCandidate, people: List<SubjectCandidate>): FaceBox {
+        val face = owner.associatedFace ?: return owner.box
+        val body = owner.box
+        if (body.top <= face.top || face.right - face.left >= .50) return body
+        // A torso detection can start partway down the face. Keep its measured
+        // bottom and limit the estimated shoulders to the gap between neighbours.
+        val shoulders = expandFaceToUpperBody(face)
+        var left = minOf(body.left, shoulders.left)
+        var right = maxOf(body.right, shoulders.right)
+        for (person in people) {
+            if (person.associatedFace == face) continue
+            val other = person.associatedFace ?: person.box
+            when {
+                other.right <= face.left -> left = maxOf(left, minOf(body.left, other.right))
+                other.left >= face.right -> right = minOf(right, maxOf(body.right, other.left))
+                else -> return body
+            }
+        }
+        return body.copy(top = face.top, left = left, right = right)
     }
 
     private val boxOrder = compareBy<FaceBox>({ it.left }, { it.top }, { it.right }, { it.bottom })

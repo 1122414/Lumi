@@ -306,6 +306,35 @@ class RecognitionAccuracyTest {
         }
     }
 
+    @Test fun pickedForegroundKeepsItsForeheadWhenTheBodyStartsBelowItAndPoseIsMissing() {
+        val lead = FaceBox(.368, .217, .664, .439)
+        val left = FaceBox(.093, .420, .229, .521)
+        val torso = FaceBox(.241, .259, .687, .743)
+        val right = FaceBox(.741, .412, .941, .746)
+        val tap = Uv(.47, .37)
+        fun detect(faces: List<FaceBox>, point: Uv?, box: FaceBox = torso) =
+            SubjectCandidates.build(faces, emptyList(), point,
+                listOf(body(FaceBox(.008, .359, .312, .734), .57f), body(box, .476f), body(right, .406f)),
+                trackedFaces = listOf(TrackedFace(7, lead)))
+        for (order in listOf(listOf(left, lead), listOf(lead, left))) {
+            val candidates = detect(order, tap)
+            val person = candidates.single { it.associatedFace == lead }
+            assertTrue(person.userPicked)
+            assertEquals(7, person.associatedTrackingId)
+            assertEquals(tap, person.seed)
+            assertFalse(person.trustedBody)
+            assertTrue(person.box.top <= lead.top && person.box.bottom == torso.bottom)
+            assertTrue(person.box.left >= left.right && person.box.right <= right.left)
+            assertTrue(person.box.right > torso.right)
+            assertEquals(torso, candidates.single { it.isGroup }.members.single { it.associatedFace == lead }.box)
+            assertEquals(torso, detect(order, null).single { it.associatedFace == lead }.box)
+        }
+        val peer = FaceBox(.017, .372, .263, .569)
+        assertEquals(torso, detect(listOf(peer, lead), tap).single { it.userPicked }.box)
+        val intact = torso.copy(top = .19)
+        assertEquals(intact, detect(listOf(left, lead), tap, intact).single { it.userPicked }.box)
+    }
+
     @Test fun partialPoseDoesNotInventASharedBodyOrOverrideFullLegEvidence() {
         val owner = FaceBox(.35, .25, .56, .40)
         val other = FaceBox(.66, .32, .78, .44)
