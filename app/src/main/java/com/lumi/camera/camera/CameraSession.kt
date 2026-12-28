@@ -131,6 +131,7 @@ import com.lumi.camera.vision.PostShotReview
 import com.lumi.camera.vision.RecommendationFrame
 import com.lumi.camera.vision.SubjectOutline
 import com.lumi.camera.vision.SubjectTracker
+import com.lumi.camera.vision.PressMotion
 import com.lumi.camera.vision.SceneFrame
 import com.lumi.camera.vision.ShotViewport
 import com.lumi.camera.vision.TrackedFace
@@ -1893,26 +1894,50 @@ internal class CameraSession(
         publishControlsState()
     }
 
-    fun tapSubject(x: Float, y: Float) {
-        val size = binding?.size ?: return
-        if (zoom.changing) return
-        focusOnPreviewPoint(x, y)
+    private fun subjectPoint(x: Float, y: Float): Uv? {
+        val size = binding?.size ?: return null
         val geometry = latest?.geometry
-        val tapUv = if (geometry != null) {
+        return if (geometry != null) {
             val ref = FrameMapping(geometry, size).previewToReference(Point(x, y))
             val refSize = geometry.referenceSize
             ref?.let { Uv((it.x / refSize.width).toDouble().coerceIn(0.0, Math.nextDown(1.0)), (it.y / refSize.height).toDouble().coerceIn(0.0, Math.nextDown(1.0))) }
         } else {
             Uv((x / size.width).toDouble().coerceIn(0.0, Math.nextDown(1.0)), (y / size.height).toDouble().coerceIn(0.0, Math.nextDown(1.0)))
         }
+    }
+
+    fun beginSubjectPress(x: Float, y: Float): PressMotion? {
+        if (zoom.changing || proactivityMode == ProactivityMode.QUIET) return null
+        val analyzer = observer ?: return null
+        val frame = latest?.geometry ?: return null
+        val origin = subjectPoint(x, y) ?: return null
+        return PressMotion(origin, frame, SystemClock.elapsedRealtimeNanos()).also { analyzer.subjectPress.set(it) }
+    }
+
+    fun endSubjectPress(press: PressMotion) {
+        observer?.subjectPress?.compareAndSet(press, null)
+    }
+
+    fun tapSubject(x: Float, y: Float) {
+        val press = observer?.subjectPress?.getAndSet(null)
+        val size = binding?.size ?: return
+        if (zoom.changing) return
+        val origin = subjectPoint(x, y) ?: return
+        val geometry = latest?.geometry
+        val tapUv = press?.resolve(SystemClock.elapsedRealtimeNanos(), geometry, origin) ?: origin
+        val preview = if (geometry != null && tapUv != origin) {
+            val ref = geometry.referenceSize
+            FrameMapping(geometry, size).referenceToPreview(Point((tapUv.x * ref.width).toFloat(), (tapUv.y * ref.height).toFloat()))
+        } else Point(x, y)
+        focusOnPreviewPoint(preview.x, preview.y)
         if (proactivityMode == ProactivityMode.QUIET) {
-            pendingTapPreview = Point(x, y)
+            pendingTapPreview = preview
             render()
             handler.removeCallbacks(clearPendingTap)
             handler.postDelayed(clearPendingTap, 900L)
             return
         }
-        recommend(tapUv, Point(x, y))
+        recommend(tapUv, preview)
     }
 
     fun setPoseCoachActive(active: Boolean) {

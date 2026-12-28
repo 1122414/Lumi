@@ -35,6 +35,9 @@ internal enum class YuvRange {
 // All samples use the same upright, cropped coordinates as the model JPEG.
 internal class SubjectPixels(val width: Int, val height: Int, private val pixels: IntArray,
     private val range: YuvRange = YuvRange.LIMITED) {
+    // The caller bounds the entire search window before reading its pixels.
+    fun pixel(x: Int, y: Int): Int = pixels[y * width + x]
+
     fun at(x: Double, y: Double): Int? {
         if (x !in 0.0..<1.0 || y !in 0.0..<1.0) return null
         return pixels[(y * height).toInt() * width + (x * width).toInt()]

@@ -975,6 +975,14 @@ private fun CameraScreen(
                     .clipToBounds()
                     .pointerInput(session) {
                         detectTapGestures(
+                            onPress = { offset ->
+                                val press = session.beginSubjectPress(offset.x, offset.y)
+                                try {
+                                    tryAwaitRelease()
+                                } finally {
+                                    if (press != null) session.endSubjectPress(press)
+                                }
+                            },
                             onTap = { offset ->
                                 if (session.pickPoseFace(offset.x, offset.y)) return@detectTapGestures
                                 if (activeTray != BottomTray.NONE) activeTray = BottomTray.NONE

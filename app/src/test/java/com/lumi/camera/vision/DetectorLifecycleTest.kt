@@ -1,6 +1,7 @@
 package com.lumi.camera.vision
 
 import com.lumi.camera.guidance.*
+import com.google.android.gms.tasks.TaskCompletionSource
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
@@ -10,6 +11,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DetectorLifecycleTest {
+    @Test fun sharedFrameLivesUntilBothIndependentDetectorsFinishInEitherOrder() {
+        for (faceFirst in listOf(false, true)) {
+            var disposed = 0
+            val lease = FrameLease { disposed++ }
+            val face = TaskCompletionSource<Int>()
+            val body = TaskCompletionSource<Int>()
+            if (faceFirst) face.setResult(1)
+            assertSame(face.task, lease.retainUntilComplete(face.task))
+            assertSame(body.task, lease.retainUntilComplete(body.task))
+            assertNull(lease.retainUntilComplete<Int>(null))
+            lease.release()
+            assertEquals(0, disposed)
+            body.setException(IllegalStateException("detector failed"))
+            if (!faceFirst) {
+                assertEquals(0, disposed)
+                face.setResult(1)
+            }
+            assertEquals(1, disposed)
+        }
+    }
+
     @Test fun latePrepareCannotReopenClosedNativeEngine() {
         val created = AtomicInteger()
         val released = AtomicInteger()

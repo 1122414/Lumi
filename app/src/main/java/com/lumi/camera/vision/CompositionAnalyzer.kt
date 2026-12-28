@@ -82,18 +82,22 @@ internal class FrameLease(private val dispose: () -> Unit) {
     private val owners = AtomicInteger(1)
     fun retain() { owners.incrementAndGet() }
     fun release() { if (owners.decrementAndGet() == 0) dispose() }
+
+    fun <T> retainUntilComplete(task: Task<T>?): Task<T>? {
+        if (task == null) return null
+        retain()
+        task.addOnCompleteListener(Runnable::run) { release() }
+        return task
+    }
 }
 
 private class OwnedBitmap(val bitmap: Bitmap) {
     val lease = FrameLease(bitmap::recycle)
-    fun <T> await(task: Task<T>?, timeoutMs: Long): T? {
-        if (task == null) return null
-        lease.retain()
-        task.addOnCompleteListener(Runnable::run) { lease.release() }
-        return runCatching { Tasks.await(task, timeoutMs, TimeUnit.MILLISECONDS) }
-            .onFailure { Log.w("LumiCamera", "Detector did not finish in time", it) }.getOrNull()
-    }
 }
+
+private fun <T> Task<T>.awaitResult(timeoutMs: Long): T? =
+    runCatching { Tasks.await(this, timeoutMs, TimeUnit.MILLISECONDS) }
+        .onFailure { Log.w("LumiCamera", "Detector did not finish in time", it) }.getOrNull()
 
 internal fun <T> Future<T>.awaitDetection(timeoutMs: Long): T? = try {
     get(timeoutMs, TimeUnit.MILLISECONDS)
@@ -236,6 +240,7 @@ internal class CompositionAnalyzer(
     @Volatile var filterPreviewEnabled = false
     @Volatile var latestFilterPreview: SubjectPixels? = null
     val tapMetering = AtomicReference<TapMetering?>(null)
+    val subjectPress = AtomicReference<PressMotion?>(null)
     val subject get() = trackingSlot.current
     @Volatile var refinement: TrackingSubject? = null
     fun replaceSubject(tracker: SubjectTracker? = null, step: ParallaxStepTracker? = null,
@@ -300,13 +305,16 @@ internal class CompositionAnalyzer(
                     if (runProactiveFace) lastProactiveFaceCheckNs = captured
                     val runFilterPreview = filterPreviewEnabled &&
                         (captured - lastFilterPreviewNs >= FILTER_PREVIEW_INTERVAL_NS)
+                    val press = subjectPress.get()?.takeIf { token == null && it.wantsFrame(captured, frame) }
                     // SubjectPixels copies only the shared viewport; ML Kit owns a separate bitmap lease.
                     val pixels = when {
                         token != null -> SubjectPixels.readRequest(image, frame)
-                        activeTracker != null || refining?.tracker != null || watchPerson -> SubjectPixels.read(image, frame, targetHeight = 128)
+                        activeTracker != null || refining?.tracker != null || watchPerson || press != null ->
+                            SubjectPixels.read(image, frame, targetHeight = 128)
                         runFilterPreview -> SubjectPixels.read(image, frame, targetHeight = 96)
                         else -> null
                     }
+                    if (press != null && pixels != null) press.observe(captured, frame, pixels)
                     // Kick off MediaPipe ObjectDetector in parallel on mpExecutor BEFORE ML Kit runs
                     // (pixels is already an independent IntArray copy, so zero buffer contention!).
                     val needsDetection = activeTracker?.needsDetection == true || refining?.tracker?.needsDetection == true
@@ -322,15 +330,17 @@ internal class CompositionAnalyzer(
                     val owned = if (sampleFaces || needAnonymousObjects) copyImage() else null
                     val detectorRotation = captureFrame.rotation
                     val input = owned?.let { InputImage.fromBitmap(it.bitmap, detectorRotation) }
-                    val faceResult = if (sampleFaces && input != null) {
-                        owned.await(runCatching { detector?.process(input) }.getOrNull(),
-                            token?.waitMs(SystemClock.elapsedRealtimeNanos(), 900L) ?: 900L)
+                    // The two readers share the request bitmap. Attach both release
+                    // listeners before waiting so either task can finish first.
+                    val faceTask = if (sampleFaces && input != null) {
+                        owned.lease.retainUntilComplete(runCatching { detector?.process(input) }.getOrNull())
                     } else null
+                    val objectTask = if (needAnonymousObjects && input != null) {
+                        owned.lease.retainUntilComplete(runCatching { objectDetector?.process(input) }.getOrNull())
+                    } else null
+                    val faceResult = faceTask?.awaitResult(token?.waitMs(SystemClock.elapsedRealtimeNanos(), 900L) ?: 900L)
                     val rawFaces = faceResult.orEmpty()
-                    val rawObjects = if (needAnonymousObjects && input != null) {
-                        owned.await(runCatching { objectDetector?.process(input) }.getOrNull(),
-                            token.waitMs(SystemClock.elapsedRealtimeNanos(), 900L)).orEmpty()
-                    } else emptyList()
+                    val rawObjects = objectTask?.awaitResult(token?.waitMs(SystemClock.elapsedRealtimeNanos(), 900L) ?: 900L).orEmpty()
                     if (runFilterPreview && pixels != null) {
                         lastFilterPreviewNs = captured
                         latestFilterPreview = pixels
@@ -440,7 +450,8 @@ internal class CompositionAnalyzer(
                             candidates = SubjectCandidates.verifyPortraitGroup(candidates) {
                                 val wait = token.waitMs(SystemClock.elapsedRealtimeNanos(), 160L)
                                 if (wait == 0L) return@verifyPortraitGroup null
-                                owned.await(runCatching { portraitVerifier.value?.process(input) }.getOrNull(), wait)
+                                owned.lease.retainUntilComplete(runCatching { portraitVerifier.value?.process(input) }.getOrNull())
+                                    ?.awaitResult(wait)
                                     ?.mapNotNull { captureFrame.visibleBox(it.boundingBox, detectorRotation, requireCenter = true) }
                             }
                         }
