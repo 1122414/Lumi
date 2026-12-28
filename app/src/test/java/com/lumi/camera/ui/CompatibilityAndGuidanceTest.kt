@@ -462,6 +462,20 @@ class CompatibilityAndGuidanceTest {
     }
 
     @Test
+    fun choicesFollowPreviewOrderWithSeparateGroupAndStableIdsForNearbyPeople() {
+        fun person(id: Int, x: Double) =
+            SubjectCandidate(id, "人物", true, FaceBox(x - .06, .25, x + .06, .70), Uv(x, .4))
+        val right = person(2, .75)
+        val left = person(4, .12)
+        val middle = person(1, .30)
+        val group = left.copy(id = 3, label = "合照", isGroup = true, members = listOf(left, right))
+        val chips = buildSubjectChoiceChips(listOf(middle, right, group, left), activeCandidateId = 1)
+        assertEquals(listOf(4, 1, 2, 3), chips.map { it.id })
+        assertEquals(listOf("左·人物 1", "左·人物 2", "右·人物", "合照"), chips.map { it.label })
+        assertEquals(1, chips.single { it.selected }.id)
+    }
+
+    @Test
     fun buildSubjectChoiceChipsDisambiguatesDuplicateLabelsByPosition() {
         val candidates = listOf(
             SubjectCandidate(1, "物体", false, FaceBox(0.1, 0.3, 0.3, 0.7), Uv(0.2, 0.5)),

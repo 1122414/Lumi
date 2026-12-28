@@ -175,7 +175,9 @@ internal fun buildSubjectChoiceChips(
 ): List<SubjectChoiceChip> {
     if (candidates.size < 2) return emptyList()
     val counts = candidates.groupingBy { it.displayLabel }.eachCount()
-    return candidates.map { c ->
+    // The picker reads like the preview. Candidate IDs still refer to the original detection.
+    val ordered = candidates.sortedWith(compareBy({ it.isGroup }, { it.seed.x }, { it.seed.y }))
+    val chips = ordered.map { c ->
         val display = if (c.isGroup && (counts[c.displayLabel] ?: 0) > 1) {
             "${c.members.size}人合照"
         } else if ((counts[c.displayLabel] ?: 0) > 1) {
@@ -193,6 +195,12 @@ internal fun buildSubjectChoiceChips(
             label = display,
             selected = c.id == activeCandidateId,
         )
+    }
+    return chips.mapIndexed { index, chip ->
+        if (chips.count { it.label == chip.label } == 1) chip else {
+            val ordinal = (0..index).count { chips[it].label == chip.label }
+            chip.copy(label = "${chip.label} $ordinal")
+        }
     }
 }
 

@@ -30,10 +30,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -740,21 +740,21 @@ private fun ProcessingSpinnerRing() {
 
 @Composable
 internal fun SubjectPicker(
-    guideId: Long,
     choices: List<SubjectChoiceChip>,
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     if (choices.size < 2) return
-    var expanded by remember(guideId, choices) { mutableStateOf(false) }
-    val selected = choices.singleOrNull { it.selected }
-    Box(modifier) {
+    if (!expanded) {
+        val selected = choices.singleOrNull { it.selected }
         Surface(
-            onClick = { expanded = true },
+            onClick = { onExpandedChange(true) },
             shape = CircleShape,
             color = LumiColors.GlassDark,
             border = BorderStroke(1.dp, LumiColors.Hairline),
-            modifier = Modifier.semantics {
+            modifier = modifier.semantics {
                 contentDescription = selected?.let { "换主角，当前为${it.label}" } ?: "换主角"
             },
         ) {
@@ -762,25 +762,49 @@ internal fun SubjectPicker(
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text("换主角", color = LumiColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                DisclosureChevron(expanded)
+                DisclosureChevron(false)
             }
         }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            containerColor = LumiColors.SurfaceDark,
-        ) {
-            choices.forEach { chip ->
-                DropdownMenuItem(
-                    text = {
-                        Text("${chip.id}  ${chip.label}", color = if (chip.selected) LumiColors.Ivory else LumiColors.TextPrimary)
-                    },
-                    trailingIcon = { if (chip.selected) Text("✓", color = LumiColors.Emerald) },
-                    onClick = {
-                        expanded = false
-                        if (!chip.selected) onSelect(chip.id)
-                    },
-                )
+        return
+    }
+
+    Surface(
+        modifier = modifier,
+        shape = CircleShape,
+        color = LumiColors.SurfaceDark,
+        border = BorderStroke(1.dp, LumiColors.Hairline),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState())
+                .selectableGroup().padding(start = 5.dp)) {
+                choices.forEach { chip ->
+                    Box(
+                        Modifier
+                            .widthIn(min = 48.dp)
+                            .height(48.dp)
+                            .selectable(selected = chip.selected, role = Role.RadioButton) {
+                                onExpandedChange(false)
+                                if (!chip.selected) onSelect(chip.id)
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = chip.label,
+                            color = if (chip.selected) LumiColors.IvoryInk else LumiColors.TextPrimary,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            modifier = Modifier
+                                .background(if (chip.selected) LumiColors.Ivory else Color.Transparent, CircleShape)
+                                .padding(horizontal = 6.dp, vertical = 5.dp),
+                        )
+                    }
+                }
+            }
+            Canvas(Modifier.size(48.dp).semantics { contentDescription = "收起主角选择" }
+                .clickable(role = Role.Button) { onExpandedChange(false) }.padding(19.dp)) {
+                val stroke = 1.6.dp.toPx()
+                drawLine(LumiColors.TextPrimary, Offset.Zero, Offset(size.width, size.height), stroke, StrokeCap.Round)
+                drawLine(LumiColors.TextPrimary, Offset(size.width, 0f), Offset(0f, size.height), stroke, StrokeCap.Round)
             }
         }
     }

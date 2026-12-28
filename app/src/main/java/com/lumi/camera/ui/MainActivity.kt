@@ -342,6 +342,7 @@ private fun CameraScreen(
     var aiMenuOpen by remember { mutableStateOf(false) }
     var diagnosticOpen by remember { mutableStateOf(false) }
     var quickControlsOpen by remember { mutableStateOf(false) }
+    var subjectPickerOpen by remember { mutableStateOf(false) }
     var activeTray by remember { mutableStateOf(BottomTray.NONE) }
     var showGrid by remember { mutableStateOf(uiPrefs.getBoolean("show_grid", false)) }
     var showPoseSilhouette by remember { mutableStateOf(uiPrefs.getBoolean("show_pose_silhouette", true)) }
@@ -662,9 +663,17 @@ private fun CameraScreen(
     val anyDialogOpen = cameraSettingsOpen || modelSettingsOpen || diagnosticOpen ||
         activeReviewDialogTarget != null || referenceDialogOpen || galleryViewerOpen ||
         firstLaunchConsentOpen || privacyHealthOpen || updateDialogOpen || onboardingVisible
+    LaunchedEffect(frame.guideId, frame.subjectChoices, activeTray, reviewBannerVisible,
+        anyDialogOpen, quickControlsOpen, aiMenuOpen) {
+        subjectPickerOpen = false
+    }
     BackHandler(enabled = !anyDialogOpen && !aiMenuOpen &&
-        (quickControlsOpen || activeTray != BottomTray.NONE)) {
-        if (quickControlsOpen) quickControlsOpen = false else activeTray = BottomTray.NONE
+        (subjectPickerOpen || quickControlsOpen || activeTray != BottomTray.NONE)) {
+        when {
+            subjectPickerOpen -> subjectPickerOpen = false
+            quickControlsOpen -> quickControlsOpen = false
+            else -> activeTray = BottomTray.NONE
+        }
     }
     LaunchedEffect(countdownRemaining, bound, anyDialogOpen) {
         if (countdownRemaining <= 0) return@LaunchedEffect
@@ -1009,6 +1018,10 @@ private fun CameraScreen(
                                 }
                             },
                             onTap = { offset ->
+                                if (subjectPickerOpen) {
+                                    subjectPickerOpen = false
+                                    return@detectTapGestures
+                                }
                                 if (session.pickPoseFace(offset.x, offset.y)) return@detectTapGestures
                                 if (activeTray != BottomTray.NONE) activeTray = BottomTray.NONE
                                 if (quickControlsOpen) quickControlsOpen = false
@@ -1018,6 +1031,7 @@ private fun CameraScreen(
                                 }
                             },
                             onLongPress = { offset ->
+                                subjectPickerOpen = false
                                 if (activeTray != BottomTray.NONE) activeTray = BottomTray.NONE
                                 if (quickControlsOpen) quickControlsOpen = false
                                 focusTap = null
@@ -1541,10 +1555,12 @@ private fun CameraScreen(
                     }
                     frame.subjectChoices.size >= 2 && !frame.subjectLost -> {
                         SubjectPicker(
-                            guideId = frame.guideId,
                             choices = frame.subjectChoices,
+                            expanded = subjectPickerOpen,
+                            onExpandedChange = { subjectPickerOpen = it },
                             onSelect = session::selectSubjectCandidate,
-                            modifier = Modifier.align(Alignment.End).padding(end = 14.dp),
+                            modifier = if (subjectPickerOpen) Modifier.padding(horizontal = 8.dp)
+                                else Modifier.align(Alignment.End).padding(end = 14.dp),
                         )
                     }
                     frame.closeups.isNotEmpty() -> {
