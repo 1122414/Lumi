@@ -53,7 +53,7 @@ G 版的一次调试回放中，双人场景的请求和响应都标为 `workbud
 
 本批 94 项中有 83 项通过应用校验，70 项实际接手。63 段直接构图的端侧与模型组各自动入册 4 张，主角完整清楚且无明显干扰的分别为 3 张、2 张。模型组仅 1 张清楚照片在模型接手后提交。另查 16 段摄影花絮，模型组第 8 秒选对目标从直接构图的 6 次增至长按指定的 13 次。这是交互方式的对照，不能推断模型提升了出片率。每侧各跑一次，未随提示移动真实手机。
 
-在 0.3.0 工作区，端侧先出引导，模型可以稍后接手。[CameraSession](../../../app/src/main/java/com/lumi/camera/camera/CameraSession.kt) 会在安装精修引导前记录 `ACCEPTED`。需要重新匹配时，只有新跟踪器给出本代有效证据才切换。首次出现环也可能再记一次相同结果。按请求区分这两个时刻，参见[人像跟踪交接](portrait-lock-evidence.md)。
+在 0.3.0 工作区，端侧先出引导，模型可以稍后接手。[CameraSession](../../../app/src/main/java/com/lumi/camera/camera/CameraSession.kt) 会在安装精修引导前记录 `ACCEPTED`。需要重新匹配时，只有新跟踪器给出本代有效证据才切换。首次出现环也可能再记一次相同结果。按请求区分这两个时刻。跟踪交接条件见[交接测试](../../../app/src/test/java/com/lumi/camera/vision/Round7Wave1TrackingTest.kt)中的 `c3AnotherCandidateWaitsForItsOwnFirstCurrentMatch`。
 
 - 关联构图操作、发送图片的摘要、模型实返、字段校验、实际切换、环出现、发起快门、文件发布。一次引导可跨端侧与模型沿用同一个快门编号。统计模型自动成片时同时检查编号、快门发起时的有效方案和相册 JPEG。手动另计。不要只看文件时间或画面上的 AI 按钮。
 - API 36 实拍回放中，沙发自拍在 7.02 秒请求快门，7.50 秒模型才接手。芭蕾定帧在 7.37 秒切换，8.88 秒发起快门，10.46 秒确认保存。草坪婚礼的一次原速回放，模型将双人改成只跟新娘，成片仍保留两人。三段分别核验过一次，不能由此估计真机概率。
@@ -178,6 +178,24 @@ G 版的一次调试回放中，双人场景的请求和响应都标为 `workbud
 机位高低取决于指向被摄位置的世界坐标射线。把直立成片中的眼睛或全身中点转回预览坐标，用同一帧的焦距、主点和姿态投影。只转动手机时像素位置会变，射线仰角应保持一致。用 [PortraitViewpointTest](../../../app/src/test/java/com/lumi/camera/shotplan/PortraitViewpointTest.kt) 核查原地俯仰、四个方向、焦距和合照边缘。端侧使用视角阈值，无法从单帧得出需要移动多少厘米。
 
 以上边界已在 0.4.0 做过一次 JVM 验证。判断取景建议是否因场景变化而合理，仍需区分实际照片、模拟器回放与合成测光样本。两条快门回放不能证明审美偏好。
+
+## 定帧下对焦、用光提示仍频繁变化
+
+先比较传感器时间戳、图像是否形成有效观测、同帧曝光回调的到达顺序和 AF/AE 区域的提交次数。2026-12-28 在 API 36 arm64 模拟器上，群舞第 119 帧静止约 11.5 秒，一轮 344 帧中只有 153 帧取得有效焦距，重新测光 86 次、取消 85 次。无观测就撤销测光会造成重复请求。单独在同一代已确认人脸的短暂观测空档保留原测光区域，下一轮 343 帧中 321 帧取得焦距，提交 1 次、取消 0 次。调用次数为应用发出的请求，不代表实体镜头动作。单变量对照验证一次。
+
+[CameraSession](../../../app/src/main/java/com/lumi/camera/camera/CameraSession.kt) 的 `confirmedFaceBeforeGap` 只接续同代、同几何、同方向、时间戳一致且仍在 250 毫秒内的确认样本。若新观测未见人脸、预测仅用于显示或主角已换，立即停止沿用。保留的测光样本不延长自动快门证据。见 [PhotoshootReplayTest](../../../app/src/test/java/com/lumi/camera/camera/PhotoshootReplayTest.kt) 的 `meteringAndPoseMayBridgeOnlyAnUnobservedFrameOfTheSameConfirmedLock`。
+
+### 同一帧的镜头参数可能晚于图像
+
+[Camera2 回调](https://developer.android.com/reference/android/hardware/camera2/CameraCaptureSession.CaptureCallback)和分析缓冲的到达顺序需实测。在上面已稳住测光的版本里，把选人前的帧也算进去，486 帧有 38 帧在读取镜头参数时尚未匹配上，其中 36 帧稍后收到了相同传感器时间戳的结果，延迟约 0.07 到 4.93 毫秒，2 帧未配到。仅在[相机分析线程](../../../app/src/main/java/com/lumi/camera/vision/CompositionAnalyzer.kt)给同帧参数留 6 毫秒的等待预算。调度、重获锁可能使实际时长略长，实测有一帧相隔 6.49 毫秒。仍以原始拍摄时间判过期，并在配对后重新检查请求时限。不能借相邻帧参数，否则切换镜头或变焦中可能投影错位。
+
+[ZoomOpticsTest](../../../app/src/test/java/com/lumi/camera/camera/ZoomOpticsTest.kt) 覆盖延迟回调、乱序、相邻帧、变焦不符、清空、等待中断和缓存淘汰。对照在静止片段中使用临时计时记录，已从提交移除。两次新回放，整段分别有 107、156 帧等待，106、153 帧配对成功。其余 4 帧中 3 帧始终未配到，1 帧晚到约 20.47 毫秒，均未作为有效焦距。单看各约 11.5 秒的锁定窗口，有效焦距分别为 341/342 和 341/343，均仅发起一次测光且未取消。两轮均在同一模拟器环境验证，不可据此推算其他机型的延迟分布。
+
+## 换人弹窗挡住同伴，首次打开又会自动关闭
+
+在同一群舞定帧长按中间人物后打开换人菜单。两次全新启动的首轮均收到 `PopupLayout.onTouchEvent` 触发的关闭事件，此前没有第二次手动点按，没有切换引导，也没有改变候选项。两组各自后 5 次都正常。尚不能确定实体设备是否有相同的外部触摸事件。仅看刚打开时的截图会漏掉约半秒后收起的问题。
+
+[选人栏](../../../app/src/main/java/com/lumi/camera/ui/ViewfinderChrome.kt)直接在底部展开，按选人的初始位置排列选项。保持候选 ID，验证换人前后当前标签及框中心实际变化。[测试](../../../app/src/test/java/com/lumi/camera/ui/CompatibilityAndGuidanceTest.kt)还区分同侧同名候选。320 dp 宽、1.3 倍字体下，布局树能找到「合照」但截图只显示部分文字。核对文字实际宽度和关闭按钮位置。调整后，普通宽度和窄屏各三次打开、间隔后观察、返回、点击预览或关闭均正常。连续换人、摆姿和切镜头的测试需同时检查进程，参见[切画幅时的模型加载](release-vision-initialization.md)。
 
 ## 验证范围
 

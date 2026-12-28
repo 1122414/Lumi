@@ -22,24 +22,21 @@
 
 ---
 
-## Try 0.4.0
+## Try 0.4.5
 
-Download a signed APK from the [GitHub release](https://github.com/1122414/Lumi/releases/tag/v0.4.0). Most recent phones use `arm64-v8a`. Choose `armeabi-v7a` for 32-bit ARM devices or `x86_64` for compatible devices and emulators. Check the file against `SHA256SUMS.txt` on the release page.
+Download a signed APK from the [GitHub release](https://github.com/1122414/Lumi/releases/tag/v0.4.5). Most recent phones use `arm64-v8a`. Choose `armeabi-v7a` for 32-bit ARM devices or `x86_64` for compatible devices and emulators. Check the file against `SHA256SUMS.txt` on the release page.
 
-Use the rear camera, select Smart (智能) and tap AI Composition (AI 构图). Long-press to pick one person in a crowd. Turn off auto-shoot to explore the suggestions at your own pace.
+Open the rear camera in Smart (智能) and tap 离线构图. The button reads AI 构图 when a vision model is configured. In a crowd, long-press the person you want to photograph. Follow the arrow to bring the green ring to the white dot.
 
 - **Environmental portraits** keep a small subject in context when a clear horizon sits above the head and both sides show detail. For intentional negative space, select Scenic (人景).
 - **Lighting** follows the selected faces. Lumi checks side light, backlight, overhead shadows and bright highlights. Group guidance considers the spread of light across the group.
-- **Camera position** uses the viewing angle to the subject. Look for an eye-level suggestion on close-ups, a waist-level cue for a confirmed full-length portrait or an edge warning on wide group shots. Detailed tips appear when aligned in manual mode or after an auto shot.
+- **Camera position** depends on the angle to the subject. Look for an eye-level suggestion for a close-up, a waist-level cue for a full-length portrait or an edge warning in a group. Tap the tip for details once aligned.
 
 These cues work on device and depend on visible evidence. They leave both shutter modes available. Cloud refinement requires a compatible vision model configured separately.
 
 ## Why Lumi?
 
-Most camera apps focus on **post-processing** — endless filter packs, heavy beauty smoothing, or cloud retouching *after* a mediocre photo has already been taken.
-
-**Lumi focuses on the moment before the shutter.**  
-Using a **Hybrid Cloud + 60fps On-Device Architecture**, Lumi pairs a cloud Vision LLM as your **photography brain** with low-latency on-device sensors, segmentation, and tracking as your **framing stabilizer**. Instead of overwhelming you with jargon or grids, Lumi gives **one clear, actionable cue at a time** — guiding your phone smoothly into a better composition.
+Start with the person you want to photograph. Lumi suggests the next adjustment before you press the shutter. Tracking and framing run on the phone. If someone turns away or leaves the scene, auto-shoot waits for confirmation. Cloud review is optional.
 
 ---
 
@@ -47,45 +44,24 @@ Using a **Hybrid Cloud + 60fps On-Device Architecture**, Lumi pairs a cloud Visi
 
 | Capability | What It Does |
 | :--- | :--- |
-| **Hybrid Cloud + 60fps Guidance** | On-device ML Kit detects faces, group portraits, and foreground candidates first; the cloud vision model picks the best subject, composition intent, and focal length via ultra-compact JSON (~1s response), while quaternion pose projection drives a silky 60fps green guidance ring locally. |
-| **Tap-to-Lock Subject & AF/AE** | Tap any person or object in the viewfinder to lock your intent immediately. Lumi simultaneously triggers CameraX `FocusMeteringAction` on the selected subject and passes your tap marker to the model. |
-| **Multi-Person & Object Support** | Automatically recognizes solo portraits, multi-face group shots, and everyday objects. Uses MediaPipe Magic Touch on-device segmentation with candidate-box fallback for slender or low-contrast subjects. |
-| **3D Anti-Drift & Parallax Tracking** | A ~1 ms/frame local color tracker compensates for slight subject motion and close-range parallax, while elevation anchoring (`12°` guard) prevents false ring lock if you pitch the phone sharply away. |
-| **Optical Zoom Wheel & Focal Hints** | Reads real Camera2 focal lengths and sensor dimensions to build hardware-accurate zoom stops (`0.6×`, `1×`, `2×`, `3×`, etc.). When the model recommends switching focal length, a one-tap pill jumps to that stop **without losing active composition guidance**. |
-| **Instant Local Composition Presets** | Switch between `Auto`, `Rule of Thirds (L/R)`, `Symmetry`, `Tight`, and `Headroom` right in the viewfinder with zero network latency. |
-| **Horizon Level, Haptics & Auto-Shoot** | A minimalist horizon bar flanks the center reticle and turns green within `±2.5°` (WYSIWYG with the ready gate). Enjoy subtle haptic feedback on alignment and an optional hands-free **Auto-Shoot** timer (`450 ms` steady hold). |
-| **Privacy & Credential Security** | Frames sent for recommendation are processed in memory only. API keys are encrypted with Android Keystore AES-GCM, hidden by default, and protected with screenshot blocking on the settings dialog. |
+| **Local guidance** | On-device detection finds people, groups and objects first. Advice latency and preview frame rate vary by device and scene. |
+| **Focus and selection** | Tap to focus and meter. Long-press to select someone. In 换主角, choices run from left to right as they appeared at selection, with groups last. Long-press again if people have changed places. In Quiet mode a long press only focuses. |
+| **Moving subjects** | Face and body measurements, clothing colours, recent motion and camera orientation update the blue outline. It can stay visible briefly while identity is uncertain. Auto-shoot pauses during confirmation. |
+| **Framing and zoom** | Lumi checks headroom, shoulders, group members and visible legs before suggesting a move. The phone determines which zoom stops are available. |
+| **Viewfinder** | New installs start in Smart mode at 3:4 with the grid off. Tap the aspect ratio in the top bar to change it. Lumi keeps your saved choice. The presets include thirds, symmetry, environmental portraits, low angles, diagonals and close-ups. |
+| **Shutter** | Use the manual shutter or opt into auto-shoot, which also checks identity, stability and framing. |
+| **Image handling** | Saved credentials use Android Keystore. Cloud actions send compressed images to the selected provider. Debug builds retain up to 150 recent composition samples in private app storage, which may include viewfinder images, detections and model replies. |
 
 ---
 
 ## How It Works
 
-```text
-┌─────────────────────────────────────────────────────────────────────────┐
-│                         VIEWFINDER (60 fps)                             │
-│  CameraX Preview · Precision Zoom Wheel · Horizon Level · Tap Subject   │
-└───────────────────────────────┬─────────────────────────────────────────┘
-                                │
-        ┌───────────────────────┴───────────────────────┐
-        ▼                                               ▼
-┌──────────────────────────────┐        ┌──────────────────────────────┐
-│   On-Device Vision & Sensors │        │   Cloud Vision Brain (VLM)   │
-│  • ML Kit Face & Object Cand.│ 512px  │  • Picks best candidate ID   │
-│  • Tap Marker + Zoom Stops   ├───────►│  • Chooses framing intent    │
-│  • MediaPipe Magic Touch     │ <───┐  │  • Suggests optical zoom     │
-│  • 1ms/frame SubjectTracker  │     │  │  • Returns ≤10-char reason   │
-│  • Quaternion PoseGuidance   │ JSON│  └──────────────────────────────┘
-└──────────────┬───────────────┘     │
-               └─────────────────────┘
-                                │
-                                ▼
-    Smooth Green Ring + Subject Outline + Haptic Cue + Optional Auto-Shoot
-```
+1. Open the viewfinder and shoot immediately, or tap **离线构图** for guidance. With a configured model the button reads **AI 构图**. Dismiss the first-use hint or open the optional walkthrough in Settings.
+2. In a crowd, long-press the subject. Watch the blue corners and follow the arrow until the green ring reaches the white dot.
+3. Shoot when you see **可以拍**. Tap **用光建议** or **机位建议** for optional lighting or camera position advice. Tap the target icon in the top bar and enable 到位自动快门 for auto-shoot. Wait for confirmation after an obstruction, or long-press again if the subject stays lost.
+4. Tap to refocus. Pick a new composition from the row above the shutter at any time.
 
-1. **Aim or Tap**: Point at your scene (or tap a specific subject) and press **Recommend**.
-2. **Instant Local Feedback**: Lumi highlights detected candidates / focus reticle within milliseconds while querying your configured vision endpoint.
-3. **Follow the Green Ring**: Rotate or tilt the phone to align the green ring with the center dot and keep the horizon bar green.
-4. **Capture**: Tap the shutter on the haptic **"Ready"** cue — or toggle **Auto-Shoot** for automatic capture once steady.
+See the [motion and vision test report](docs/qa/2026-12-28_移动主体与混元取景验收.md) for the replay clips, identity and visibility checks, and limits.
 
 ---
 
@@ -121,16 +97,19 @@ The per-ABI debug APKs are in `app/build/outputs/apk/debug/`. With local signing
 
 ## Model Configuration
 
-Lumi works with any **OpenAI-compatible Vision Chat Completions API** supporting inline Base64 JPEG `image_url` inputs.
+Lumi accepts compatible **OpenAI Chat Completions** vision endpoints with inline Base64 JPEG `image_url` inputs. With cloud features enabled, composition, long-press selection and 换主角 can send a frame. Proactive mode may send a frame when the camera settles. Reference matching can send the reference and the live view together.
 
 ### Option A: Configure In-App (Recommended)
 
-1. Launch Lumi and tap **Model** (`模型`) in the top bar.
-2. Enter your **Base URL** (e.g. `https://your-service.example/v1` — `/chat/completions` is appended automatically), **Model Name**, and **API Key**.
-3. Tap **Test Connection** to verify latency with a built-in `96 × 96` probe image, then tap **Save**.
+1. Tap **Lumi** at the top left or open **云端视觉模型** in Settings. Managed builds may restrict editing.
+2. Enter the endpoint, model and credential. Use either a base URL ending in `/v1` or the full `/chat/completions` endpoint.
+3. Tap **测试连接**, then save after a successful test. Release builds use HTTPS.
 
-> **Transport & Local Testing:**  
-> Release builds enforce `HTTPS`. Debug builds also allow `HTTP` over trusted LAN (e.g. `http://192.168.1.20:3425/v1`) or USB via `adb reverse tcp:3425 tcp:3425` (`http://127.0.0.1:3425/v1`).
+#### Connect a debug build to Magpie over USB
+
+Start Magpie with WorkBuddy enabled on the computer. Connect a trusted development device and run `adb reverse tcp:3425 tcp:3425`. Select **使用本机 Magpie · 混元 4.1 Flash** in model settings. Check `http://127.0.0.1:3425/v1` and `workbuddy/hy4.1-flash`, enter the Magpie credential and run the connection test. The preset checks for a correct description of a built-in red apple image. For multiple devices, specify `adb -s <serial> reverse …`. Disconnect with `adb reverse --remove tcp:3425`.
+
+For eligible single-person Smart shots, the model checks facing direction. The phone retains local framing if the shot has fired, identity is uncertain or changing the composition would conflict with the current guidance. USB connects the phone to the computer. Magpie still passes the request to the model provider.
 
 ### Option B: Debug Build Defaults (`local.properties`)
 
@@ -142,14 +121,14 @@ LUMI_LLM_MODEL=your-vision-model
 LUMI_LLM_API_KEY=your-local-test-key
 ```
 
-> **Security Note:** Never commit `local.properties` or distribute debug APKs containing personal API keys. In-app saved settings always take precedence; release builds start with an empty configuration.
+> Keep `local.properties` private and avoid distributing debug builds with personal credentials. Saved in-app settings take precedence in debug builds. Release builds omit personal `LUMI_LLM_*` settings and may use a managed gateway.
 
 ---
 
 ## Roadmap
 
 - [x] **Stage S1 — Core Hybrid Experience**
-  - On-device face/object candidate numbering, multi-person group framing & tap-to-select subject
+  - On-device face, group and object candidates with long-press selection
   - Optical zoom recommendations with seamless guidance carry-over
   - Horizon level bar, haptic ready cue, auto-shoot toggle & anti-drift elevation anchoring
   - 512 px / compact JSON cloud pipeline + subject-linked AF/AE focus & metering
@@ -184,6 +163,7 @@ Lumi/
 │   └── ui/            # Jetpack Compose viewfinder, zoom wheel, model settings & diagnostics
 ├── app/src/test/      # Pure Kotlin unit tests (optics, guidance, protocol, tracker, fallback)
 ├── tools/m1_framing/  # Standalone offline framing comparison utility
+├── tools/video_replay/ # Rear-camera playback, tracking annotations and gallery checks
 ├── plan_/             # Product strategy & milestone architecture docs
 └── AGENTS.md          # Engineering & Conventional Commit conventions
 ```
@@ -192,7 +172,7 @@ Lumi/
 
 ## On-Device Models & Attribution
 
-The app includes the following Google models. The hashes refer to the original downloads.
+The APK stores three Google models uncompressed for read-only loading. The table covers object detection and pose estimation. See the segmentation model below it. Hashes refer to the original downloads.
 
 | On-device use | Original file | SHA-256 |
 | --- | --- | --- |

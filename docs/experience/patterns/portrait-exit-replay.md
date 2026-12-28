@@ -36,3 +36,33 @@
 ## 校准视频输入
 
 Emulator 37.1.11 的 1280 × 720 视频输入中，3:4 预览实际读到的中心约为 x=430。先用带中心线的测试图核对预览、检测图和成片，再将 540 × 720 画面放在 x=160 起始处。换画幅或模拟器时要重新量取。这一偏移只在测试输入侧处理，不应用来修改生产相机坐标。取样时刻、软件摄像头和模拟器算力均有局限，真实设备的影像延迟、弱光和遮挡仍需单独验证。
+
+## 在场时框偏到别人身上，离场检查却通过
+
+**症状**　拍完视频尾部能清框，移动中可能频繁掉框，甚至一直框着同伴。只计蓝色像素或末帧会漏报。候选 ID 的含义限于采集它的那组候选。脸部跟踪编号也可能在转头后改变。
+
+**处理**　用[同一组输入与标注](../../../tools/video_replay/portrait_motion.json)固定操作、可见画幅和目标。先看首个被选中的人，再比对在场位置、显隐事件、自然离场和灰尾。分别记录无框与偏框。多人交错时复核人的外观，原片存在相同蓝色时不能只靠颜色。强遮挡下的外观续接只供显示，拍摄还需要当前有效证据。重检返回时应和送检帧历史比较，并把修正同步到正在分析的那一帧，防止下次重复叠加。
+
+**边界**　[回放工具](../../../tools/video_replay/README.md#检查移动中的主角)的时间窗只含首尾在场标注之间。日志缺失要保留未知。蓝框连续也可能一直跟错人。
+
+### 点到脸却选到整车，或出框后留在车门上
+
+在[暗光车内对照](../../../tools/video_replay/tap_contrast.json)中，全图快速检测漏掉了手指下的小脸，前景与车辆仍有大框。把手指移到方向盘是必要的反例，不能一律改成人物。[CompositionAnalyzer](../../../app/src/main/java/com/lumi/camera/vision/CompositionAnalyzer.kt) 只在首次长按未见脸时用原分辨率局部复核。先转换到相机图像的裁剪区域，再把唯一覆盖触点的脸反投到完整取景器。包含四个方向、前置镜像和边缘的测试见 [RecognitionFrameTest](../../../app/src/test/java/com/lumi/camera/vision/RecognitionFrameTest.kt)。
+
+局部识别没有连续编号。单看全身框外观，深色车门可能比移动的衣着更稳定。用[小块纹理](../../../app/src/main/java/com/lumi/camera/vision/PressMotion.kt)在相邻帧正反检查，重复条纹要补查两侧边界。匹配失败后禁止在旧坐标建新模板。只有重复同向位移才能短时延长搜索，显示仍要新鲜人脸、外观和唯一位置。出现两个候选、换镜头、已判丢失或没有真实人脸时不能靠推算恢复自动拍照。见 [MovingSubjectTest](../../../app/src/test/java/com/lumi/camera/vision/MovingSubjectTest.kt) 与 [PortraitPresenceTest](../../../app/src/test/java/com/lumi/camera/camera/PortraitPresenceTest.kt)。同一段视频两次验证，开始探身时仍有近半秒空档。未验证所有暗光色温和实体手机。
+
+### 卡顿后刚找回又失去跟随框
+
+当相邻有效观测跨过 250 毫秒，不能用上一帧的成功匹配来延后人体复核。还有一个独立的检查点。350 毫秒的重检历史窗口比跟踪框的有效时间长。一次测试在 360 毫秒已确认人物，此时收到第 40 毫秒的检测，返回值变回 40 毫秒，框立刻过期。直接改为当前时间又会让迟到的证据变新。
+
+[分析线程](../../../app/src/main/java/com/lumi/camera/vision/CompositionAnalyzer.kt)先在需要复核时发起人体检测，与人脸检测和纹理匹配重叠。只在同一帧结果都可用时交付，保留采集时间，换人后丢弃旧任务。针对当前已确认的纹理人像，如果旧检测会使结果直接过期，[跟踪器](../../../app/src/main/java/com/lumi/camera/vision/SubjectTracker.kt)保留当前测量。仍允许有效期内的位移与尺度修正，物体跟踪保留原有历史窗口。没有加长自动拍判定时间。
+
+[MovingSubjectTest](../../../app/src/test/java/com/lumi/camera/vision/MovingSubjectTest.kt) 的 `aBodyFromBeforeAnAnalysisGapCannotExpireANewlyConfirmedPortrait` 先复现错误，修正后通过。[DetectorLifecycleTest](../../../app/src/test/java/com/lumi/camera/vision/DetectorLifecycleTest.kt) 同时覆盖检测先后次序、取消和重选。限帧对照见[回放记录](../../qa/2026-12-28_移动主体与混元取景验收.md)，仍可能有瞬间缺框。
+
+### 一段视频有两张照片时，先查构图请求次数
+
+`replace` 在第 5 秒和第 29 秒各点一次构图。0.4.5 的一次回放中，第一张在 6.355 秒提交，11.251 秒前已见文件。两次点按之间，原主角离开，25 和 28 秒都没有蓝框，28.463 秒仍只有第一张。重选样本在 29.187 秒写入，第二张在 30.895 秒提交。两张原图分别对应两个人，自动成片复核都通过。按整段最多一张检查会把两次有效拍摄报为重复快门。
+
+[回放脚本](../../../tools/video_replay/replay.py)把重选记录的设备时间换算到相机启动后的时间轴。[判据](../../../tools/video_replay/scenes.py)只在 `replace` 同时有首次成片、离场期间无新增、重选人物样本和后续第二次提交的证据时才区分两次请求。样本写盘晚于检测，证据不足继续报错。仅查看相册新增时间不能排除早先提交、延迟写盘。参见 [test_two_photos_need_distinct_verified_composition_requests](../../../tools/video_replay/test_scenes.py)。
+
+还需区分快门提交和相册可见时间。补测曾在第二次提交约 37 毫秒后最后一次查询相册，稍后才看到文件。两次构图分别在触发 6.2 秒后核对，保留中途扫描，再查相册可见状态和暂存文件。单独重跑已验证两次都保存成功。6.2 秒是该回放留给两次请求的相同时间，不能据此推断其他设备的写入上限。
