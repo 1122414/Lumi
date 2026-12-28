@@ -216,7 +216,8 @@ internal fun TrackedShift.supportsPortrait(
     if (!matched || capturedNs - timeNs !in 0..RotationGuidance.FRESH_NS) return false
     // A large portrait box can contain more static background than clothing.
     if (!hadFaceLock) return templateConsistent
-    return !lost && bounds != null && faces.any {
+    val visible = if (displayOnly && displayFace != null) listOf(displayFace) else faces
+    return !lost && bounds != null && visible.any {
         (it.left + it.right) / 2 in bounds.left..bounds.right &&
             (it.top + it.bottom) / 2 in bounds.top..bounds.bottom
     }
@@ -1129,7 +1130,8 @@ internal class CameraSession(
         val shift = frame.shift?.takeIf { activeOutline != null && frame.follower === activeOutline }
             ?.let { estimate ->
                 if (faceTracked || activeOutline?.person != true || !estimate.matched) return@let estimate
-                val bounds = if (active.hadFaceLock && obs != null && frame.faces.isNotEmpty())
+                val bounds = if (active.hadFaceLock && obs != null &&
+                    (frame.faces.isNotEmpty() || estimate.displayFace != null))
                     active.target.liveSubjectBounds(obs.pose, obs.lens, estimate) else null
                 when {
                     !estimate.supportsPortrait(frame.capturedNs, active.hadFaceLock, subjectLostNotified, frame.faces, bounds) ->

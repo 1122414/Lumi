@@ -328,6 +328,91 @@ class MovingSubjectTest {
         assertSame(back, follow(42, listOf(original), shift = back))
     }
 
+    @Test fun thePressedFaceWithoutAnIdCanCrossTheFrameOnlyOnLiveVisualEvidence() {
+        val image = scene(origin)
+        val subject = SelectedSubject.fromBox("人物", true, box(origin), box(origin).center)
+        val outline = SubjectOutline.instantBox(source, subject, image)!!
+        val tracker = SubjectTracker.forGuidance(outline, image, true, "人物")
+        fun head(x: Int) = FaceBox((x - 4.0) / width, .25, (x + 4.0) / width, .34)
+        val start = head(origin)
+        val anchor = SubjectPosition(-1, start.center, start.right - start.left)
+        var checks = 0
+        for (i in 1..18) {
+            val x = origin + 2 * i
+            val live = if (i >= 6) listOf(TrackedFace(11, head(x))) else emptyList()
+            val shift = tracker.followTapFace(frame(i * 3), scene(x), anchor, live) {
+                checks++
+                listOf(head(x))
+            }
+            assertTrue("step $i", shift.matched && shift.displayOnly)
+            assertFalse(shift.confirmed || shift.faceConfirmed)
+            assertEquals(head(x), shift.displayFace)
+            assertEquals((x - origin).toDouble() / width, shift.dx, .001)
+        }
+        assertEquals(5, checks)
+        val hidden = tracker.followTapFace(frame(57), scene(origin + 38), anchor, emptyList()) { emptyList() }
+        assertFalse(hidden.matched)
+        val stranger = tracker.followTapFace(frame(58), scene(origin + 40),
+            anchor, listOf(TrackedFace(11, head(origin + 40)), TrackedFace(12, head(origin + 41)))) {
+            error("Two possible identities")
+        }
+        assertFalse(stranger.matched)
+        val gone = tracker.followTapFace(frame(74), scene(origin + 40),
+            anchor, listOf(TrackedFace(11, head(origin + 40)))) { error("Expired") }
+        assertFalse(gone.matched)
+    }
+
+    @Test fun aPatchOnTheBackgroundOrASimilarFaceAboveADifferentShirtCannotRestoreATappedFace() {
+        val image = scene(origin)
+        val subject = SelectedSubject.fromBox("人物", true, box(origin), box(origin).center)
+        val outline = SubjectOutline.instantBox(source, subject, image)!!
+        val tracker = SubjectTracker.forGuidance(outline, image, true, "人物")
+        val face = FaceBox((origin - 4.0) / width, .25, (origin + 4.0) / width, .34)
+        val anchor = SubjectPosition(-1, face.center, face.right - face.left)
+        assertFalse(tracker.followTapFace(frame(3), scene(null, origin), anchor,
+            listOf(TrackedFace(10, face))) { emptyList() }.matched)
+        val distant = FaceBox(.6, .24, .69, .34)
+        assertFalse(tracker.followTapFace(frame(6), image, anchor, emptyList()) { listOf(distant) }.matched)
+        assertFalse(tracker.followTapFace(frame(7), image, anchor, emptyList()) { error("Throttled") }.matched)
+        assertFalse(tracker.followTapFace(frame(8).copy(lens = source.lens.copy(front = true)),
+            image, anchor, emptyList()) { error("Different lens") }.matched)
+    }
+
+    @Test fun onlyRepeatedTravelKeepsTheSearchAliveDuringATurnAndNoneOfItDrawsAPrediction() {
+        fun photo(x: Int) = SubjectPixels(width, height, IntArray(width * height) { i ->
+            val u = i % width - x
+            val v = i / width
+            if (abs(u) <= 7 && v in 31..90) {
+                if (Math.floorMod(3 * u + v, 7) < 3) 0xc958ae else 0x6271ba
+            } else 0x376e6f
+        })
+        val start = 58
+        val image = photo(start)
+        val subject = SelectedSubject.fromBox("人物", true, box(start), box(start).center)
+        val outline = SubjectOutline.instantBox(source, subject, image)!!
+        fun head(x: Int) = FaceBox((x - 5.0) / width, .26, (x + 5.0) / width, .35)
+        val anchor = SubjectPosition(-1, head(start).center, 10.0 / width)
+        fun turning(speed: Int, age: Int, interrupted: Boolean = false): TrackedShift {
+            val tracker = SubjectTracker.forGuidance(outline, image, true, "人物")
+            for (i in 0..4) {
+                val drift = tracker.followTapFace(frame(i * 3 + 1), photo(start - i * speed), anchor, emptyList()) { emptyList() }
+                assertFalse(drift.matched)
+            }
+            if (interrupted) {
+                // After a missed frame, a second moving texture at the old position must
+                // not cancel the earlier direction before the real face reappears.
+                assertFalse(tracker.followTapFace(frame(20), photo(start - 4 * speed), anchor, emptyList()) { emptyList() }.matched)
+            }
+            val at = start - (if (interrupted) 8 else 7) * speed
+            return tracker.followTapFace(frame(age), photo(at), anchor, listOf(TrackedFace(5, head(at)))) { emptyList() }
+        }
+        val found = turning(2, 22)
+        assertTrue(found.matched && found.displayOnly && !found.confirmed)
+        assertTrue(turning(2, 24, interrupted = true).matched)
+        assertFalse(turning(0, 22).matched)
+        assertFalse(turning(2, 32).matched)
+    }
+
     private inner class OutfitScene {
         fun lighting(u: Int) = SubjectPixels(width, height, IntArray(width * height) { 0x600080 + (u shl 8) })
         val base = lighting(100)

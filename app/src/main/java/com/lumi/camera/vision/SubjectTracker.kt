@@ -23,6 +23,7 @@ internal data class TrackedShift(
     val closeupTargetPose: Pose? = null,
     // A plausible location may keep the guide visible without proving the subject is still there.
     val displayOnly: Boolean = false,
+    val displayFace: FaceBox? = null,
 ) {
     val confirmed get() = matched && !displayOnly
 }
@@ -112,6 +113,96 @@ internal class SubjectTracker private constructor(
         }
         if (faces.any { it.id == anchor.id }) return null
         return continueWithFace(current, image, faces, allowIdChange = true)
+    }
+
+    private class TapMotion(source: Observation, anchor: SubjectPosition) {
+        var seen = source
+        var width = anchor.width
+        var scale = 1.0
+        var position = anchor.center
+        var sample: SubjectPixels? = null
+        var sampleNs = source.timeNs
+        var probeNs = source.timeNs
+        var verifiedPoint = anchor.center
+        var moves = 0
+        var movementNs = source.timeNs
+
+        // Keep the search alive across a short turn only while the patch travels
+        // consistently. A stationary background cannot extend the face window.
+        fun searchPoint(now: Long): Uv? {
+            val elapsed = movementNs - seen.timeNs
+            val gap = now - movementNs
+            val distance = position.distance(verifiedPoint)
+            if (moves < 2 || elapsed <= 0L || gap !in 0..480_000_000L || distance < .35 * width) return null
+            val ratio = minOf(gap.toDouble() / elapsed, width / distance)
+            return Uv(position.x + (position.x - verifiedPoint.x) * ratio,
+                position.y + (position.y - verifiedPoint.y) * ratio)
+        }
+
+        fun advance(current: Observation, image: SubjectPixels) {
+            val since = current.timeNs - sampleNs
+            val before = sample
+            if (before != null) {
+                // Do not seed the next match at a stale location after missing a frame.
+                if (since !in 60_000_000L..220_000_000L) return
+                // Search only. A moving hand or the stationary car door can also match this patch.
+                val next = PatchMotion.FACE.follow(before, image, position) ?: return
+                if (next != position) {
+                    val aligned = (next.x - position.x) * (position.x - verifiedPoint.x) +
+                        (next.y - position.y) * (position.y - verifiedPoint.y) > 0
+                    moves = if (aligned) moves + 1 else 1
+                    movementNs = current.timeNs
+                    position = next
+                }
+            }
+            sample = image
+            sampleNs = current.timeNs
+        }
+    }
+    private var tapMotion: TapMotion? = null
+
+    // The accurate one-shot detector has no live ID. Never promote a nearby ID to
+    // the original lock. Only a measured face and the selected outfit may move this overlay.
+    fun followTapFace(current: Observation, image: SubjectPixels, anchor: SubjectPosition,
+        faces: List<TrackedFace>, verify: (Uv) -> List<FaceBox>): TrackedShift {
+        fun missing() = TrackedShift(0.0, 0.0, current.lens, current.timeNs, matched = false)
+        if (appearance == null || anchor.width <= 0 || current.lens != source.lens) return missing()
+        val motion = tapMotion ?: TapMotion(source, anchor).also { tapMotion = it }
+        val age = current.timeNs - motion.seen.timeNs
+        if (age !in 1L..1_200_000_000L) return missing()
+        motion.advance(current, image)
+        val ahead = motion.searchPoint(current.timeNs)
+        if (age > FACE_BRIDGE_NS && ahead == null) return missing()
+        val radius = (.6 * motion.width).coerceIn(.025, .12)
+        fun near(box: FaceBox) = box.center.distance(motion.position) <= radius ||
+            (ahead != null && box.center.distance(ahead) <= radius)
+        val nearby = faces.filter { near(it.box) }
+        val face = when {
+            nearby.size == 1 -> nearby.single().box
+            nearby.isNotEmpty() || current.timeNs - motion.probeNs < 110_000_000L -> return missing()
+            else -> {
+                motion.probeNs = current.timeNs
+                verify(motion.position).singleOrNull(::near) ?: return missing()
+            }
+        }
+        val width = face.right - face.left
+        if (width / motion.width !in .60..1.85 || width / anchor.width !in .55..1.95) return missing()
+        val scale = motion.scale + .35 * (width / anchor.width - motion.scale)
+        val x = face.center.x + (center.x - anchor.center.x) * scale
+        val y = face.center.y + (center.y - anchor.center.y) * scale
+        val body = liveBounds(current, Uv(x, y), scale) ?: return missing()
+        if (appearance.difference(image, body) > MAX_APPEARANCE_ERROR) return missing()
+        val origin = RotationProjection(source, current).project(center) ?: return missing()
+        motion.seen = current
+        motion.verifiedPoint = face.center
+        motion.moves = 0
+        motion.width = width
+        motion.scale = scale
+        motion.position = face.center
+        motion.sample = image
+        motion.sampleNs = current.timeNs
+        return TrackedShift(x - origin.x, y - origin.y, current.lens, current.timeNs,
+            matched = true, scale = scale, displayOnly = true, displayFace = face)
     }
 
     // A back-facing person has no face ID in the plan. Once a uniquely associated

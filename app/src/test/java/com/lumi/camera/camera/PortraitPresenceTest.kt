@@ -20,6 +20,17 @@ class PortraitPresenceTest {
     private val lens = Lens(1.1, 0.85, 0.5, 0.5)
     private val source = Observation(0, Pose(1.0, 0.0, 0.0, 0.0), lens, null)
     private val body = FaceBox(.20, .20, .80, .80)
+
+    @Test fun aLocallyVerifiedFaceOnlySupportsItsLiveOverlayAndCannotResumeALostSubject() {
+        val visual = TrackedShift(0.0, 0.0, lens, 10L, matched = true, displayOnly = true,
+            displayFace = FaceBox(.31, .33, .44, .46))
+        assertTrue(visual.supportsPortrait(10L, true, false, emptyList(), body))
+        assertFalse(visual.confirmed || visual.faceConfirmed)
+        assertFalse(visual.supportsPortrait(10L, true, true, emptyList(), body))
+        assertFalse(visual.supportsPortrait(10L + RotationGuidance.FRESH_NS + 1, true, false, emptyList(), body))
+        assertFalse(visual.supportsPortrait(10L, true, false, emptyList(), FaceBox(.55, .6, .9, .9)))
+        assertFalse(visual.copy(displayOnly = false).supportsPortrait(10L, true, false, emptyList(), body))
+    }
     private val near = listOf(FaceBox(.22, .25, .36, .40))
     private val shift = TrackedShift(0.0, 0.0, lens, 10, matched = true)
 

@@ -296,8 +296,8 @@ internal class CompositionAnalyzer(
             source.segmentation ?: RequestSegmentation())
     }
 
-    private fun facesNearTap(source: Bitmap, frame: FrameGeometry, point: Uv, token: RequestToken): List<TrackedFace> {
-        if (token.waitMs(SystemClock.elapsedRealtimeNanos(), 160L) == 0L) return emptyList()
+    private fun facesNearTap(source: Bitmap, frame: FrameGeometry, point: Uv, deadlineNs: Long): List<TrackedFace> {
+        if (SystemClock.elapsedRealtimeNanos() >= deadlineNs) return emptyList()
         val verifier = portraitVerifier.value ?: return emptyList()
         val region = DetectionRegion.atTap(frame, point)
         val crop = region.frame.crop
@@ -305,8 +305,8 @@ internal class CompositionAnalyzer(
         if (crop.width == source.width && crop.height == source.height) return emptyList()
         val bitmap = OwnedBitmap(Bitmap.createBitmap(source, crop.left, crop.top, crop.width, crop.height))
         try {
-            val wait = token.waitMs(SystemClock.elapsedRealtimeNanos(), 160L)
-            if (wait == 0L) return emptyList()
+            val wait = (deadlineNs - SystemClock.elapsedRealtimeNanos()) / 1_000_000L
+            if (wait <= 0L) return emptyList()
             val input = InputImage.fromBitmap(bitmap.bitmap, frame.rotation)
             val faces = bitmap.lease.retainUntilComplete(runCatching { verifier.process(input) }.getOrNull())
                 ?.awaitResult(wait).orEmpty()
@@ -412,7 +412,8 @@ internal class CompositionAnalyzer(
                     }
                     val captureFaces = verifyTapFace(visibleFaces, tapPoint) { point ->
                         if (token == null || token.selection != null || owned == null) emptyList()
-                        else facesNearTap(owned.bitmap, captureFrame, point, token)
+                        else facesNearTap(owned.bitmap, captureFrame, point,
+                            minOf(token.deadlineNs, SystemClock.elapsedRealtimeNanos() + 160_000_000L))
                     }
                     val established = if (sampleFaces) portraitContinuity.observe(captureFrame, captured, captureFaces)
                         else emptySet()
@@ -445,9 +446,19 @@ internal class CompositionAnalyzer(
                     // search centred on the moving person for the first frame of a turn.
                     val anchor = target?.backgroundSource?.subject
                     val faceShift = if (activeTracker != null && pixels != null && anchor != null &&
-                        anchor.id >= 0 && !target.isCloseup && target.outline === activeTracker.outline) {
-                        activeTracker.followFace(observation, pixels, anchor, trackedFaces,
-                            target.directFaceShift(observation, trackedFaces, null))
+                        !target.isCloseup && target.outline === activeTracker.outline) {
+                        when {
+                            anchor.id >= 0 -> activeTracker.followFace(observation, pixels, anchor, trackedFaces,
+                                target.directFaceShift(observation, trackedFaces, null))
+                            anchor.id == RememberedComposition.SINGLE_FACE_NO_ID && token == null && owned != null ->
+                                activeTracker.followTapFace(observation, pixels, anchor, trackedFaces) { point ->
+                                    val deadline = minOf(captured + RotationGuidance.FRESH_NS,
+                                        SystemClock.elapsedRealtimeNanos() + 70_000_000L)
+                                    facesNearTap(owned.bitmap, captureFrame, axes.point(point), deadline)
+                                        .map { axes.inverse.box(it.box) }
+                                }
+                            else -> null
+                        }
                     } else null
                     val pending = trackingSlot.take(tracking.generation)?.takeIf {
                         token == null && it.appliesTo(captured, pose, lens, tracking.generation)
