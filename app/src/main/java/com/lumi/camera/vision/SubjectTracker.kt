@@ -75,6 +75,8 @@ internal class SubjectTracker private constructor(
     private var lastBodyDetectionNs: Long? = null
     private var pendingJumpDx: Double? = null
     private var pendingJumpDy: Double? = null
+    private data class Travel(val dx: Double, val dy: Double, val intervalNs: Long)
+    private var travel: Travel? = null
 
     private data class FaceSample(val observation: Observation, val face: TrackedFace, val scale: Double,
         val offset: Uv, val referenceWidth: Double)
@@ -172,6 +174,7 @@ internal class SubjectTracker private constructor(
     }
 
     fun seed(shift: TrackedShift) {
+        travel = null
         lastDx = shift.dx
         lastDy = shift.dy
         lastScale = shift.scale
@@ -197,6 +200,16 @@ internal class SubjectTracker private constructor(
         val initDx = lastDx * (current.lens.fx / lastLensFx)
         val initDy = lastDy * (current.lens.fy / lastLensFy)
         val initScale = lastScale.coerceIn(MIN_SCALE, MAX_SCALE)
+        val elapsed = current.timeNs - lastTimeNs
+        val recent = wasMatched && pendingJumpDx == null && elapsed in 1..RotationGuidance.FRESH_NS
+        // Only centre the search on predicted travel. Never show, meter or
+        // release the shutter on motion without a matching image.
+        val hint = travel?.takeIf { recent && lastLensFx == current.lens.fx && lastLensFy == current.lens.fy &&
+            elapsed <= 150_000_000L && elapsed <= 2 * it.intervalNs }
+        travel = null
+        val ratio = if (hint != null) elapsed.toDouble() / hint.intervalNs else 0.0
+        val nearDx = initDx + ((hint?.dx ?: 0.0) * ratio).coerceIn(-.12, .12)
+        val nearDy = initDy + ((hint?.dy ?: 0.0) * ratio).coerceIn(-.12, .12)
         if (projectedCenter == null) {
             return TrackedShift(initDx, initDy, current.lens, current.timeNs, matched = false, scale = initScale)
         }
@@ -219,6 +232,7 @@ internal class SubjectTracker private constructor(
         var bestDx = initDx
         var bestDy = initDy
         var bestScale = initScale
+        val colors = IntArray(projected.size)
 
         fun scoreAt(
             dx: Double,
@@ -235,9 +249,11 @@ internal class SubjectTracker private constructor(
             // Pass 1: estimate bounded exposure shift (deltaY) over visible interior samples.
             var interiorVisible = 0
             var yDiffSum = 0.0
-            for (s in projected) {
-                if (!s.interior) continue
-                val color = image.atSmooth(cx + s.ox * relScale, cy + s.oy * relScale) ?: continue
+            for (i in projected.indices) {
+                val s = projected[i]
+                val color = image.smoothYuv(cx + s.ox * relScale, cy + s.oy * relScale)
+                colors[i] = color
+                if (color < 0 || !s.interior) continue
                 interiorVisible++
                 yDiffSum += ((color shr 16) - (s.color shr 16)).toDouble()
             }
@@ -252,8 +268,10 @@ internal class SubjectTracker private constructor(
             var visibleWeight = 0.0
             var error = 0.0
             var interiorError = 0.0
-            for (s in projected) {
-                val color = image.atSmooth(cx + s.ox * relScale, cy + s.oy * relScale) ?: continue
+            for (i in projected.indices) {
+                val color = colors[i]
+                if (color < 0) continue
+                val s = projected[i]
                 val diff = colorError(color, s.color, deltaY).coerceAtMost(90.0)
                 visibleWeight += s.weight
                 error += s.weight * diff
@@ -328,9 +346,33 @@ internal class SubjectTracker private constructor(
             if (abs(1.0 - initScale) > 0.08) add(1.0)
         }
 
-        // Local coarse pass around previous shift & scale (+/- ~20% frame width), plus a quick anchor check around zero.
-        search(initDx, initDy, coarseScales, reach = 7, step = 0.028)
-        if (hypot(initDx, initDy) > 0.045) search(0.0, 0.0, listOf(1.0, initScale), reach = 4, step = 0.028)
+        // Look nearby first. A good, recent match should never compete with a
+        // duplicate entering at the original position on the other side of the frame.
+        val exact = recent && bestCost < .01
+        fun strongNearbyMatch() = bestInteriorError <= EARLY_REACQUIRE_ERROR &&
+            bestTotalError <= REACQUIRE_TOTAL_ERROR &&
+            templateConsistent(projected, image, projectedCenter.x + bestDx, projectedCenter.y + bestDy, bestScale)
+        var local = exact
+        if (recent && !local) {
+            search(nearDx, nearDy, listOf(initScale), reach = 3, step = .014)
+            local = strongNearbyMatch()
+            if (!local) {
+                // A coarse sample can straddle a high-contrast edge. Test the
+                // nearest whole-pixel translations before widening the search.
+                val x = kotlin.math.round(nearDx * image.width)
+                val y = kotlin.math.round(nearDy * image.height)
+                for (j in -2..2) for (i in -2..2) {
+                    evaluate((x+i) / image.width, (y+j) / image.height, 1.0, withMotionPenalty = true)
+                }
+                local = strongNearbyMatch()
+            }
+        }
+        if (!local) {
+            search(initDx, initDy, coarseScales, reach = 7, step = 0.028)
+            if (hypot(initDx, initDy) > 0.045 && bestInteriorError > EARLY_REACQUIRE_ERROR) {
+                search(0.0, 0.0, listOf(1.0, initScale), reach = 4, step = 0.028)
+            }
+        }
 
         var reacquired = false
         if (!bestCost.isFinite() || bestInteriorError > EARLY_REACQUIRE_ERROR) {
@@ -391,7 +433,8 @@ internal class SubjectTracker private constructor(
             if (abs(lo - coarseScale) > 0.01) add(lo)
             if (abs(hi - coarseScale) > 0.01) add(hi)
         }
-        search(coarseDx, coarseDy, fineScales, reach = 3, step = 0.006, withMotionPenalty = !reacquired)
+        if (!exact) search(coarseDx, coarseDy, fineScales, reach = if (local) 2 else 3,
+            step = 0.006, withMotionPenalty = !reacquired)
         if (!bestCost.isFinite() || bestInteriorError > acceptInterior || bestTotalError > acceptTotal) {
             wasMatched = false
             pendingJumpDx = null
@@ -452,6 +495,9 @@ internal class SubjectTracker private constructor(
                 scale = initScale, templateConsistent = false)
         }
         val dtMs = ((current.timeNs - lastTimeNs) / 1_000_000.0).coerceIn(1.0, 250.0)
+        if (recent && consistent && !reacquired && postGuardDist in 0.004..0.125 && elapsed in 8_000_000L..150_000_000L) {
+            travel = Travel(bestDx - initDx, bestDy - initDy, elapsed)
+        }
         val alpha = if (reacquired && !wasMatched) 1.0
             else (1.0 - kotlin.math.exp(-dtMs / 32.0)).coerceIn(0.32, 0.88)
         val scaleAlpha = if (reacquired && !wasMatched) 0.75 else (alpha * 0.60).coerceIn(0.22, 0.60)
@@ -603,6 +649,7 @@ internal class SubjectTracker private constructor(
             lastScale = ((best.first.box.right - best.first.box.left) / width * past.scale).coerceIn(MIN_SCALE, MAX_SCALE)
         }
         lastTimeNs = detectedNs
+        travel = null
         // A textureless portrait requires a second fresh, unambiguous detection.
         lastDisplayOnly = when {
             !bodyCheck -> false

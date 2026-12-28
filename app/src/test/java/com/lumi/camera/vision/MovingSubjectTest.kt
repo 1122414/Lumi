@@ -57,6 +57,46 @@ class MovingSubjectTest {
         }
     }
 
+    @Test fun aLookalikeEnteringAtTheOldLocationCannotStealAConsistentlyMovingObject() {
+        val original = scene(origin)
+        for (flash in listOf(0, 12)) {
+            val moving = List(61) { scene(origin + it, flash = flash) }
+            val pair = moving.map { live ->
+                SubjectPixels(width, height, IntArray(width * height) { index ->
+                    val col = index % width
+                    val layer = if (col < origin + 8) original else live
+                    layer.pixel(col, index / width)
+                })
+            }
+            for (person in listOf(false, true)) for (step in 1..8) {
+                for (entry in listOf(16, 18, 20, 22, 24, 26, 30, 36)) {
+                    val track = tracker(person)
+                    for (i in 1..60 / step) {
+                        val dx = i * step
+                        val label = "person=$person light=$flash step=$step duplicate=$entry frame=$i"
+                        val found = track.track(frame(i), if (dx < entry) moving[dx] else pair[dx])
+                        assertTrue(label, found.matched)
+                        assertEquals(label, dx.toDouble() / width, found.dx, if (step <= 2) .04 else .046)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun aSuddenStopAndReversalOverrideMotionAndExitLeavesNoPredictedLock() {
+        val track = tracker()
+        val path = listOf(4, 8, 12, 16, 20, 24, 24, 24, 20, 16, 12, 8, 4, 0, -4)
+        path.forEachIndexed { i, dx ->
+            val shift = track.track(frame(i + 1), scene(origin + dx))
+            assertTrue("lost at $i", shift.matched)
+            assertEquals("drifted at $i", dx.toDouble() / width, shift.dx, .04)
+        }
+        val blank = SubjectPixels(width, height, IntArray(width * height) { 0x808080 })
+        for (i in path.size + 1..path.size + 6) {
+            assertFalse(track.track(frame(i), blank).matched)
+        }
+    }
+
     @Test fun aCrossingFigureCannotTakeOverTheMovingLock() {
         val track = tracker()
         for (i in 1..30) {

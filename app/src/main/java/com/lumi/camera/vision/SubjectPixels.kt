@@ -47,8 +47,12 @@ internal class SubjectPixels(val width: Int, val height: Int, private val pixels
      * 5-tap anti-aliased YUV sample (center weighted 2x + 4 cardinal neighbors) so sharp edges
      * (cartoons, clothing stripes, LCD subpixels) don't spike color error on sub-pixel motion.
      */
-    fun atSmooth(x: Double, y: Double): Int? {
-        if (x !in 0.0..<1.0 || y !in 0.0..<1.0) return null
+    fun atSmooth(x: Double, y: Double): Int? = smoothYuv(x, y).takeIf { it >= 0 }
+
+    // Packed YUV occupies 24 bits. Use the remaining sign bit for clipping so a
+    // tracker scanning thousands of sample locations need not box each result.
+    fun smoothYuv(x: Double, y: Double): Int {
+        if (x !in 0.0..<1.0 || y !in 0.0..<1.0) return -1
         val cx = (x * width).toInt().coerceIn(0, width - 1)
         val cy = (y * height).toInt().coerceIn(0, height - 1)
         val c = pixels[cy * width + cx]
