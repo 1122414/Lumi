@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import http from "node:http";
+import { isIPv4 } from "node:net";
 
 const MAX_MESSAGES = 16;
 const MAX_TOKENS_CAP = 1536;
@@ -202,6 +203,7 @@ async function callUpstream({ endpoint, apiKey, model, payload, timeoutMs, fetch
   try {
     const response = await fetchImpl(endpoint, {
       method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/json; charset=utf-8",
         Authorization: `Bearer ${apiKey}`,
@@ -433,8 +435,40 @@ export function createGatewayHandler(config) {
   };
 }
 
-export function createGatewayServer(config) {
-  const server = http.createServer(createGatewayHandler(config));
+function isLoopback(host) {
+  const name = (host ?? "").toLowerCase();
+  return name === "localhost" || name === "::1" || name === "[::1]" ||
+    (isIPv4(name) && name.startsWith("127."));
+}
+
+function validateListener(config, host) {
+  if (isLoopback(host)) return;
+  if (!config.appToken?.trim()) {
+    throw new Error("Non-loopback listeners require GATEWAY_APP_TOKEN. For local development set HOST=127.0.0.1.");
+  }
+  for (const [setting, url] of [["PRIMARY_BASE_URL", config.primaryBaseUrl], ["FALLBACK_BASE_URL", config.fallbackBaseUrl]]) {
+    if (!url) continue;
+    const endpoint = resolveCompletionsUrl(url);
+    if (!endpoint) throw new Error(`${setting} must be a valid HTTP(S) URL.`);
+    const upstream = new URL(endpoint);
+    if (upstream.protocol === "http:" && !isLoopback(upstream.hostname)) {
+      throw new Error(`${setting} must use HTTPS for a non-loopback upstream.`);
+    }
+  }
+}
+
+export function createGatewayServer(settings) {
+  const config = { ...settings };
+  // Validate the actual bind address, including listen(port) which binds all interfaces.
+  class GatewayServer extends http.Server {
+    listen(...args) {
+      const host = typeof args[0] === "object" ? args[0]?.host :
+        (typeof args[1] === "string" ? args[1] : undefined);
+      validateListener(config, host);
+      return super.listen(...args);
+    }
+  }
+  const server = new GatewayServer(createGatewayHandler(config));
   server.headersTimeout = 10_000;
   server.requestTimeout = 25_000;
   return server;

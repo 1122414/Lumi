@@ -181,3 +181,20 @@ test("RateLimiter bounds bucket map size under unique-key flood", () => {
   }
   assert.ok(limiter.buckets.size <= 64);
 });
+
+test("public listeners require auth and TLS for both remote upstreams", () => {
+  for (const args of [[0], [0, "0.0.0.0"], [{ port: 0, host: "::" }]]) {
+    assert.throws(() => createGatewayServer({ appToken: " " }).listen(...args), /GATEWAY_APP_TOKEN/);
+  }
+  for (const setting of ["primaryBaseUrl", "fallbackBaseUrl"]) {
+    for (const remote of ["127.example.org", "localhost.example.org", "192.0.2.1"]) {
+      const server = createGatewayServer({ appToken: "test", [setting]: `http://${remote}/v1` });
+      assert.throws(() => server.listen(0, "0.0.0.0"), /HTTPS/);
+    }
+  }
+});
+
+test("loopback development accepts local HTTP without a token", async () => {
+  const srv = await startServer({ primaryBaseUrl: "http://127.0.0.1:9000" });
+  await srv.close();
+});

@@ -22,8 +22,9 @@ const server = createGatewayServer({
   rateLimitWindowMs: parsePositiveInt(process.env.RATE_LIMIT_WINDOW_MS, 60_000),
 });
 
-server.listen(port, () => {
-  console.log(`[lumi-gateway] listening on :${port}`);
+const host = process.env.HOST || "0.0.0.0";
+server.listen(port, host, () => {
+  console.log(`[lumi-gateway] listening on ${host}:${port}`);
 });
 
 function shutdown(signal) {
